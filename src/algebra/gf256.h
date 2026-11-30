@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <stdexcept>
+#include <cassert>
 
 class GF256
 {
@@ -787,10 +787,16 @@ public:
     }
     static inline uint8_t div(uint8_t a, uint8_t b)
     {
-        if (b == 0)
-            throw std::domain_error("GF256 division by zero");
+        assert(b != 0);
         if (a == 0)
             return 0;
         return exp_table[log_table[a] + 255 - log_table[b]];
+    }
+    static inline uint8_t inv(uint8_t a)
+    {
+        assert(a != 0);
+        // can't use ~log_table[a] because of integer promotion
+        // which interprets that as a signed integer.
+        return exp_table[255 - log_table[a]];
     }
 };
