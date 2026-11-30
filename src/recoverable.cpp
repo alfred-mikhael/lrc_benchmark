@@ -11,88 +11,87 @@
 
 namespace
 {
-size_t divide_round_up(size_t value, size_t divisor)
-{
-    return value / divisor + (value % divisor != 0);
-}
-
-size_t shard_bytes(size_t extent_size, const layout_info &layout)
-{
-    if (layout.num_data_shards == 0 || layout.symbol_size == 0)
-        throw std::invalid_argument("Data shard count and symbol size must be positive");
-    const auto symbols = divide_round_up(
-        divide_round_up(extent_size, layout.num_data_shards), layout.symbol_size);
-    if (symbols > std::numeric_limits<size_t>::max() / layout.symbol_size)
-        throw std::length_error("Shard size overflow");
-    return symbols * layout.symbol_size;
-}
-
-std::vector<std::unique_ptr<std::byte[]>> allocate_shards(size_t count, size_t bytes)
-{
-    std::vector<std::unique_ptr<std::byte[]>> shards;
-    shards.reserve(count);
-    for (size_t i = 0; i < count; ++i)
-        shards.push_back(std::make_unique<std::byte[]>(bytes));
-    return shards;
-}
-
-void copy_extent_data(const extent &source, size_t source_bytes,
-                      extent &destination, size_t destination_bytes, size_t count)
-{
-    size_t offset = 0;
-    while (offset < count)
+    size_t divide_round_up(size_t value, size_t divisor)
     {
-        const auto amount = std::min({count - offset,
-            source_bytes - offset % source_bytes,
-            destination_bytes - offset % destination_bytes});
-        std::copy_n(source.data_shards.at(offset / source_bytes).get() + offset % source_bytes,
-                    amount, destination.data_shards.at(offset / destination_bytes).get()
-                                + offset % destination_bytes);
-        offset += amount;
+        return value / divisor + (value % divisor != 0);
     }
-}
 
-size_t checked_file_size(const std::filesystem::path &path)
-{
-    const auto bytes = std::filesystem::file_size(path);
-    if (bytes > std::numeric_limits<size_t>::max())
-        throw std::length_error("File is too large");
-    return static_cast<size_t>(bytes);
-}
-
-void read_bytes(std::ifstream &input, std::byte *destination, size_t count)
-{
-    while (count != 0)
+    size_t shard_bytes(size_t extent_size, const layout_info &layout)
     {
-        const auto amount = std::min(count,
-            static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
-        input.read(reinterpret_cast<char *>(destination), static_cast<std::streamsize>(amount));
-        destination += amount;
-        count -= amount;
+        if (layout.num_data_shards == 0 || layout.symbol_size == 0)
+            throw std::invalid_argument("Data shard count and symbol size must be positive");
+        const auto symbols = divide_round_up(
+            divide_round_up(extent_size, layout.num_data_shards), layout.symbol_size);
+        if (symbols > std::numeric_limits<size_t>::max() / layout.symbol_size)
+            throw std::length_error("Shard size overflow");
+        return symbols * layout.symbol_size;
     }
-}
 
-size_t machine_for(const StorageConditions &conditions, size_t extent_number, size_t shard_number)
-{
-    return conditions.get_shard_location({extent_number, shard_number});
-}
+    std::vector<std::unique_ptr<std::byte[]>> allocate_shards(size_t count, size_t bytes)
+    {
+        std::vector<std::unique_ptr<std::byte[]>> shards;
+        shards.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            shards.push_back(std::make_unique<std::byte[]>(bytes));
+        return shards;
+    }
 
-using Clock = std::chrono::steady_clock;
+    void copy_extent_data(const extent &source, size_t source_bytes,
+                          extent &destination, size_t destination_bytes, size_t count)
+    {
+        size_t offset = 0;
+        while (offset < count)
+        {
+            const auto amount = std::min({count - offset,
+                                          source_bytes - offset % source_bytes,
+                                          destination_bytes - offset % destination_bytes});
+            std::copy_n(source.data_shards.at(offset / source_bytes).get() + offset % source_bytes,
+                        amount, destination.data_shards.at(offset / destination_bytes).get() + offset % destination_bytes);
+            offset += amount;
+        }
+    }
 
-Clock::duration retrieval_delay(const StorageConditions &conditions, size_t machine, size_t bytes)
-{
-    const double microseconds = conditions.get_retrieval_delay(machine, bytes);
-    const auto maximum = std::chrono::duration<double, std::micro>(Clock::duration::max()).count();
-    if (!std::isfinite(microseconds) || microseconds < 0 || microseconds >= maximum)
-        throw std::invalid_argument("Retrieval delay must be finite, nonnegative and representable");
-    return std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double, std::micro>(microseconds));
-}
+    size_t checked_file_size(const std::filesystem::path &path)
+    {
+        const auto bytes = std::filesystem::file_size(path);
+        if (bytes > std::numeric_limits<size_t>::max())
+            throw std::length_error("File is too large");
+        return static_cast<size_t>(bytes);
+    }
+
+    void read_bytes(std::ifstream &input, std::byte *destination, size_t count)
+    {
+        while (count != 0)
+        {
+            const auto amount = std::min(count,
+                                         static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
+            input.read(reinterpret_cast<char *>(destination), static_cast<std::streamsize>(amount));
+            destination += amount;
+            count -= amount;
+        }
+    }
+
+    size_t machine_for(const StorageConditions &conditions, size_t extent_number, size_t shard_number)
+    {
+        return conditions.get_shard_location({extent_number, shard_number});
+    }
+
+    using Clock = std::chrono::steady_clock;
+
+    Clock::duration retrieval_delay(const StorageConditions &conditions, size_t machine, size_t bytes)
+    {
+        const double microseconds = conditions.get_retrieval_delay(machine, bytes);
+        const auto maximum = std::chrono::duration<double, std::micro>(Clock::duration::max()).count();
+        if (!std::isfinite(microseconds) || microseconds < 0 || microseconds >= maximum)
+            throw std::invalid_argument("Retrieval delay must be finite, nonnegative and representable");
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double, std::micro>(microseconds));
+    }
 
 }
 
 RepairDAG Recoverable::find_plan(const LRC &code, const StorageConditions &conditions,
-                                size_t extent_number, size_t target, size_t bytes) const
+                                 size_t extent_number, size_t target, size_t bytes) const
 {
     std::vector<size_t> unavailable{target};
     for (;;)
@@ -225,8 +224,7 @@ std::span<const std::byte> Recoverable::read_shard(
     else
     {
         plan = find_plan(code, conditions, extent_number, shard_number, stored.size());
-        if (plan->target_shard != shard_number || plan->result >= plan->nodes.size()
-            || plan->nodes[plan->result].byte_size != stored.size())
+        if (plan->target_shard != shard_number || plan->result >= plan->nodes.size() || plan->nodes[plan->result].byte_size != stored.size())
             throw std::runtime_error("Invalid repair plan result");
         for (const auto &node : plan->nodes)
         {

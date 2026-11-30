@@ -69,4 +69,17 @@ struct RepairDAG
     std::size_t target_shard;
     std::vector<RepairNode> nodes;
     RepairNodeId result;
+
+    void add_node(RepairNode n)
+    {
+        nodes.push_back(n);
+    };
+
+    // The caller must ensure shard_id is available and not already an input.
+    [[nodiscard]] RepairNodeId add_input(std::size_t shard_id, std::size_t byte_size)
+    {
+        const RepairNodeId id = nodes.size();
+        add_node({.byte_size = byte_size, .operation = RepairInput{.shard_id = shard_id}});
+        return id;
+    }
 };
