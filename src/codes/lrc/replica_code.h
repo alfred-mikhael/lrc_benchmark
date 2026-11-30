@@ -21,6 +21,6 @@ public:
 
     [[nodiscard]] virtual decode_status repair(
         const RepairDAG &plan,
-        ShardQueue &arrivals,
+        std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output) const override;
 };

@@ -238,7 +238,7 @@ std::span<const std::byte> Recoverable::read_shard(
             deliveries.push_back({retrieval_delay(conditions, source, data.size()), {input->shard_id, data}});
         }
     }
-    ShardQueue arrivals;
+    auto arrivals = std::make_shared<ShardQueue>();
     // A rejected start must not cancel an existing session. Once started,
     // always finalize delivery before destroying the local queue.
     scheduler.start(arrivals);
@@ -257,7 +257,7 @@ std::span<const std::byte> Recoverable::read_shard(
         }
         else
         {
-            const auto received = arrivals.wait_pop();
+            const auto received = arrivals->wait_pop();
             scheduler.cancel_and_wait();
             if (!received)
                 throw std::runtime_error("Shard delivery failed");

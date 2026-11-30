@@ -4,7 +4,8 @@
 #include <utility>
 
 DeliveryScheduler::DeliveryScheduler()
-    : worker([this](std::stop_token stop) { run(stop); }) {}
+    : worker([this](std::stop_token stop)
+             { run(stop); }) {}
 
 DeliveryScheduler::~DeliveryScheduler()
 {
@@ -21,12 +22,12 @@ DeliveryScheduler::~DeliveryScheduler()
     // The jthread member joins before the remaining members are destroyed.
 }
 
-void DeliveryScheduler::start(ShardQueue &queue)
+void DeliveryScheduler::start(std::shared_ptr<ShardQueue> queue)
 {
     std::lock_guard guard(mutex);
     if (state != State::idle)
         throw std::logic_error("Finalize the previous delivery session before starting another");
-    arrivals = &queue;
+    arrivals = queue;
     cancelled = false;
     error = nullptr;
     state = State::accepting;
@@ -49,7 +50,8 @@ void DeliveryScheduler::schedule_at(shard value, Clock::time_point deadline)
     if (state != State::accepting)
         throw std::logic_error("Delivery session is not accepting submissions");
     const auto position = std::upper_bound(pending.begin(), pending.end(), deadline,
-        [](auto time, const PendingDelivery &delivery) { return time < delivery.deadline; });
+                                           [](auto time, const PendingDelivery &delivery)
+                                           { return time < delivery.deadline; });
     pending.insert(position, PendingDelivery{value, deadline});
     changed.notify_all();
 }
@@ -62,7 +64,8 @@ void DeliveryScheduler::schedule_batch(std::vector<ScheduledShard> deliveries)
             throw std::logic_error("Delivery session is not accepting submissions");
     }
     std::stable_sort(deliveries.begin(), deliveries.end(),
-        [](const auto &a, const auto &b) { return a.delay < b.delay; });
+                     [](const auto &a, const auto &b)
+                     { return a.delay < b.delay; });
     const auto start = Clock::now();
     for (const auto &delivery : deliveries)
     {
@@ -93,7 +96,8 @@ void DeliveryScheduler::wait()
     if (state == State::accepting)
         state = State::draining;
     changed.notify_all();
-    changed.wait(guard, [this] { return state == State::completed; });
+    changed.wait(guard, [this]
+                 { return state == State::completed; });
     const auto failure = std::exchange(error, nullptr);
     arrivals = nullptr;
     state = State::idle;
@@ -119,9 +123,8 @@ void DeliveryScheduler::run(std::stop_token stop)
     std::unique_lock guard(mutex);
     while (!stop.stop_requested())
     {
-        changed.wait(guard, stop, [this] {
-            return state == State::accepting || state == State::draining;
-        });
+        changed.wait(guard, stop, [this]
+                     { return state == State::accepting || state == State::draining; });
         if (stop.stop_requested())
             break;
         if (cancelled || (state == State::draining && pending.empty()))
@@ -134,17 +137,15 @@ void DeliveryScheduler::run(std::stop_token stop)
         }
         if (pending.empty())
         {
-            changed.wait(guard, stop, [this] {
-                return cancelled || state != State::accepting || !pending.empty();
-            });
+            changed.wait(guard, stop, [this]
+                         { return cancelled || state != State::accepting || !pending.empty(); });
             continue;
         }
         const auto deadline = pending.front().deadline;
         if (Clock::now() < deadline)
         {
-            changed.wait_until(guard, stop, deadline, [this, deadline] {
-                return cancelled || pending.front().deadline < deadline;
-            });
+            changed.wait_until(guard, stop, deadline, [this, deadline]
+                               { return cancelled || pending.front().deadline < deadline; });
             continue;
         }
         try

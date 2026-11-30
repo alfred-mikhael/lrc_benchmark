@@ -39,7 +39,7 @@ typedef struct layout_info
 class LRC
 {
 protected:
-    std::unique_ptr<std::byte[]> workspace;
+    size_t workspace_size;
     uint16_t num_threads;
 
 public:
@@ -84,6 +84,6 @@ public:
     // queue or its backing data, including when repair returns early.
     [[nodiscard]] virtual decode_status repair(
         const RepairDAG &plan,
-        ShardQueue &arrivals,
+        std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output) const = 0;
 };

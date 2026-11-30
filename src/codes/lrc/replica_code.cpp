@@ -49,10 +49,7 @@ std::optional<RepairDAG> ReplicaCode::plan_repair(
     std::span<const size_t> unavailable_shards) const
 {
     size_t source = 0;
-    while (source < num_replicas
-           && (source == shard_number
-               || std::find(unavailable_shards.begin(), unavailable_shards.end(), source)
-                      != unavailable_shards.end()))
+    while (source < num_replicas && (source == shard_number || std::find(unavailable_shards.begin(), unavailable_shards.end(), source) != unavailable_shards.end()))
         ++source;
     if (source == num_replicas)
         return std::nullopt;
@@ -67,14 +64,14 @@ std::optional<RepairDAG> ReplicaCode::plan_repair(
 
 decode_status ReplicaCode::repair(
     const RepairDAG &plan,
-    ShardQueue &arrivals,
+    std::shared_ptr<ShardQueue> arrivals,
     std::span<std::byte> output) const
 {
     auto shard_id = std::get_if<RepairInput>(&plan.nodes[0].operation)->shard_id;
     std::optional<shard> received;
     do
     {
-        received = arrivals.wait_pop();
+        received = arrivals->wait_pop();
         if (received.has_value() && (*received).shard_id == shard_id)
         {
             std::ranges::copy((*received).data, output.begin());

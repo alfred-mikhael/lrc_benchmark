@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <thread>
 #include <vector>
+#include <memory>
 
 /**
  * Publishes shard views using one reusable worker thread and one active session.
@@ -30,14 +31,20 @@ class DeliveryScheduler
         Clock::time_point deadline;
     };
 
-    enum class State { idle, accepting, draining, completed };
+    enum class State
+    {
+        idle,
+        accepting,
+        draining,
+        completed
+    };
 
     // All session state is protected by mutex. Pending deliveries are ordered
     // by deadline, with submission order preserved for equal deadlines.
     std::mutex mutex;
     std::condition_variable_any changed;
     std::vector<PendingDelivery> pending;
-    ShardQueue *arrivals = nullptr;
+    std::shared_ptr<ShardQueue> arrivals = nullptr;
     State state = State::idle;
     bool cancelled = false;
     std::exception_ptr error;
@@ -64,7 +71,7 @@ public:
     // Begins a session with a fresh, open, empty queue and no other producer.
     // The previous session must have been finalized by wait/cancel_and_wait.
     // An empty pending list does not close the queue while submissions are open.
-    void start(ShardQueue &queue);
+    void start(std::shared_ptr<ShardQueue> queue);
 
     // Schedules one shard after delay, relative to this call's clock reading.
     // Accepts chrono durations such as milliseconds{10} or microseconds{250}.
