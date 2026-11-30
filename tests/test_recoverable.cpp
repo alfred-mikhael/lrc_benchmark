@@ -3,12 +3,28 @@
 #include "src/recoverable.h"
 #include "src/storage_conditions/no_congestion_storage_condition.h"
 #include <array>
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 #include <gtest/gtest.h>
 
 namespace
 {
+class CallbackReplicaCode : public ReplicaCode
+{
+public:
+    using ReplicaCode::ReplicaCode;
+    std::function<decode_status(size_t, std::shared_ptr<ShardQueue>,
+                               std::span<std::byte>, std::function<bool(size_t)>)> on_repair;
+
+    decode_status repair(size_t target, std::shared_ptr<ShardQueue> arrivals,
+                         std::span<std::byte> output,
+                         std::function<bool(size_t)> request_shard) const override
+    {
+        return on_repair(target, arrivals, output, request_shard);
+    }
+};
+
 class RecoverableReplicaTest : public ::testing::Test
 {
 protected:
@@ -77,7 +93,7 @@ TEST_F(RecoverableReplicaTest, RepairsEachUnavailableShardIntoOutput)
     }
 }
 
-TEST_F(RecoverableReplicaTest, ReplansWhenOnlyLastReplicaIsAvailable)
+TEST_F(RecoverableReplicaTest, RepairsWhenOnlyLastReplicaIsAvailable)
 {
     conditions.change_machine_status(0, false);
     conditions.change_machine_status(1, false);
@@ -102,5 +118,66 @@ TEST_F(RecoverableReplicaTest, AllCopiesUnavailable)
             EXPECT_THROW(data.read_shard(extent, shard, code, conditions, scheduler),
                          std::runtime_error);
         }
+    }
+}
+
+TEST_F(RecoverableReplicaTest, RequestsAnotherHelperAfterReceivingAnArrival)
+{
+    CallbackReplicaCode adaptive{extent_size, 1, copies};
+    conditions.change_machine_status(0, false);
+    adaptive.on_repair = [](size_t target, auto arrivals, auto output, auto request) {
+        EXPECT_EQ(target, 0u);
+        if (!request(1))
+            return decode_status::failure;
+        const auto first = arrivals->wait_pop();
+        if (!first)
+            return decode_status::failure;
+        EXPECT_EQ(first->shard_id, 1u);
+        if (!request(2))
+            return decode_status::failure;
+        const auto second = arrivals->wait_pop();
+        if (!second)
+            return decode_status::failure;
+        EXPECT_EQ(second->shard_id, 2u);
+        std::ranges::copy(second->data, output.begin());
+        return decode_status::success;
+    };
+    expect_contents(data.read_shard(0, 0, adaptive, conditions, scheduler), 0);
+}
+
+TEST_F(RecoverableReplicaTest, UnavailableRequestReturnsFalseWithoutAnArrival)
+{
+    CallbackReplicaCode adaptive{extent_size, 1, copies};
+    conditions.change_machine_status(0, false);
+    conditions.change_machine_status(1, false);
+    adaptive.on_repair = [](size_t, auto arrivals, auto output, auto request) {
+        EXPECT_FALSE(request(1));
+        EXPECT_FALSE(arrivals->try_pop().has_value());
+        if (!request(2))
+            return decode_status::failure;
+        const auto received = arrivals->wait_pop();
+        if (!received)
+            return decode_status::failure;
+        EXPECT_EQ(received->shard_id, 2u);
+        std::ranges::copy(received->data, output.begin());
+        return decode_status::success;
+    };
+    expect_contents(data.read_shard(0, 0, adaptive, conditions, scheduler), 0);
+}
+
+TEST_F(RecoverableReplicaTest, FinalizesDeliveryAfterRepairFailureOrException)
+{
+    CallbackReplicaCode failing{extent_size, 1, copies};
+    conditions.change_machine_status(0, false);
+    for (bool throws : {false, true})
+    {
+        failing.on_repair = [throws](size_t, auto, auto, auto request) -> decode_status {
+            EXPECT_TRUE(request(1));
+            if (throws)
+                throw std::runtime_error("Repair exception");
+            return decode_status::failure;
+        };
+        EXPECT_THROW(data.read_shard(0, 0, failing, conditions, scheduler), std::runtime_error);
+        expect_contents(data.read_shard(0, 0, code, conditions, scheduler), 0);
     }
 }

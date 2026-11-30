@@ -14,13 +14,9 @@ public:
     void encode(
         std::vector<std::span<std::byte const>> const &data_shards,
         std::vector<std::span<std::byte>> const &parity_shards) const override;
-    [[nodiscard]] std::optional<RepairDAG> plan_repair(
-        size_t shard_number,
-        size_t shard_size,
-        std::span<const size_t> unavailable_shards) const override;
-
     [[nodiscard]] virtual decode_status repair(
-        const RepairDAG &plan,
+        size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
-        std::span<std::byte> output) const override;
+        std::span<std::byte> output,
+        std::function<bool(size_t)> request_shard) const override;
 };

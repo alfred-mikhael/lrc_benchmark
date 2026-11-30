@@ -43,40 +43,27 @@ void ReplicaCode::encode(
     }
 }
 
-std::optional<RepairDAG> ReplicaCode::plan_repair(
-    size_t shard_number,
-    size_t shard_size,
-    std::span<const size_t> unavailable_shards) const
+decode_status ReplicaCode::repair(
+    size_t target_shard,
+    std::shared_ptr<ShardQueue> arrivals,
+    std::span<std::byte> output,
+    std::function<bool(size_t)> request_shard) const
 {
     size_t source = 0;
-    while (source < num_replicas && (source == shard_number || std::find(unavailable_shards.begin(), unavailable_shards.end(), source) != unavailable_shards.end()))
+    while (source < num_replicas
+           && (source == target_shard || !request_shard(source)))
         ++source;
     if (source == num_replicas)
-        return std::nullopt;
-    RepairDAG dag;
-    dag.target_shard = shard_number;
-    auto rinp = RepairInput{.shard_id = source};
-    auto rnode = RepairNode{.byte_size = shard_size, .operation = rinp};
-    dag.add_node(rnode);
-    dag.result = 0;
-    return dag;
-}
+        return decode_status::failure;
 
-decode_status ReplicaCode::repair(
-    const RepairDAG &plan,
-    std::shared_ptr<ShardQueue> arrivals,
-    std::span<std::byte> output) const
-{
-    auto shard_id = std::get_if<RepairInput>(&plan.nodes[0].operation)->shard_id;
-    std::optional<shard> received;
-    do
+    while (auto received = arrivals->wait_pop())
     {
-        received = arrivals->wait_pop();
-        if (received.has_value() && (*received).shard_id == shard_id)
-        {
-            std::ranges::copy((*received).data, output.begin());
-            return decode_status::success;
-        }
-    } while (received != std::nullopt);
+        if (received->shard_id != source)
+            continue;
+        if (received->data.size() != output.size())
+            return decode_status::failure;
+        std::ranges::copy(received->data, output.begin());
+        return decode_status::success;
+    }
     return decode_status::failure;
 }

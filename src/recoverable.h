@@ -31,11 +31,6 @@ private:
     std::span<const std::byte> read_available_shard(
         size_t extent_number, size_t shard_number) const;
 
-    // Replans until all input shards are available. The target is known to be
-    // unavailable; throws if the code cannot produce a supported repair plan.
-    RepairDAG find_plan(const LRC &code, const StorageConditions &conditions,
-                        size_t extent_number, size_t target, size_t bytes) const;
-
 public:
     Recoverable(const std::filesystem::path &path, size_t extent_size);
     Recoverable(size_t data_size, size_t extent_size);
@@ -58,13 +53,13 @@ public:
     size_t get_num_extents() const { return extents.size(); };
     size_t get_extent_size() const { return extent_size; };
 
-    // Reads a stored shard if its machine is alive; otherwise plans and executes
-    // repair into output. Replans with newly discovered unavailable helpers until
-    // a viable DAG is found. Helper reads do not recursively initiate repairs.
+    // Reads a stored shard if its machine is alive; otherwise lets the code
+    // request helpers and repair into output. Requests report unavailable shards
+    // without scheduling them. Helper reads do not recursively initiate repairs.
     // Indices are zero-based: data first, then parity at num_data_shards.
     // Requires valid indices and locations, a layout compatible with code, and
     // valid parity for repairs. Conditions remain unchanged throughout the call.
-    // Throws std::runtime_error if no supported plan exists or repair fails.
+    // Throws std::runtime_error if repair fails.
     // Healthy reads borrow extent storage; repaired reads borrow output and are
     // overwritten by the next repair. Storage replacement may invalidate either.
     // Calls sharing output or code workspace must not repair concurrently.

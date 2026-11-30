@@ -90,31 +90,6 @@ namespace
 
 }
 
-RepairDAG Recoverable::find_plan(const LRC &code, const StorageConditions &conditions,
-                                 size_t extent_number, size_t target, size_t bytes) const
-{
-    std::vector<size_t> unavailable{target};
-    for (;;)
-    {
-        auto plan = code.plan_repair(target, bytes, unavailable);
-        if (!plan)
-            throw std::runtime_error("No supported repair plan");
-        const auto previous_count = unavailable.size();
-        for (const auto &node : plan->nodes)
-        {
-            const auto *input = std::get_if<RepairInput>(&node.operation);
-            if (!input)
-                continue;
-            if (std::find(unavailable.begin(), unavailable.end(), input->shard_id) != unavailable.end())
-                throw std::runtime_error("Repair plan requests a known unavailable shard");
-            if (!conditions.get_machine_status(machine_for(conditions, extent_number, input->shard_id)))
-                unavailable.push_back(input->shard_id);
-        }
-        if (unavailable.size() == previous_count)
-            return std::move(*plan);
-    }
-}
-
 Recoverable::Recoverable(size_t data_size, size_t extent_size)
     : extent_size(extent_size), data_size(data_size)
 {
@@ -214,42 +189,25 @@ std::span<const std::byte> Recoverable::read_shard(
     DeliveryScheduler &scheduler)
 {
     const auto stored = read_available_shard(extent_number, shard_number);
-    const auto machine = machine_for(conditions, extent_number, shard_number);
-    std::optional<RepairDAG> plan;
-    std::vector<DeliveryScheduler::ScheduledShard> deliveries;
-    if (conditions.get_machine_status(machine))
-    {
-        deliveries.push_back({retrieval_delay(conditions, machine, stored.size()), {shard_number, stored}});
-    }
-    else
-    {
-        plan = find_plan(code, conditions, extent_number, shard_number, stored.size());
-        if (plan->target_shard != shard_number || plan->result >= plan->nodes.size() || plan->nodes[plan->result].byte_size != stored.size())
-            throw std::runtime_error("Invalid repair plan result");
-        for (const auto &node : plan->nodes)
-        {
-            const auto *input = std::get_if<RepairInput>(&node.operation);
-            if (!input)
-                continue;
-            const auto data = read_available_shard(extent_number, input->shard_id);
-            if (node.byte_size != data.size())
-                throw std::runtime_error("Repair input size does not match stored shard");
-            const auto source = machine_for(conditions, extent_number, input->shard_id);
-            deliveries.push_back({retrieval_delay(conditions, source, data.size()), {input->shard_id, data}});
-        }
-    }
     auto arrivals = std::make_shared<ShardQueue>();
     // A rejected start must not cancel an existing session. Once started,
     // always finalize delivery before destroying the local queue.
     scheduler.start(arrivals);
     try
     {
-        scheduler.schedule_batch(std::move(deliveries));
-        scheduler.finish_scheduling();
+        const auto request_shard = [&](size_t source) {
+            const auto data = read_available_shard(extent_number, source);
+            const auto machine = machine_for(conditions, extent_number, source);
+            if (!conditions.get_machine_status(machine))
+                return false;
+            scheduler.schedule({source, data}, retrieval_delay(conditions, machine, data.size()));
+            return true;
+        };
         std::span<const std::byte> result;
-        if (plan)
+        if (!request_shard(shard_number))
         {
-            const auto status = code.repair(*plan, arrivals, {output.get(), stored.size()});
+            const auto status = code.repair(shard_number, arrivals,
+                                            {output.get(), stored.size()}, request_shard);
             scheduler.cancel_and_wait();
             if (status != decode_status::success)
                 throw std::runtime_error("Shard repair failed");
@@ -257,6 +215,7 @@ std::span<const std::byte> Recoverable::read_shard(
         }
         else
         {
+            scheduler.finish_scheduling();
             const auto received = arrivals->wait_pop();
             scheduler.cancel_and_wait();
             if (!received)

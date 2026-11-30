@@ -3,10 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
+#include <functional>
 #include <span>
 #include <vector>
-#include "src/repair_dag.h"
 #include "src/shard_queue.h"
 
 enum class decode_status : bool
@@ -58,32 +57,20 @@ public:
     // or each other. On return, parity has been written and all workers finished.
     virtual void encode(std::vector<std::span<std::byte const>> const &data_shards, std::vector<std::span<std::byte>> const &parity_shards) const = 0;
 
-    // Builds a DAG for shard_number, with node byte lengths derived from
-    // shard_size (bytes per stored shard, including padding). Requires valid
-    // shard indices and shard_size divisible by the code's symbol_size.
-    // Indices are zero-based: data first, then parity. Retrieval inputs exclude
-    // the target and all known unavailable shards; missing shards may still
-    // appear as reconstructed intermediates. Other shards are assumed available.
-    // Returns nullopt if no supported plan exists under these exclusions.
-    // The caller may discover further failures and replan with a larger set.
-    // Planning and optional DAG optimization happen outside the timed repair.
-    // The plan owns its metadata and is not
-    // retained as mutable planning state in this LRC.
-    [[nodiscard]] virtual std::optional<RepairDAG> plan_repair(
-        size_t shard_number,
-        size_t shard_size,
-        std::span<const size_t> unavailable_shards) const = 0;
-
-    // Executes a valid DAG compatible with this code, for one extent.
-    // May return success before delivery closes.
-    // Success means output contains the reconstructed shard, while output is not meaningful
-    // during failures. All decoding workers finish before return.
-    // Uses preallocated workspace, assumed sufficient for all intermediate
-    // calculation buffers.
-    // The caller owns delivery threads and must join them before destroying the
-    // queue or its backing data, including when repair returns early.
+    // Reconstructs target_shard into output. Requests helpers through a callback
+    // that promptly schedules delivery and returns true, or returns false for
+    // an unavailable shard. Invalid requests and scheduling errors may throw.
+    // Each accepted request produces one arrival unless delivery fails and the
+    // queue closes. Requests use valid shard IDs other than the target.
+    // Invoke the callback serially during this call only; do not retain it.
+    // Submissions stay open during repair: track accepted requests rather than
+    // waiting for end-of-input. Return failure if insufficient helpers exist.
+    // Success means output is reconstructed; output is unspecified on failure.
+    // All decoding workers finish before return. The caller finalizes delivery
+    // on return or exception and keeps shard buffers alive until then.
     [[nodiscard]] virtual decode_status repair(
-        const RepairDAG &plan,
+        size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
-        std::span<std::byte> output) const = 0;
+        std::span<std::byte> output,
+        std::function<bool(size_t)> request_shard) const = 0;
 };
