@@ -149,7 +149,10 @@ void Recoverable::encode(const LRC &code)
         for (const auto &buffer : item.data_shards)
             data.emplace_back(buffer.get(), bytes);
         for (const auto &buffer : item.parity_shards)
+        {
+            std::fill_n(buffer.get(), bytes, std::byte{0});
             parity.emplace_back(buffer.get(), bytes);
+        }
         code.encode(data, parity);
     }
 }
@@ -195,7 +198,8 @@ std::span<const std::byte> Recoverable::read_shard(
     scheduler.start(arrivals);
     try
     {
-        const auto request_shard = [&](size_t source) {
+        const auto request_shard = [&](size_t source)
+        {
             const auto data = read_available_shard(extent_number, source);
             const auto machine = machine_for(conditions, extent_number, source);
             if (!conditions.get_machine_status(machine))
@@ -206,6 +210,7 @@ std::span<const std::byte> Recoverable::read_shard(
         std::span<const std::byte> result;
         if (!request_shard(shard_number))
         {
+            std::fill_n(output.get(), stored.size(), std::byte{0});
             const auto status = code.repair(shard_number, arrivals,
                                             {output.get(), stored.size()}, request_shard);
             scheduler.cancel_and_wait();

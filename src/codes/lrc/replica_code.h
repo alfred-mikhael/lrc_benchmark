@@ -14,6 +14,11 @@ public:
     void encode(
         std::vector<std::span<std::byte const>> const &data_shards,
         std::vector<std::span<std::byte>> const &parity_shards) const override;
+    [[nodiscard]] decode_status decode(
+        size_t target_shard,
+        std::span<const shard> received_data,
+        std::span<const shard> received_parity,
+        std::span<std::byte> output) const override;
     [[nodiscard]] virtual decode_status repair(
         size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,

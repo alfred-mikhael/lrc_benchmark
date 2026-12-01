@@ -53,11 +53,24 @@ public:
 
     // Requires the code's data/parity shard counts, equally sized shard buffers,
     // and byte lengths divisible by symbol_size. Input padding is initialized.
-    // Output buffers are allocated by the caller and must not overlap inputs
+    // Output buffers are zero initialized by the caller and must not overlap inputs
     // or each other. On return, parity has been written and all workers finished.
     virtual void encode(std::vector<std::span<std::byte const>> const &data_shards, std::vector<std::span<std::byte>> const &parity_shards) const = 0;
 
-    // Reconstructs target_shard into output. Requests helpers through a callback
+    // Reconstruct from available helpers without requesting or waiting for data.
+    // IDs use the layout's data-first numbering (local and global parity follow).
+    // Helpers must be distinct, exclude the target, and have output-sized buffers.
+    // Output must be zero initialized and must not overlap helper storage.
+    // Implementations select sufficient helpers; extra helpers are allowed.
+    // Return failure for invalid helpers, unsupported targets, or insufficient
+    // information. All decoding work finishes before return.
+    [[nodiscard]] virtual decode_status decode(
+        size_t target_shard,
+        std::span<const shard> received_data,
+        std::span<const shard> received_parity,
+        std::span<std::byte> output) const = 0;
+
+    // Reconstructs target_shard into zero-initialized output. Requests helpers through a callback
     // that promptly schedules delivery and returns true, or returns false for
     // an unavailable shard. Invalid requests and scheduling errors may throw.
     // Each accepted request produces one arrival unless delivery fails and the
