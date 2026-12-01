@@ -25,7 +25,7 @@ public:
         std::vector<machine_info> machines,
         std::unordered_map<std::pair<size_t, size_t>, size_t, shard_location_hash> locations,
         double mu, double sigma, std::uint64_t seed)
-        : StorageConditions(std::move(machines), std::move(locations)),
+        : StorageConditions(std::move(machines), std::move(locations), seed),
           generator(seed), distribution(make_distribution(mu, sigma)) {}
 
     // Each call advances the random sequence, even for the same shard or machine.

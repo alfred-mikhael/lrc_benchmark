@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 #include <unordered_map>
+#include <cstdint>
+#include <random>
 
 struct machine_info
 {
@@ -29,6 +31,7 @@ class StorageConditions
 {
     /* data */
     std::vector<machine_info> cluster_info;
+    std::mt19937_64 availability_generator;
     // Maps (extent number, shard number) to an index in cluster_info.
     std::unordered_map<std::pair<size_t, size_t>, size_t, shard_location_hash> shard_locations;
 
@@ -55,8 +58,10 @@ protected:
 public:
     StorageConditions(
         std::vector<machine_info> machines,
-        std::unordered_map<std::pair<size_t, size_t>, size_t, shard_location_hash> locations)
-        : cluster_info(std::move(machines)), shard_locations(std::move(locations))
+        std::unordered_map<std::pair<size_t, size_t>, size_t, shard_location_hash> locations,
+        std::uint64_t availability_seed = 42)
+        : cluster_info(std::move(machines)), availability_generator(availability_seed),
+          shard_locations(std::move(locations))
     {
         for (const auto &machine : cluster_info)
             validate_machine(machine);
@@ -82,6 +87,18 @@ public:
     void change_machine_status(size_t machine_index, bool alive)
     {
         cluster_info.at(machine_index).alive = alive;
+    }
+
+    // Advance one discrete time step: online machines fail with probability p,
+    // and offline machines recover with probability 1-p. Each machine is sampled
+    // independently. Call only between reads/repairs; locations are unchanged.
+    void advance_availability(double p)
+    {
+        if (!std::isfinite(p) || p < 0.0 || p > 1.0)
+            throw std::invalid_argument("Failure probability must be between zero and one");
+        std::bernoulli_distribution failed(p);
+        for (auto &machine : cluster_info)
+            machine.alive = !failed(availability_generator);
     }
 
     // Updates an existing shard's location; does not simulate a data transfer.

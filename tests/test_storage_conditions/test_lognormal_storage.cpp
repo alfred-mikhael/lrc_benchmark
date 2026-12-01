@@ -3,6 +3,28 @@
 #include <limits>
 #include "src/storage_conditions/lognormal_storage_condition.h"
 
+TEST(LognormalStorageTest, SeedControlsAvailabilityIndependentlyOfDelaySampling)
+{
+    const std::vector<machine_info> machines(16, {true, 0.0, 1.0});
+    LognormalStorageCondition first(machines, {}, 0.0, 1.0, 123);
+    LognormalStorageCondition same_seed(machines, {}, 0.0, 1.0, 123);
+    LognormalStorageCondition other_seed(machines, {}, 0.0, 1.0, 456);
+    bool differs = false;
+    for (size_t step = 0; step < 10; ++step)
+    {
+        first.get_retrieval_delay(0, 1000);
+        first.advance_availability(0.5);
+        same_seed.advance_availability(0.5);
+        other_seed.advance_availability(0.5);
+        for (size_t id = 0; id < machines.size(); ++id)
+        {
+            EXPECT_EQ(first.get_machine_status(id), same_seed.get_machine_status(id));
+            differs |= first.get_machine_status(id) != other_seed.get_machine_status(id);
+        }
+    }
+    EXPECT_TRUE(differs);
+}
+
 TEST(LognormalStorageTest, AddsCongestionToBaseline)
 {
     // Identical seeds isolate the deterministic baseline from the random delay.
