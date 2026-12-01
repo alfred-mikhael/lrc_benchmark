@@ -250,6 +250,17 @@ namespace
     }
 
 #ifndef NDEBUG
+    TEST(MatrixInverseTest, RejectsSingularMatrices)
+    {
+        MatrixGF256 zero(2);
+        EXPECT_DEATH(zero.inv(), "pivot_row < num_rows");
+
+        MatrixGF256 duplicate_rows(2);
+        duplicate_rows(0, 0) = duplicate_rows(1, 0) = 1;
+        duplicate_rows(0, 1) = duplicate_rows(1, 1) = 2;
+        EXPECT_DEATH(duplicate_rows.inv(), "pivot_row < num_rows");
+    }
+
     TEST(MatrixInverseTest, RejectsNonsquareMatrices)
     {
         MatrixGF256 matrix(2, 3);

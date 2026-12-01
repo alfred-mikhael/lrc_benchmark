@@ -187,6 +187,7 @@ public:
             while (work(pivot_row, col) == 0)
             {
                 pivot_row++;
+                assert(pivot_row < num_rows);
             }
             // swap rows
             for (size_t i = 0; i < num_cols; i++)
