@@ -1,10 +1,15 @@
 #pragma once
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cassert>
+#include <span>
+#include <immintrin.h>
 
 class GF256
 {
     // GF(256): polynomial 0x11D, primitive element 0x02.
+    inline static const __m256i fma_mask = _mm256_set1_epi8(0x0F);
     // Repeat the 255-element cycle to avoid modulo in multiplication and division.
     static constexpr std::uint8_t exp_table[510] = {
         0x01,
@@ -779,11 +784,26 @@ class GF256
     };
 
 public:
-    static inline uint8_t mult(uint8_t a, uint8_t b)
+    static constexpr uint8_t mult(uint8_t a, uint8_t b)
     {
         if (a == 0 || b == 0)
             return 0;
         return exp_table[log_table[a] + log_table[b]];
+    }
+
+    // All 256 constant multipliers occupy 64 KiB; a fixed-factor loop uses
+    // just one 256-byte row. Generated at compile time, shared across callers.
+    static const std::array<uint8_t, 256> &multiplication_table(uint8_t factor)
+    {
+        alignas(64) static constexpr auto tables = []
+        {
+            std::array<std::array<uint8_t, 256>, 256> result{};
+            for (std::size_t a = 0; a < result.size(); ++a)
+                for (std::size_t b = 0; b < result[a].size(); ++b)
+                    result[a][b] = mult(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+            return result;
+        }();
+        return tables[factor];
     }
     static inline uint8_t div(uint8_t a, uint8_t b)
     {
@@ -798,5 +818,97 @@ public:
         // can't use ~log_table[a] because of integer promotion
         // which interprets that as a signed integer.
         return exp_table[255 - log_table[a]];
+    }
+    static const __m256i lo_nib(uint8_t factor)
+    {
+        alignas(32) static constexpr auto tables = []
+        {
+            std::array<std::array<uint8_t, 32>, 256> result{};
+            for (size_t i = 0; i < result.size(); ++i)
+            {
+                for (size_t j = 0; j < 16; ++j)
+                {
+                    result[i][j] = mult(static_cast<uint8_t>(i),
+                                        static_cast<uint8_t>(j));
+                    result[i][16 + j] = result[i][j];
+                }
+            }
+            return result;
+        }();
+
+        return _mm256_load_si256(
+            reinterpret_cast<const __m256i *>(tables[factor].data()));
+    }
+    static const __m256i hi_nib(uint8_t factor)
+    {
+        alignas(32) static constexpr auto tables = []
+        {
+            std::array<std::array<uint8_t, 32>, 256> result{};
+            for (size_t i = 0; i < result.size(); ++i)
+            {
+                for (size_t j = 0; j < 16; ++j)
+                {
+                    result[i][j] = mult(static_cast<uint8_t>(i),
+                                        16 * static_cast<uint8_t>(j));
+                    result[i][16 + j] = result[i][j];
+                }
+            }
+            return result;
+        }();
+
+        return _mm256_load_si256(
+            reinterpret_cast<const __m256i *>(tables[factor].data()));
+    }
+
+    static inline constexpr void fma_avx2(__m256i &a, __m256i b, uint8_t c)
+    {
+        __m256i lo = lo_nib(c);
+        __m256i hi = hi_nib(c);
+
+        // split bytes into high / low nibbles
+        lo = _mm256_shuffle_epi8(lo, _mm256_and_si256(b, GF256::fma_mask));
+        hi = _mm256_shuffle_epi8(hi, _mm256_and_si256(_mm256_srli_epi16(b, 4), GF256::fma_mask));
+        lo = _mm256_xor_si256(lo, hi);
+        a = _mm256_xor_si256(a, lo);
+    }
+    static inline constexpr void fma_avx2(__m256i &a, __m256i b, __m256i lo, __m256i hi)
+    {
+        // split bytes into high / low nibbles
+        lo = _mm256_shuffle_epi8(lo, _mm256_and_si256(b, GF256::fma_mask));
+        hi = _mm256_shuffle_epi8(hi, _mm256_and_si256(_mm256_srli_epi16(b, 4), GF256::fma_mask));
+        lo = _mm256_xor_si256(lo, hi);
+        a = _mm256_xor_si256(a, lo);
+    }
+    static inline constexpr uint8_t reduce16(uint16_t poly)
+    {
+        for (int bit = 15; bit >= 8; --bit)
+        {
+            if (poly & (1 << bit))
+            {
+                poly ^= (0x11D << (bit - 8));
+            }
+        }
+        return static_cast<uint8_t>(poly);
+    }
+    static inline uint8_t dot_avx2(std::span<uint8_t const> const a, std::span<uint8_t const> const b)
+    {
+        assert(a.size() == b.size());
+        __m128i vaccum = _mm_setzero_si128();
+        size_t i = 0;
+        for (; a.size() - i >= 4; i += 4)
+        {
+            // Pack into the low 64 bits in opposite orders. The convolution's
+            // coefficient at bits 48..63 is the XOR of four polynomial products.
+            const __m128i va = _mm_set_epi16(0, 0, 0, 0, a[i + 3], a[i + 2], a[i + 1], a[i]);
+            const __m128i vb = _mm_set_epi16(0, 0, 0, 0, b[i], b[i + 1], b[i + 2], b[i + 3]);
+            const __m128i product = _mm_clmulepi64_si128(va, vb, 0x00);
+            vaccum = _mm_xor_si128(vaccum, product);
+        }
+        uint8_t res = GF256::reduce16(static_cast<uint16_t>(_mm_extract_epi16(vaccum, 3)));
+        for (; i < a.size(); i++)
+        {
+            res ^= GF256::mult(a[i], b[i]);
+        }
+        return res;
     }
 };

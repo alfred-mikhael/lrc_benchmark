@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cassert>
 #include <vector>
+#include <immintrin.h>
 
-#define CRS_REDUNDANCY 3
+#define CRS_REDUNDANCY 2
+static constexpr size_t BLOCK_SIZE = 16 * 1024;
 
 using std::span;
 namespace
@@ -55,17 +57,44 @@ namespace
     void compute_residuals(span<shard const> data, span<shard const> parity, MatrixGF256 const &enc, span<span<uint8_t>> residuals, uint8_t num_data_shards)
     {
         assert(parity.size() == residuals.size());
-        for (size_t i = 0; i < parity.size(); i++)
+        const size_t shard_size = residuals[0].size();
+        const size_t block_count = (shard_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+#pragma omp parallel for
+        for (size_t block = 0; block < block_count; block++)
         {
-            auto p = parity[i];
-            std::copy(p.data.begin(), p.data.end(), std::as_writable_bytes(residuals[i]).begin());
-            for (auto ds : data)
+            const size_t begin = block * BLOCK_SIZE;
+            const size_t end = std::min(shard_size, (block + 1) * BLOCK_SIZE);
+            for (size_t i = 0; i < parity.size(); i++)
             {
-                // fused multiply-add operation
-                auto factor = enc(p.shard_id - num_data_shards, ds.shard_id);
-                for (size_t k = 0; k < ds.data.size(); k++)
+                auto p = parity[i];
+                std::copy(p.data.begin() + begin, p.data.begin() + end,
+                          std::as_writable_bytes(residuals[i]).begin() + begin);
+                for (auto ds : data)
                 {
-                    residuals[i][k] ^= GF256::mult(factor, std::to_integer<uint8_t>(ds.data[k]));
+                    auto factor = enc(p.shard_id - num_data_shards, ds.shard_id);
+                    // avoid repeated loads inside hot loop
+                    auto const rdest = residuals[i].data();
+                    auto const ddest = ds.data.data();
+                    auto const lo = GF256::lo_nib(factor);
+                    auto const hi = GF256::hi_nib(factor);
+                    size_t k = begin;
+                    for (; end - k >= 64; k += 64)
+                    {
+                        auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rdest + k));
+                        auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ddest + k));
+                        auto aa = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rdest + k + 32));
+                        auto bb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ddest + k + 32));
+                        GF256::fma_avx2(a, b, lo, hi);
+                        GF256::fma_avx2(aa, bb, lo, hi);
+                        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rdest + k), a);
+                        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rdest + k + 32), aa);
+                    }
+                    const auto &products = GF256::multiplication_table(factor);
+                    for (; k < end; k++)
+                    {
+                        residuals[i][k] ^= products[std::to_integer<uint8_t>(ds.data[k])];
+                    }
                 }
             }
         }
@@ -197,12 +226,31 @@ decode_status CauchyReedSolomonCode::decode(
     }
     auto dec = to_inv.inv();
     size_t target_row = std::find(missing_data.begin(), missing_data.end(), target_shard) - missing_data.begin();
+    auto dec_row = dec.get_row(target_row);
     // reconstruct target
-    for (size_t i = 0; i < output.size(); i++)
+    size_t num_blocks = (output.size() + BLOCK_SIZE - 1) / BLOCK_SIZE;
+#pragma omp parallel for
+    for (size_t block = 0; block < num_blocks; block++)
     {
-        for (size_t j = 0; j < residuals.size(); j++)
+        size_t begin = block * BLOCK_SIZE;
+        size_t end = std::min(output.size(), (block + 1) * BLOCK_SIZE);
+        size_t i = begin;
+        for (; end - i >= 32; i += 32)
         {
-            output[i] ^= static_cast<std::byte>(GF256::mult(residuals[j][i], dec(target_row, j)));
+            __m256i a = _mm256_loadu_si256(reinterpret_cast<__m256i *>(output.data() + i));
+            for (size_t j = 0; j < residuals.size(); j++)
+            {
+                __m256i b = _mm256_loadu_si256(reinterpret_cast<__m256i *>(residuals[j].data() + i));
+                GF256::fma_avx2(a, b, dec_row[j]);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(output.data() + i), a);
+        }
+        for (; i < end; i++)
+        {
+            for (size_t j = 0; j < residuals.size(); j++)
+            {
+                output[i] ^= static_cast<std::byte>(GF256::mult(residuals[j][i], dec(target_row, j)));
+            }
         }
     }
     return decode_status::success;

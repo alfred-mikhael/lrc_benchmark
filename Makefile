@@ -6,7 +6,8 @@ CXXFLAGS ?= -std=c++23 -Wall -Wextra
 TEST_CXXFLAGS ?= -O0 -g
 TEST_LDLIBS ?= -lgtest_main -lgtest
 TEST_ARGS ?=
-BENCHMARK_CXXFLAGS ?= -O3
+BENCHMARK_CXXFLAGS ?= -O3 -mpclmul -mavx2 -g
+OPENMP_FLAGS ?= -fopenmp
 
 BUILD_DIR := build
 TEST_BUILD_DIR := $(BUILD_DIR)/test
@@ -37,18 +38,18 @@ benchmark: $(BENCHMARK_BINARIES)
 
 $(BENCHMARK_BINARIES): $(BUILD_DIR)/%: $(BENCHMARK_BUILD_DIR)/%.o $(BENCHMARK_OBJECTS) $(BENCHMARK_CONFIG) $(BENCHMARK_SOURCE_LIST) Makefile
 	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(BENCHMARK_CXXFLAGS) $(LDFLAGS) $< $(BENCHMARK_OBJECTS) -pthread $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(BENCHMARK_CXXFLAGS) $(OPENMP_FLAGS) $(LDFLAGS) $< $(BENCHMARK_OBJECTS) -pthread $(LDLIBS) -o $@
 
 $(BENCHMARK_BUILD_DIR)/%.o: %.cpp $(BENCHMARK_CONFIG) Makefile
 	mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(BENCHMARK_CXXFLAGS) -pthread -MMD -MP -c $< -o $@
+	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(BENCHMARK_CXXFLAGS) $(OPENMP_FLAGS) -pthread -MMD -MP -c $< -o $@
 
 $(TEST_BINARY): $(OBJECTS) $(TEST_CONFIG) $(TEST_SOURCE_LIST) Makefile
-	$(CXX) $(CXXFLAGS) $(TEST_CXXFLAGS) $(LDFLAGS) $(OBJECTS) -pthread $(TEST_LDLIBS) $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(TEST_CXXFLAGS) $(OPENMP_FLAGS) $(LDFLAGS) $(OBJECTS) -pthread $(TEST_LDLIBS) $(LDLIBS) -o $@
 
 $(TEST_BUILD_DIR)/%.o: %.cpp $(TEST_CONFIG) Makefile
 	mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(TEST_CXXFLAGS) -pthread -MMD -MP -c $< -o $@
+	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(TEST_CXXFLAGS) $(OPENMP_FLAGS) -pthread -MMD -MP -c $< -o $@
 
 # Check on every invocation, but change timestamps only when contents change.
 $(TEST_CONFIG): CONFIG_CXXFLAGS = $(TEST_CXXFLAGS)
@@ -59,6 +60,7 @@ $(TEST_CONFIG) $(BENCHMARK_CONFIG): FORCE
 	@printf '%s\n' $(call shell_quote,CXX=$(CXX)) \
 	    $(call shell_quote,CPPFLAGS=$(CPPFLAGS)) \
 	    $(call shell_quote,CXXFLAGS=$(CXXFLAGS)) \
+	    $(call shell_quote,OPENMP_FLAGS=$(OPENMP_FLAGS)) \
 	    $(call shell_quote,CONFIG_CXXFLAGS=$(CONFIG_CXXFLAGS)) \
 	    $(call shell_quote,LDFLAGS=$(LDFLAGS)) \
 	    $(call shell_quote,CONFIG_LDLIBS=$(CONFIG_LDLIBS)) \

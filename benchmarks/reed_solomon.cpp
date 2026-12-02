@@ -1,5 +1,6 @@
 #include "utils.h"
 #include "src/codes/lrc/cauchy_reed_solomon.h"
+#include <omp.h>
 
 namespace
 {
@@ -68,9 +69,9 @@ namespace
         verify_output(output, expected);
     }
 
-    void run_benchmark()
+    void run_benchmark(uint16_t thread_count)
     {
-        CauchyReedSolomonCode code(data_count, parity_count, 0, 1);
+        CauchyReedSolomonCode code(data_count, parity_count, 0, thread_count);
         const auto buffers = make_shards(code);
         auto conditions = make_conditions(buffers.size());
         const double p = failure_probability(buffers.size());
@@ -89,11 +90,15 @@ namespace
     }
 }
 
-int main()
+int main(int argc, char **argv)
 {
     try
     {
-        run_benchmark();
+        const auto options = benchmark::parse_options(argc, argv, false);
+        omp_set_dynamic(0);
+        omp_set_num_threads(options.thread_count);
+        std::cout << "Threads: " << options.thread_count << '\n';
+        run_benchmark(options.thread_count);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

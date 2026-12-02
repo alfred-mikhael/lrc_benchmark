@@ -1,0 +1,145 @@
+----------- naive implementation ------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=19.820425 ms, median=19.897532 ms, variance=85.446292 ms^2, p90=30.263272 ms, p99=52.835399 ms
+Failure: n=43, mean=0.000078 ms, median=0.000043 ms, variance=0.000000 ms^2, p90=0.000184 ms, p99=0.000332 ms
+----------- per factor product tables -----
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=12.159195 ms, median=13.226494 ms, variance=25.029387 ms^2, p90=18.799808 ms, p99=23.794107 ms
+Failure: n=43, mean=0.000058 ms, median=0.000040 ms, variance=0.000000 ms^2, p90=0.000085 ms, p99=0.000337 ms
+---------- openmp paralell computation of residuals ----
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=6.463372 ms, median=6.826587 ms, variance=7.082602 ms^2, p90=10.267801 ms, p99=13.022347 ms
+Failure: n=43, mean=0.000048 ms, median=0.000043 ms, variance=0.000000 ms^2, p90=0.000064 ms, p99=0.000109 ms
+---------- openmp parallel computation split over byte range (less thread overhead) ------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=5.587982 ms, median=5.817290 ms, variance=5.202595 ms^2, p90=8.777726 ms, p99=11.323312 ms
+Failure: n=43, mean=0.000050 ms, median=0.000047 ms, variance=0.000000 ms^2, p90=0.000067 ms, p99=0.000096 ms
+---------- single threaded AVX2 implementation ---------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=3.503139 ms, median=3.453112 ms, variance=1.927770 ms^2, p90=5.528947 ms, p99=7.388880 ms
+Failure: n=43, mean=0.000057 ms, median=0.000045 ms, variance=0.000000 ms^2, p90=0.000089 ms, p99=0.000115 ms
+--------- AVX2 implementation with 2 threads ------------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=3.029142 ms, median=3.010552 ms, variance=1.799027 ms^2, p90=4.938013 ms, p99=6.657636 ms
+Failure: n=43, mean=0.000043 ms, median=0.000040 ms, variance=0.000000 ms^2, p90=0.000053 ms, p99=0.000072 ms
+--------- AVX2 implementation with 4 threads --------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=3.085902 ms, median=3.030883 ms, variance=1.759413 ms^2, p90=4.934606 ms, p99=6.548586 ms
+Failure: n=43, mean=0.000050 ms, median=0.000047 ms, variance=0.000000 ms^2, p90=0.000065 ms, p99=0.000099 ms
+--------- AVX2 dot product implementation single threaded --------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=21.501522 ms, median=20.711600 ms, variance=10.763085 ms^2, p90=25.206197 ms, p99=33.127120 ms
+Failure: n=43, mean=0.000063 ms, median=0.000054 ms, variance=0.000000 ms^2, p90=0.000099 ms, p99=0.000153 ms
+Too many allocations and frees needed. Usually have few residuals so this doesn't help.
+--------- AVX2 operations in target reconstruction + compute residuals, single threaded -----------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=1.982265 ms, median=1.811474 ms, variance=1.234676 ms^2, p90=3.543969 ms, p99=5.514607 ms
+Failure: n=43, mean=0.000094 ms, median=0.000069 ms, variance=0.000000 ms^2, p90=0.000170 ms, p99=0.000443 ms
+---------- AVX2 operations in target reconstruction + compute residuals, 2 threads -----------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=0.943871 ms, median=0.819949 ms, variance=0.318147 ms^2, p90=1.625500 ms, p99=2.350127 ms
+Failure: n=43, mean=0.000059 ms, median=0.000050 ms, variance=0.000000 ms^2, p90=0.000080 ms, p99=0.000225 ms
+---------- remove unnecessary allocations in fma_avx2, 2 threads ------------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=0.832011 ms, median=0.725892 ms, variance=0.171423 ms^2, p90=1.477136 ms, p99=1.989752 ms
+Failure: n=43, mean=0.000049 ms, median=0.000045 ms, variance=0.000000 ms^2, p90=0.000056 ms, p99=0.000136 ms
+---------- loop unrolling in compute_residual, 2 threads -------------
+Reed-Solomon decoding: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=1000, seed=42, failure probability=0.125000, availability steps=1233
+Population variance; linearly interpolated percentiles.
+Success: n=957, mean=0.844812 ms, median=0.736666 ms, variance=0.177043 ms^2, p90=1.464534 ms, p99=1.996607 ms
+Failure: n=43, mean=0.000043 ms, median=0.000040 ms, variance=0.000000 ms^2, p90=0.000058 ms, p99=0.000062 ms
+
+
+---------- end-to-end repair with 0 redundancy ----------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=10000 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=74.207478 ms, median=56.874422 ms, variance=3022.952543 ms^2, p90=129.872245 ms, p99=320.057468 ms
+Failure: n=9, mean=0.299884 ms, median=0.283092 ms, variance=0.004002 ms^2, p90=0.366732 ms, p99=0.442849 ms
+-------- end-to-end repair with 1 redundancy -----------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=10000 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=46.341429 ms, median=40.135065 ms, variance=655.179205 ms^2, p90=68.161805 ms, p99=122.330372 ms
+Failure: n=9, mean=0.279876 ms, median=0.295812 ms, variance=0.002761 ms^2, p90=0.327558 ms, p99=0.330415 ms
+------- end-to-end repair with 2 redundancy -----------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=10000 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=38.861216 ms, median=32.710352 ms, variance=423.055153 ms^2, p90=59.959074 ms, p99=121.293017 ms
+Failure: n=9, mean=0.214371 ms, median=0.202446 ms, variance=0.009887 ms^2, p90=0.342823 ms, p99=0.358856 ms
+-------- end-to-end repair with 3 redundancy ----------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=10000 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=40.833917 ms, median=32.985967 ms, variance=1291.348372 ms^2, p90=62.002895 ms, p99=161.786898 ms
+Failure: n=9, mean=0.206268 ms, median=0.188853 ms, variance=0.008800 ms^2, p90=0.339467 ms, p99=0.346895 ms
+--------- end-to-end repair with 0 redundancy, less random latency ---------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=100 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=3.357269 ms, median=2.923014 ms, variance=1.272415 ms^2, p90=5.120829 ms, p99=6.495266 ms
+Failure: n=9, mean=0.124503 ms, median=0.101322 ms, variance=0.002498 ms^2, p90=0.190047 ms, p99=0.207415 ms
+--------- end-to-end repair with 1 redundancy, less random latency ---------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=100 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=2.884355 ms, median=2.649801 ms, variance=0.467649 ms^2, p90=3.958154 ms, p99=5.017742 ms
+Failure: n=9, mean=0.105856 ms, median=0.106455 ms, variance=0.002081 ms^2, p90=0.157532 ms, p99=0.195491 ms
+-------- end-to-end repair with 2 redundancy, less random latency ---------
+Threads: 2
+End-to-end repair (rs), including output clearing, requests, delivery, decoding, and scheduler cleanup.
+Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.
+Added lognormal congestion: median=100 us, log-space sigma=1
+End-to-end: 12 data + 4 parity, 1048576 bytes/shard, one machine/shard
+Repetitions=250, seed=42, failure probability=0.125000, availability steps=307
+Population variance; linearly interpolated percentiles.
+Success: n=241, mean=2.889084 ms, median=2.706789 ms, variance=0.321236 ms^2, p90=3.872769 ms, p99=4.411511 ms
+Failure: n=9, mean=0.099186 ms, median=0.100886 ms, variance=0.001043 ms^2, p90=0.133686 ms, p99=0.137724 ms

@@ -29,6 +29,67 @@ TEST(GF256Test, MultiplicationMatchesPolynomialReferenceForEveryPair)
                 << "a=" << a << ", b=" << b;
 }
 
+TEST(GF256Test, ConstantMultiplicationTablesMatchPolynomialReferenceForEveryPair)
+{
+    for (unsigned factor = 0; factor < 256; ++factor)
+    {
+        const auto &products = GF256::multiplication_table(static_cast<uint8_t>(factor));
+        for (unsigned value = 0; value < 256; ++value)
+            ASSERT_EQ(products[value], polynomial_product(factor, value))
+                << "factor=" << factor << ", value=" << value;
+    }
+}
+
+TEST(GF256Test, FmaAvx2MatchesPolynomialReferenceForEveryByteCombination)
+{
+    std::array<uint8_t, 32> input{}, products{}, output{};
+    for (unsigned factor = 0; factor < 256; ++factor)
+    {
+        for (unsigned base = 0; base < 256; base += input.size())
+        {
+            for (size_t lane = 0; lane < input.size(); ++lane)
+            {
+                // Mix adjacent bytes and give the two 128-bit lanes different inputs.
+                input[lane] = static_cast<uint8_t>(base + 17 * lane);
+                products[lane] = polynomial_product(input[lane], factor);
+            }
+            const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(input.data()));
+            for (unsigned accumulator = 0; accumulator < 256; ++accumulator)
+            {
+                output.fill(static_cast<uint8_t>(accumulator));
+                auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(output.data()));
+                GF256::fma_avx2(a, b, static_cast<uint8_t>(factor));
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(output.data()), a);
+                for (size_t lane = 0; lane < output.size(); ++lane)
+                    ASSERT_EQ(output[lane], accumulator ^ products[lane])
+                        << "factor=" << factor << ", input=" << unsigned(input[lane])
+                        << ", accumulator=" << accumulator << ", lane=" << lane;
+            }
+        }
+    }
+}
+
+TEST(GF256Test, FmaAvx2AccumulatesRepeatedCallsWithDistinctLaneValues)
+{
+    std::array<uint8_t, 32> input{}, expected{}, output{};
+    for (size_t lane = 0; lane < expected.size(); ++lane)
+        expected[lane] = static_cast<uint8_t>(lane * 7 + 3);
+    auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(expected.data()));
+    for (unsigned factor = 0; factor < 256; ++factor)
+    {
+        for (size_t lane = 0; lane < input.size(); ++lane)
+        {
+            input[lane] = static_cast<uint8_t>(factor + lane * 19);
+            expected[lane] ^= polynomial_product(input[lane], factor);
+        }
+        const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(input.data()));
+        GF256::fma_avx2(a, b, static_cast<uint8_t>(factor));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(output.data()), a);
+        for (size_t lane = 0; lane < output.size(); ++lane)
+            ASSERT_EQ(output[lane], expected[lane]) << "factor=" << factor << ", lane=" << lane;
+    }
+}
+
 TEST(GF256Test, DivisionReversesReferenceMultiplicationForEveryNonzeroDivisor)
 {
     for (unsigned quotient = 0; quotient < 256; ++quotient)

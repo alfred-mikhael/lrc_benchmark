@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef BENCHMARK_REPETITIONS
-#define BENCHMARK_REPETITIONS 100
+#define BENCHMARK_REPETITIONS 250
 #endif
 #ifndef BENCHMARK_DATA_SHARDS
 #define BENCHMARK_DATA_SHARDS 12
@@ -16,7 +16,7 @@
 #define BENCHMARK_SEED 42
 #endif
 #ifndef BENCHMARK_CONGESTION_MEDIAN_US
-#define BENCHMARK_CONGESTION_MEDIAN_US 10000.0
+#define BENCHMARK_CONGESTION_MEDIAN_US 100.0
 #endif
 #ifndef BENCHMARK_CONGESTION_SIGMA
 #define BENCHMARK_CONGESTION_SIGMA 1.0
@@ -26,6 +26,8 @@
 #include "src/storage_conditions/lognormal_storage_condition.h"
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -45,6 +47,43 @@ namespace benchmark
     inline constexpr double congestion_sigma = BENCHMARK_CONGESTION_SIGMA;
     static_assert(BENCHMARK_REPETITIONS > 0 && shard_bytes > 0);
     static_assert(congestion_median_us > 0.0 && congestion_sigma > 0.0);
+
+    struct Options
+    {
+        uint16_t thread_count = 1;
+        std::string_view code = "rs";
+    };
+
+    inline Options parse_options(int argc, char **argv, bool allow_code_selection)
+    {
+        const char *usage = allow_code_selection
+                                ? "Usage: main [-n <thread_count>] [rs|replica]"
+                                : "Usage: reed_solomon [-n <thread_count>]";
+        Options options;
+        bool code_selected = false;
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string_view argument = argv[i];
+            if (argument == "-n")
+            {
+                if (++i == argc)
+                    throw std::invalid_argument(usage);
+                const std::string_view value = argv[i];
+                const auto [end, error] = std::from_chars(
+                    value.data(), value.data() + value.size(), options.thread_count);
+                if (error != std::errc{} || end != value.data() + value.size() || options.thread_count == 0)
+                    throw std::invalid_argument("Thread count must be an integer from 1 to 65535");
+            }
+            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "replica"))
+            {
+                options.code = argument;
+                code_selected = true;
+            }
+            else
+                throw std::invalid_argument(usage);
+        }
+        return options;
+    }
 
     inline double elapsed_ms(Clock::time_point start)
     {

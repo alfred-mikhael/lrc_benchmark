@@ -3,12 +3,13 @@
 #include "src/codes/lrc/replica_code.h"
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
+#include <omp.h>
 
 namespace
 {
     using namespace benchmark;
 
-    std::unique_ptr<LRC> make_code(std::string_view name)
+    std::unique_ptr<LRC> make_code(std::string_view name, uint16_t thread_count)
     {
         if (name == "rs")
         {
@@ -16,11 +17,11 @@ namespace
             static_assert(BENCHMARK_PARITY_SHARDS > 0 && BENCHMARK_PARITY_SHARDS <= 255);
             static_assert(BENCHMARK_DATA_SHARDS + BENCHMARK_PARITY_SHARDS <= 256);
             return std::make_unique<CauchyReedSolomonCode>(
-                BENCHMARK_DATA_SHARDS, BENCHMARK_PARITY_SHARDS, 0, 1);
+                BENCHMARK_DATA_SHARDS, BENCHMARK_PARITY_SHARDS, 0, thread_count);
         }
         if (name == "replica")
-            return std::make_unique<ReplicaCode>(0, 1, BENCHMARK_PARITY_SHARDS + 1);
-        throw std::invalid_argument("Usage: benchmark [rs|replica]");
+            return std::make_unique<ReplicaCode>(0, thread_count, BENCHMARK_PARITY_SHARDS + 1);
+        throw std::invalid_argument("Unknown code");
     }
 
     void initialize_data(Recoverable &storage, const LRC &code)
@@ -87,11 +88,12 @@ int main(int argc, char **argv)
 {
     try
     {
-        if (argc > 2)
-            throw std::invalid_argument("Usage: benchmark [rs|replica]");
-        const std::string_view name = argc == 2 ? argv[1] : "rs";
-        const auto code = make_code(name);
-        run_benchmark(*code, name);
+        const auto options = benchmark::parse_options(argc, argv, true);
+        omp_set_dynamic(0);
+        omp_set_num_threads(options.thread_count);
+        const auto code = make_code(options.code, options.thread_count);
+        std::cout << "Threads: " << options.thread_count << '\n';
+        run_benchmark(*code, options.code);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

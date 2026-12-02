@@ -160,6 +160,11 @@ public:
                 out(i, j) = row_product(i, other, j);
     }
 
+    std::span<uint8_t const> get_row(size_t row) const
+    {
+        return {data.get() + row * num_cols, num_cols};
+    }
+
     // assumes that the matrix is invertible.
     MatrixGF256 inv() const
     {
