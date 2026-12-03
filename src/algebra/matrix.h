@@ -223,3 +223,23 @@ public:
         return ret;
     }
 };
+
+class MatrixGF2
+{
+private:
+    size_t num_rows;
+    size_t num_cols;
+    std::unique_ptr<uint8_t[]> data;
+
+public:
+    MatrixGF2(size_t num_rows, size_t num_cols) : num_rows(num_rows), num_cols(num_cols) {};
+    uint8_t const &operator()(size_t i, size_t j) const
+    {
+        return data[i * num_cols + j];
+    }
+
+    uint8_t &operator()(size_t i, size_t j)
+    {
+        return const_cast<uint8_t &>(std::as_const(*this)(i, j));
+    }
+};

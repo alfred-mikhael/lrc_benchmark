@@ -6,7 +6,7 @@ private:
     size_t num_replicas;
 
 public:
-    ReplicaCode(size_t workspace_size, uint16_t num_threads, size_t num_replicas);
+    ReplicaCode(uint16_t num_threads, size_t num_replicas);
     [[nodiscard]] size_t num_data_shards() const noexcept override;
     [[nodiscard]] size_t num_local_shards() const noexcept override;
     [[nodiscard]] size_t num_global_shards() const noexcept override;

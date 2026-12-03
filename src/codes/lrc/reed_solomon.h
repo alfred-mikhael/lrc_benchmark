@@ -5,7 +5,7 @@
 /**
  * Reed Solomon erasure code using Cauchy matrix.
  */
-class CauchyReedSolomonCode : public LRC
+class ReedSolomonCode : public LRC
 {
 private:
     // number of data points
@@ -17,7 +17,7 @@ private:
     void init_enc_matrix();
 
 public:
-    CauchyReedSolomonCode(uint8_t k, uint8_t r, size_t workspace_size, uint16_t num_threads);
+    ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads);
 
     [[nodiscard]] size_t num_data_shards() const noexcept override;
 

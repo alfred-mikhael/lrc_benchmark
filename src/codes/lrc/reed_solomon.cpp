@@ -1,4 +1,4 @@
-#include "cauchy_reed_solomon.h"
+#include "reed_solomon.h"
 #include "src/algebra/gf256.h"
 #include <algorithm>
 #include <cassert>
@@ -54,13 +54,13 @@ namespace
     // Computes the residuals by subtracting the contribution of the shards in `data` to
     // the shards in `parity` as given by `enc`. Takes time O(p * d * L), where p is
     // the number of parity shards, d is the number of data shards, and L is the shard size.
-    void compute_residuals(span<shard const> data, span<shard const> parity, MatrixGF256 const &enc, span<span<uint8_t>> residuals, uint8_t num_data_shards)
+    void compute_residuals(span<shard const> data, span<shard const> parity, MatrixGF256 const &enc, span<span<uint8_t>> residuals, uint8_t num_data_shards, uint16_t num_threads)
     {
         assert(parity.size() == residuals.size());
         const size_t shard_size = residuals[0].size();
         const size_t block_count = (shard_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-#pragma omp parallel for
+#pragma omp parallel for num_threads(num_threads)
         for (size_t block = 0; block < block_count; block++)
         {
             const size_t begin = block * BLOCK_SIZE;
@@ -101,7 +101,7 @@ namespace
     }
 };
 
-void CauchyReedSolomonCode::init_enc_matrix()
+void ReedSolomonCode::init_enc_matrix()
 {
     for (uint8_t i = 0; i < r; i++)
     {
@@ -112,28 +112,27 @@ void CauchyReedSolomonCode::init_enc_matrix()
     }
 }
 
-CauchyReedSolomonCode::CauchyReedSolomonCode(uint8_t k, uint8_t r, size_t workspace_size, uint16_t num_threads)
+ReedSolomonCode::ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads)
     : k(k), r(r), enc(r, k)
 {
     assert(k > 0);
     assert(size_t{k} + r <= 256);
-    this->workspace_size = workspace_size;
     this->num_threads = num_threads;
     init_enc_matrix();
 }
 
-size_t CauchyReedSolomonCode::num_data_shards() const noexcept { return k; }
+size_t ReedSolomonCode::num_data_shards() const noexcept { return k; }
 
-size_t CauchyReedSolomonCode::num_local_shards() const noexcept { return 0; }
+size_t ReedSolomonCode::num_local_shards() const noexcept { return 0; }
 
-size_t CauchyReedSolomonCode::num_global_shards() const noexcept { return r; }
+size_t ReedSolomonCode::num_global_shards() const noexcept { return r; }
 
-layout_info CauchyReedSolomonCode::get_layout_info() const noexcept
+layout_info ReedSolomonCode::get_layout_info() const noexcept
 {
     return {r, k, sizeof(uint8_t)};
 }
 
-void CauchyReedSolomonCode::encode(
+void ReedSolomonCode::encode(
     std::vector<span<std::byte const>> const &data_shards,
     std::vector<span<std::byte>> const &parity_shards) const
 {
@@ -155,7 +154,7 @@ void CauchyReedSolomonCode::encode(
     }
 }
 
-decode_status CauchyReedSolomonCode::repair(
+decode_status ReedSolomonCode::repair(
     size_t target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     span<std::byte> output,
@@ -183,7 +182,7 @@ decode_status CauchyReedSolomonCode::repair(
     return decode(target_shard, received_data, received_parity, output);
 }
 
-decode_status CauchyReedSolomonCode::decode(
+decode_status ReedSolomonCode::decode(
     size_t target_shard, span<const shard> received_data,
     span<const shard> received_parity, span<std::byte> output) const
 {
@@ -215,7 +214,7 @@ decode_status CauchyReedSolomonCode::decode(
         buffer.resize(output.size());
         residuals.emplace_back(buffer);
     }
-    compute_residuals(received_data, received_parity, enc, residuals, k);
+    compute_residuals(received_data, received_parity, enc, residuals, k, num_threads);
     MatrixGF256 to_inv{received_parity.size()};
     for (size_t row = 0; row < missing_data.size(); row++)
     {
@@ -229,7 +228,7 @@ decode_status CauchyReedSolomonCode::decode(
     auto dec_row = dec.get_row(target_row);
     // reconstruct target
     size_t num_blocks = (output.size() + BLOCK_SIZE - 1) / BLOCK_SIZE;
-#pragma omp parallel for
+#pragma omp parallel for num_threads(num_threads)
     for (size_t block = 0; block < num_blocks; block++)
     {
         size_t begin = block * BLOCK_SIZE;

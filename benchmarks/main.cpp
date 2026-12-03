@@ -1,5 +1,5 @@
 #include "utils.h"
-#include "src/codes/lrc/cauchy_reed_solomon.h"
+#include "src/codes/lrc/reed_solomon.h"
 #include "src/codes/lrc/replica_code.h"
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
@@ -16,11 +16,11 @@ namespace
             static_assert(BENCHMARK_DATA_SHARDS > 0 && BENCHMARK_DATA_SHARDS <= 255);
             static_assert(BENCHMARK_PARITY_SHARDS > 0 && BENCHMARK_PARITY_SHARDS <= 255);
             static_assert(BENCHMARK_DATA_SHARDS + BENCHMARK_PARITY_SHARDS <= 256);
-            return std::make_unique<CauchyReedSolomonCode>(
-                BENCHMARK_DATA_SHARDS, BENCHMARK_PARITY_SHARDS, 0, thread_count);
+            return std::make_unique<ReedSolomonCode>(
+                BENCHMARK_DATA_SHARDS, BENCHMARK_PARITY_SHARDS, thread_count);
         }
         if (name == "replica")
-            return std::make_unique<ReplicaCode>(0, thread_count, BENCHMARK_PARITY_SHARDS + 1);
+            return std::make_unique<ReplicaCode>(thread_count, BENCHMARK_PARITY_SHARDS + 1);
         throw std::invalid_argument("Unknown code");
     }
 
@@ -76,8 +76,8 @@ namespace
             measure_repair(storage, code, conditions, scheduler, target, originals[target], measurements);
         }
         std::cout << "End-to-end repair (" << name << "), including output clearing, requests, delivery,"
-                     " decoding, and scheduler cleanup.\n"
-                     "Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.\n"
+                                                      " decoding, and scheduler cleanup.\n"
+                                                      "Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.\n"
                   << "Added lognormal congestion: median=" << congestion_median_us
                   << " us, log-space sigma=" << congestion_sigma << '\n';
         print_summary("End-to-end", code, measurements);

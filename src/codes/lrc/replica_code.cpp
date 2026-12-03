@@ -2,10 +2,8 @@
 #include <algorithm>
 #include <cassert>
 
-ReplicaCode::ReplicaCode(size_t workspace_size, uint16_t num_threads,
-                         size_t num_replicas)
+ReplicaCode::ReplicaCode(uint16_t num_threads, size_t num_replicas)
 {
-    this->workspace_size = workspace_size;
     this->num_threads = num_threads;
     this->num_replicas = num_replicas;
 }
@@ -52,15 +50,13 @@ decode_status ReplicaCode::decode(
     std::vector<bool> seen(num_replicas, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id != 0 || s.shard_id == target_shard || seen[s.shard_id]
-            || s.data.size() != output.size())
+        if (s.shard_id != 0 || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != output.size())
             return decode_status::failure;
         seen[s.shard_id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id == 0 || s.shard_id >= num_replicas || s.shard_id == target_shard
-            || seen[s.shard_id] || s.data.size() != output.size())
+        if (s.shard_id == 0 || s.shard_id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != output.size())
             return decode_status::failure;
         seen[s.shard_id] = true;
     }
@@ -76,8 +72,7 @@ decode_status ReplicaCode::repair(
     std::function<bool(size_t)> request_shard) const
 {
     size_t source = 0;
-    while (source < num_replicas
-           && (source == target_shard || !request_shard(source)))
+    while (source < num_replicas && (source == target_shard || !request_shard(source)))
         ++source;
     if (source == num_replicas)
         return decode_status::failure;

@@ -38,7 +38,6 @@ typedef struct layout_info
 class LRC
 {
 protected:
-    size_t workspace_size;
     uint16_t num_threads;
 
 public:

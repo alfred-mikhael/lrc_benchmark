@@ -1,11 +1,11 @@
 #include "src/codes/lrc/replica_code.h"
-#include "src/codes/lrc/cauchy_reed_solomon.h"
+#include "src/codes/lrc/reed_solomon.h"
 #include <gtest/gtest.h>
 #include <array>
 
 TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
 {
-    ReplicaCode implementation(0, 1, 3);
+    ReplicaCode implementation(0, 3);
     const LRC &code = implementation;
     const std::array<std::byte, 2> input{std::byte{42}, std::byte{255}};
     const std::array<shard, 2> parity{{{1, input}, {2, input}}};
@@ -20,7 +20,7 @@ TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
 
 TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
 {
-    ReplicaCode implementation(0, 1, 3);
+    ReplicaCode implementation(0, 3);
     const LRC &code = implementation;
     const std::array<std::byte, 2> input{};
     std::array<std::byte, 2> output{};
@@ -41,7 +41,7 @@ TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
 
 TEST(LRCDecodeTest, ReedSolomonAcceptsExtraHelpersThroughInterface)
 {
-    CauchyReedSolomonCode implementation(2, 2, 0, 1);
+    ReedSolomonCode implementation(2, 2, 1);
     const LRC &code = implementation;
     const std::array<std::byte, 2> first{std::byte{7}, std::byte{12}};
     const std::array<std::byte, 2> second{std::byte{99}, std::byte{5}};

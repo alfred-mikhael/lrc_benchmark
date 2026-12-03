@@ -1,5 +1,5 @@
 #include "utils.h"
-#include "src/codes/lrc/cauchy_reed_solomon.h"
+#include "src/codes/lrc/reed_solomon.h"
 #include <omp.h>
 
 namespace
@@ -71,7 +71,7 @@ namespace
 
     void run_benchmark(uint16_t thread_count)
     {
-        CauchyReedSolomonCode code(data_count, parity_count, 0, thread_count);
+        ReedSolomonCode code(data_count, parity_count, thread_count);
         const auto buffers = make_shards(code);
         auto conditions = make_conditions(buffers.size());
         const double p = failure_probability(buffers.size());

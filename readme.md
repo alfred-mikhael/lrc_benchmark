@@ -1,4 +1,4 @@
-# Super Fast LRCs
+# Fast LRCs
 
 ## Architecture
 |folder | function |
