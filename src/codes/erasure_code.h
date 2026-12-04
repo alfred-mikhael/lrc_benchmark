@@ -18,30 +18,21 @@ typedef struct layout_info
 {
     size_t num_parity_shards;
     size_t num_data_shards;
-    size_t symbol_size; // Symbol size in bytes; shard lengths must be a multiple.
+    size_t pad_to; // Positive byte multiple to which each shard length must be padded.
 } layout_info;
 
 /**
- * Interface for Locally Repairable Codes (LRC). All LRCs in this library implement this interface.
- *
- * There are three important parameters of an LRC, the message length (k) and the code length (n) and the local
- * reconstruction cost (l). A (k, l, r) LRC splits a message into `k` data shards and computes `r` global parity
- * shards. Each shard is made of some number of  `symbols` of type `T`. For example, each symbol might be a byte
- * of type `uint8_t`, in which case an X byte  file will be coded into shards of size `X / k` (the last data shard
- * may be padded).
- *
- * As opposed to normal erasure codes, LRCs are specially designed to minimze the amount of reads when recovering
- * from the failure of a single shard. To do so, the `k` shards are divided into `l` groups, and for each group a
- * local parity shard is computed. When a single shard goes down, one only reads to read `k / l` shards to repair,
- * as opposed to the usual `k + r`.
+ * Common interface for erasure codes, including replication, Reed-Solomon,
+ * and locally repairable codes. Implementations define their shard layout
+ * and provide encoding, decoding, and repair operations on byte buffers.
  */
-class LRC
+class ErasureCode
 {
 protected:
     uint16_t num_threads;
 
 public:
-    virtual ~LRC() = default;
+    virtual ~ErasureCode() = default;
 
     [[nodiscard]] virtual size_t num_data_shards() const noexcept = 0;
     [[nodiscard]] virtual size_t num_local_shards() const noexcept = 0;
@@ -51,7 +42,7 @@ public:
     virtual layout_info get_layout_info() const noexcept = 0;
 
     // Requires the code's data/parity shard counts, equally sized shard buffers,
-    // and byte lengths divisible by symbol_size. Input padding is initialized.
+    // and byte lengths divisible by pad_to. Input padding is initialized.
     // Output buffers are zero initialized by the caller and must not overlap inputs
     // or each other. On return, parity has been written and all workers finished.
     virtual void encode(std::vector<std::span<std::byte const>> const &data_shards, std::vector<std::span<std::byte>> const &parity_shards) const = 0;

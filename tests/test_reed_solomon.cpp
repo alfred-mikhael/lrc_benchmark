@@ -1,4 +1,4 @@
-#include "src/codes/lrc/reed_solomon.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>

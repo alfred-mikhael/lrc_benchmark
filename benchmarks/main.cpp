@@ -1,5 +1,5 @@
 #include "utils.h"
-#include "src/codes/lrc/reed_solomon.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/lrc/replica_code.h"
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
@@ -9,7 +9,7 @@ namespace
 {
     using namespace benchmark;
 
-    std::unique_ptr<LRC> make_code(std::string_view name, uint16_t thread_count)
+    std::unique_ptr<ErasureCode> make_code(std::string_view name, uint16_t thread_count)
     {
         if (name == "rs")
         {
@@ -24,7 +24,7 @@ namespace
         throw std::invalid_argument("Unknown code");
     }
 
-    void initialize_data(Recoverable &storage, const LRC &code)
+    void initialize_data(Recoverable &storage, const ErasureCode &code)
     {
         std::mt19937_64 generator(BENCHMARK_SEED);
         for (size_t offset = 0; offset < code.num_data_shards() * shard_bytes; ++offset)
@@ -33,7 +33,7 @@ namespace
         storage.encode(code);
     }
 
-    void measure_repair(Recoverable &storage, const LRC &code,
+    void measure_repair(Recoverable &storage, const ErasureCode &code,
                         StorageConditions &conditions, DeliveryScheduler &scheduler,
                         size_t target, std::span<const std::byte> expected, Measurements &measurements)
     {
@@ -55,7 +55,7 @@ namespace
         verify_output(result, expected);
     }
 
-    void run_benchmark(const LRC &code, std::string_view name)
+    void run_benchmark(const ErasureCode &code, std::string_view name)
     {
         const size_t data_count = code.num_data_shards();
         const double p = failure_probability(machine_count(code));

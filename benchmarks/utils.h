@@ -22,7 +22,7 @@
 #define BENCHMARK_CONGESTION_SIGMA 1.0
 #endif
 
-#include "src/codes/lrc/lrc.h"
+#include "src/codes/erasure_code.h"
 #include "src/storage_conditions/lognormal_storage_condition.h"
 #include <algorithm>
 #include <chrono>
@@ -138,7 +138,7 @@ namespace benchmark
             << " ms, p99=" << stats.p99 << " ms\n";
     }
 
-    inline size_t machine_count(const LRC &code)
+    inline size_t machine_count(const ErasureCode &code)
     {
         const auto layout = code.get_layout_info();
         return layout.num_data_shards + layout.num_parity_shards;
@@ -205,7 +205,7 @@ namespace benchmark
         }
     };
 
-    inline void print_summary(std::string_view label, const LRC &code, const Measurements &measurements)
+    inline void print_summary(std::string_view label, const ErasureCode &code, const Measurements &measurements)
     {
         const auto layout = code.get_layout_info();
         std::cout << std::fixed << std::setprecision(6)

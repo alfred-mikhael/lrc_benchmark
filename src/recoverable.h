@@ -4,7 +4,7 @@
 #include <vector>
 #include <span>
 #include <optional>
-#include "src/codes/lrc/lrc.h"
+#include "src/codes/erasure_code.h"
 
 class StorageConditions;
 class DeliveryScheduler;
@@ -37,7 +37,7 @@ public:
 
     // Requires an installed layout compatible with code; mismatch is undefined
     // behavior. On successful completion, parity represents the current data.
-    void encode(const LRC &code);
+    void encode(const ErasureCode &code);
     // Copies the layout. May be called after encoding; invalidates parity.
     // Changes to shard counts or symbol size must preserve the logical data
     // while repartitioning/padding storage as needed. May invalidate borrowed views.
@@ -67,7 +67,7 @@ public:
     // finalized before return or exception, so the scheduler can be reused.
     std::span<const std::byte> read_shard(
         size_t extent_number, size_t shard_number,
-        const LRC &code, const StorageConditions &conditions,
+        const ErasureCode &code, const StorageConditions &conditions,
         DeliveryScheduler &scheduler);
     // Borrows the reusable output buffer; contents are meaningful after a
     // successful repair and may be overwritten by the next repair.

@@ -1,5 +1,5 @@
 #include "utils.h"
-#include "src/codes/lrc/reed_solomon.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
 #include <omp.h>
 
 namespace
@@ -10,7 +10,7 @@ namespace
     static_assert(data_count > 0 && data_count <= 255);
     static_assert(parity_count > 0 && parity_count <= 255 && data_count + parity_count <= 256);
 
-    std::vector<std::vector<std::byte>> make_shards(const LRC &code)
+    std::vector<std::vector<std::byte>> make_shards(const ErasureCode &code)
     {
         std::vector<std::vector<std::byte>> buffers(
             data_count + parity_count, std::vector<std::byte>(shard_bytes));
@@ -50,7 +50,7 @@ namespace
         return helpers;
     }
 
-    void measure_decode(const LRC &code, const Helpers &helpers, size_t target,
+    void measure_decode(const ErasureCode &code, const Helpers &helpers, size_t target,
                         std::span<const std::byte> expected, Measurements &measurements)
     {
         std::vector<std::byte> output(shard_bytes); // Exclude output allocation/zeroing.

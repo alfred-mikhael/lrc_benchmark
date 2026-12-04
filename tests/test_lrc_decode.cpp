@@ -1,12 +1,12 @@
 #include "src/codes/lrc/replica_code.h"
-#include "src/codes/lrc/reed_solomon.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
 #include <gtest/gtest.h>
 #include <array>
 
 TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
 {
     ReplicaCode implementation(0, 3);
-    const LRC &code = implementation;
+    const ErasureCode &code = implementation;
     const std::array<std::byte, 2> input{std::byte{42}, std::byte{255}};
     const std::array<shard, 2> parity{{{1, input}, {2, input}}};
     std::array<std::byte, 2> output{};
@@ -21,7 +21,7 @@ TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
 TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
 {
     ReplicaCode implementation(0, 3);
-    const LRC &code = implementation;
+    const ErasureCode &code = implementation;
     const std::array<std::byte, 2> input{};
     std::array<std::byte, 2> output{};
     EXPECT_EQ(code.decode(0, {}, {}, output), decode_status::failure);
@@ -42,7 +42,7 @@ TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
 TEST(LRCDecodeTest, ReedSolomonAcceptsExtraHelpersThroughInterface)
 {
     ReedSolomonCode implementation(2, 2, 1);
-    const LRC &code = implementation;
+    const ErasureCode &code = implementation;
     const std::array<std::byte, 2> first{std::byte{7}, std::byte{12}};
     const std::array<std::byte, 2> second{std::byte{99}, std::byte{5}};
     std::array<std::byte, 2> p0{}, p1{}, output{};

@@ -25,7 +25,7 @@ size_t ReplicaCode::num_global_shards() const noexcept
 
 layout_info ReplicaCode::get_layout_info() const noexcept
 {
-    return layout_info{.num_parity_shards = num_global_shards(), .num_data_shards = 1, .symbol_size = 1};
+    return layout_info{.num_parity_shards = num_global_shards(), .num_data_shards = 1, .pad_to = 1};
 }
 
 void ReplicaCode::encode(

@@ -1,11 +1,11 @@
 #pragma once
-#include "lrc.h"
+#include "src/codes/erasure_code.h"
 #include "src/algebra/matrix.h"
 
 /**
  * Reed Solomon erasure code using Cauchy matrix.
  */
-class ReedSolomonCode : public LRC
+class ReedSolomonCode : public ErasureCode
 {
 private:
     // number of data points

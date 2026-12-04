@@ -18,13 +18,13 @@ namespace
 
     size_t shard_bytes(size_t extent_size, const layout_info &layout)
     {
-        if (layout.num_data_shards == 0 || layout.symbol_size == 0)
-            throw std::invalid_argument("Data shard count and symbol size must be positive");
-        const auto symbols = divide_round_up(
-            divide_round_up(extent_size, layout.num_data_shards), layout.symbol_size);
-        if (symbols > std::numeric_limits<size_t>::max() / layout.symbol_size)
+        if (layout.num_data_shards == 0 || layout.pad_to == 0)
+            throw std::invalid_argument("Data shard count and pad_to must be positive");
+        const auto padding_units = divide_round_up(
+            divide_round_up(extent_size, layout.num_data_shards), layout.pad_to);
+        if (padding_units > std::numeric_limits<size_t>::max() / layout.pad_to)
             throw std::length_error("Shard size overflow");
-        return symbols * layout.symbol_size;
+        return padding_units * layout.pad_to;
     }
 
     std::vector<std::unique_ptr<std::byte[]>> allocate_shards(size_t count, size_t bytes)
@@ -135,7 +135,7 @@ void Recoverable::set_layout(const layout_info &new_layout)
     layout = new_layout;
 }
 
-void Recoverable::encode(const LRC &code)
+void Recoverable::encode(const ErasureCode &code)
 {
     const auto bytes = shard_bytes(extent_size, layout.value());
     std::vector<std::span<const std::byte>> data;
@@ -188,7 +188,7 @@ std::span<const std::byte> Recoverable::read_available_shard(
 
 std::span<const std::byte> Recoverable::read_shard(
     size_t extent_number, size_t shard_number,
-    const LRC &code, const StorageConditions &conditions,
+    const ErasureCode &code, const StorageConditions &conditions,
     DeliveryScheduler &scheduler)
 {
     const auto stored = read_available_shard(extent_number, shard_number);

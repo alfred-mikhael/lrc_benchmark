@@ -1,56 +1,16 @@
 #include "reed_solomon.h"
 #include "src/algebra/gf256.h"
+#include "utils.h"
 #include <algorithm>
 #include <cassert>
 #include <vector>
 #include <immintrin.h>
 
-#define CRS_REDUNDANCY 2
 static constexpr size_t BLOCK_SIZE = 16 * 1024;
 
 using std::span;
 namespace
 {
-    decode_status receive_shards(
-        ShardQueue &arrivals, std::vector<bool> &pending,
-        size_t num_data_shards, size_t shard_size,
-        std::vector<shard> &received_data, std::vector<shard> &received_parity)
-    {
-        size_t received = 0;
-        while (received < num_data_shards)
-        {
-            auto s = arrivals.wait_pop();
-            if (!s)
-                return decode_status::failure;
-            if (s->shard_id >= pending.size() || !pending[s->shard_id])
-                continue;
-            if (s->data.size() != shard_size)
-                return decode_status::failure;
-            pending[s->shard_id] = false;
-            ++received;
-            if (s->shard_id >= num_data_shards)
-                received_parity.push_back(*s);
-            else
-                received_data.push_back(*s);
-        }
-        return decode_status::success;
-    }
-
-    std::vector<size_t> get_missing_shard_ids(span<shard const> received_data, size_t num_data_shards)
-    {
-        std::vector<bool> received(num_data_shards, false);
-        for (auto const &s : received_data)
-            received[s.shard_id] = true;
-
-        std::vector<size_t> missing;
-        for (size_t id = 0; id < num_data_shards; ++id)
-        {
-            if (!received[id])
-                missing.push_back(id);
-        }
-        return missing;
-    }
-
     // Computes the residuals by subtracting the contribution of the shards in `data` to
     // the shards in `parity` as given by `enc`. Takes time O(p * d * L), where p is
     // the number of parity shards, d is the number of data shards, and L is the shard size.

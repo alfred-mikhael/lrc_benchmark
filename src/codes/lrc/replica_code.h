@@ -1,6 +1,6 @@
-#include "lrc.h"
+#include "src/codes/erasure_code.h"
 
-class ReplicaCode : public LRC
+class ReplicaCode : public ErasureCode
 {
 private:
     size_t num_replicas;
