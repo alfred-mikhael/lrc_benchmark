@@ -14,3 +14,7 @@
 Each LRC will implement the `ErasureCode` interface found in `src/codes/erasure_code.h`. Of note is the `get_layout_info` function. Each code must define its own `layout_info` which dictates how many shards it wants and the size of its symbols (in bytes). 
 
 To encode data, initialize a `Recoverable` object with the data. The `Recoverable` is responsible for managing the memory. Select a specific code and pass in its `layout_info` using the `Recoverable::set_layout` function. This will automatically allocate sufficient memory for parity blocks and compute the shard sizes. Then call `Recoverable::encode(ErasureCode& code)` to encode the data. Read the data with `Recoverable::read_byte(size_t offset, ErasureCode& code)` or `Recoverable::read_range(size_t start, size_t end, ErasureCode& code)`.
+
+## References
+https://www.usenix.org/system/files/conference/atc12/atc12-final181_0.pdf
+https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/36737.pdf

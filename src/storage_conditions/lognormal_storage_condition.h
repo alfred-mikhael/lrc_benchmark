@@ -22,19 +22,20 @@ public:
     // mu and sigma describe the underlying normal distribution. Each sample
     // exp(N(mu, sigma)) adds microseconds to the no-congestion retrieval delay.
     LognormalStorageCondition(
-        std::vector<machine_info> machines,
-        std::unordered_map<std::pair<size_t, size_t>, size_t, shard_location_hash> locations,
+        std::vector<rack_info> racks,
+        std::unordered_map<std::pair<size_t, size_t>, shard_location, shard_location_hash> locations,
         double mu, double sigma, std::uint64_t seed)
-        : StorageConditions(std::move(machines), std::move(locations), seed),
+        : StorageConditions(std::move(racks), std::move(locations), seed),
           generator(seed), distribution(make_distribution(mu, sigma)) {}
 
     // Each call advances the random sequence, even for the same shard or machine.
     // Calls on one instance must be serialized. Equal seeds and call sequences
     // reproduce samples with the same standard-library implementation; exact
     // distribution results are not guaranteed to match across implementations.
-    double get_retrieval_delay(size_t machine_index, size_t data_size) const override
+    double get_retrieval_delay(shard_location location, size_t input_data_size,
+                               size_t output_data_size) const override
     {
-        const auto baseline = get_baseline_retrieval_delay(machine_index, data_size);
+        const auto baseline = get_baseline_retrieval_delay(location, input_data_size, output_data_size);
         return baseline + distribution(generator);
     }
 };
