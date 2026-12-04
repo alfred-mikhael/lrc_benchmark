@@ -3,6 +3,77 @@
 #include <array>
 #include <sstream>
 
+namespace
+{
+    benchmark::Options parse_arguments(std::initializer_list<std::string> arguments,
+                                      bool allow_code_selection = false)
+    {
+        std::vector<std::string> strings{"benchmark"};
+        strings.insert(strings.end(), arguments.begin(), arguments.end());
+        std::vector<char *> argv;
+        for (auto &value : strings)
+            argv.push_back(value.data());
+        auto options = benchmark::parse_options(static_cast<int>(argv.size()), argv.data(), allow_code_selection);
+        // The parser's code view may refer to argv; retain a literal for the test result.
+        options.code = options.code == "replica" ? "replica" : options.code == "cauchy" ? "cauchy" : "rs";
+        return options;
+    }
+}
+
+TEST(BenchmarkOptionsTest, ParsesDimensionsExtentAndCauchyInEitherOrder)
+{
+    for (const auto &options : {
+             parse_arguments({"--cauchy", "-d", "7", "-p", "3", "-e", "1001", "-n", "2"}),
+             parse_arguments({"-e", "1001", "-n", "2", "-p", "3", "-d", "7", "--cauchy"})})
+    {
+        EXPECT_EQ(options.data_count, 7u);
+        EXPECT_EQ(options.parity_count, 3u);
+        EXPECT_EQ(options.extent_size, 1001u);
+        EXPECT_EQ(options.thread_count, 2u);
+        EXPECT_EQ(options.code, "cauchy");
+    }
+}
+
+TEST(BenchmarkOptionsTest, PreservesDefaultShardSizeAndHandlesReplication)
+{
+    const auto defaults = parse_arguments({});
+    EXPECT_EQ(defaults.data_count, BENCHMARK_DATA_SHARDS);
+    EXPECT_EQ(defaults.parity_count, BENCHMARK_PARITY_SHARDS);
+    EXPECT_EQ(defaults.extent_size, defaults.data_count * benchmark::shard_bytes);
+    EXPECT_EQ(parse_arguments({"-d", "5"}).extent_size, 5 * benchmark::shard_bytes);
+    const auto replica = parse_arguments({"-p", "2", "replica", "-e", "123"}, true);
+    EXPECT_EQ(replica.data_count, 1u);
+    EXPECT_EQ(replica.parity_count, 2u);
+    EXPECT_EQ(replica.extent_size, 123u);
+    EXPECT_EQ(replica.code, "replica");
+    EXPECT_THROW(parse_arguments({"replica", "-d", "2"}, true), std::invalid_argument);
+    EXPECT_EQ(parse_arguments({"-d", "255", "-p", "1"}).data_count, 255u);
+}
+
+TEST(BenchmarkOptionsTest, RejectsMissingMalformedAndOutOfRangeValues)
+{
+    for (const std::string flag : {"-n", "-d", "-p", "-e"})
+    {
+        SCOPED_TRACE(flag);
+        EXPECT_THROW(parse_arguments({flag}), std::invalid_argument);
+        for (const std::string value : {"0", "-1", "abc", "1x", "1.5", "184467440737095516160", "--cauchy"})
+            EXPECT_THROW(parse_arguments({flag, value}), std::invalid_argument);
+    }
+    EXPECT_THROW(parse_arguments({"-n", "65536"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"-d", "256"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"-p", "256"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"-d", "255", "-p", "2"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--unknown"}), std::invalid_argument);
+}
+
+TEST(BenchmarkOptionsTest, PadsShardLengthsAndChecksOverflow)
+{
+    EXPECT_EQ(benchmark::padded_shard_bytes(1001, {3, 7, 1}), 143u);
+    EXPECT_EQ(benchmark::padded_shard_bytes(1001, {3, 7, 128}), 256u);
+    EXPECT_EQ(benchmark::padded_shard_bytes(1024, {2, 4, 128}), 256u);
+    EXPECT_THROW(benchmark::padded_shard_bytes(std::numeric_limits<size_t>::max(), {1, 1, 2}), std::overflow_error);
+}
+
 TEST(BenchmarkStatisticsTest, ComputesPopulationStatisticsWithoutChangingInput)
 {
     const std::array<double, 4> samples{4.0, 1.0, 3.0, 2.0};

@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef BENCHMARK_REPETITIONS
-#define BENCHMARK_REPETITIONS 250
+#define BENCHMARK_REPETITIONS 1000
 #endif
 #ifndef BENCHMARK_DATA_SHARDS
 #define BENCHMARK_DATA_SHARDS 12
@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -51,29 +52,58 @@ namespace benchmark
     struct Options
     {
         uint16_t thread_count = 1;
+        size_t data_count = BENCHMARK_DATA_SHARDS;
+        size_t parity_count = BENCHMARK_PARITY_SHARDS;
+        size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         std::string_view code = "rs";
     };
+
+    inline size_t parse_positive_integer(std::string_view value)
+    {
+        size_t result = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+        if (error != std::errc{} || end != value.data() + value.size() || result == 0)
+            throw std::invalid_argument("Option values must be positive integers representable as size_t");
+        return result;
+    }
 
     inline Options parse_options(int argc, char **argv, bool allow_code_selection)
     {
         const char *usage = allow_code_selection
-                                ? "Usage: main [-n <thread_count>] [rs|replica]"
-                                : "Usage: reed_solomon [-n <thread_count>]";
+                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|replica]"
+                                : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
         Options options;
         bool code_selected = false;
+        bool data_selected = false, extent_selected = false;
         for (int i = 1; i < argc; ++i)
         {
             const std::string_view argument = argv[i];
-            if (argument == "-n")
+            if (argument == "-n" || argument == "-d" || argument == "-p" || argument == "-e")
             {
                 if (++i == argc)
                     throw std::invalid_argument(usage);
-                const std::string_view value = argv[i];
-                const auto [end, error] = std::from_chars(
-                    value.data(), value.data() + value.size(), options.thread_count);
-                if (error != std::errc{} || end != value.data() + value.size() || options.thread_count == 0)
-                    throw std::invalid_argument("Thread count must be an integer from 1 to 65535");
+                const size_t value = parse_positive_integer(argv[i]);
+                if (argument == "-n")
+                {
+                    if (value > std::numeric_limits<uint16_t>::max())
+                        throw std::invalid_argument("Thread count must be an integer from 1 to 65535");
+                    options.thread_count = static_cast<uint16_t>(value);
+                }
+                else if (argument == "-d")
+                {
+                    options.data_count = value;
+                    data_selected = true;
+                }
+                else if (argument == "-p")
+                    options.parity_count = value;
+                else
+                {
+                    options.extent_size = value;
+                    extent_selected = true;
+                }
             }
+            else if (!allow_code_selection && argument == "--cauchy")
+                options.code = "cauchy";
             else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "replica"))
             {
                 options.code = argument;
@@ -82,7 +112,34 @@ namespace benchmark
             else
                 throw std::invalid_argument(usage);
         }
+        if (options.code == "replica")
+        {
+            if (data_selected && options.data_count != 1)
+                throw std::invalid_argument("Replication requires exactly one data shard");
+            options.data_count = 1;
+        }
+        if (options.data_count == 0 || options.data_count > 255 ||
+            options.parity_count == 0 || options.parity_count > 255 ||
+            options.data_count + options.parity_count > 256)
+            throw std::invalid_argument("Shard counts must be in 1..255 with data + parity <= 256");
+        if (!extent_selected)
+        {
+            if (shard_bytes > std::numeric_limits<size_t>::max() / options.data_count)
+                throw std::invalid_argument("Default extent size overflows size_t");
+            options.extent_size = options.data_count * shard_bytes;
+        }
         return options;
+    }
+
+    inline size_t padded_shard_bytes(size_t extent_size, layout_info const &layout)
+    {
+        if (layout.num_data_shards == 0 || layout.pad_to == 0)
+            throw std::invalid_argument("Invalid shard layout");
+        const size_t bytes = extent_size / layout.num_data_shards + (extent_size % layout.num_data_shards != 0);
+        const size_t units = bytes / layout.pad_to + (bytes % layout.pad_to != 0);
+        if (units > std::numeric_limits<size_t>::max() / layout.pad_to)
+            throw std::overflow_error("Padded shard size overflows size_t");
+        return units * layout.pad_to;
     }
 
     inline double elapsed_ms(Clock::time_point start)
@@ -205,12 +262,14 @@ namespace benchmark
         }
     };
 
-    inline void print_summary(std::string_view label, const ErasureCode &code, const Measurements &measurements)
+    inline void print_summary(std::string_view label, const ErasureCode &code, const Measurements &measurements,
+                              size_t extent_size)
     {
         const auto layout = code.get_layout_info();
         std::cout << std::fixed << std::setprecision(6)
                   << label << ": " << layout.num_data_shards << " data + " << layout.num_parity_shards
-                  << " parity, " << shard_bytes << " bytes/shard, one machine/shard\n"
+                  << " parity, " << padded_shard_bytes(extent_size, layout) << " bytes/shard, one machine/shard\n"
+                  << "Extent size=" << extent_size << " bytes (before padding and parity)\n"
                   << "Repetitions=" << BENCHMARK_REPETITIONS << ", seed=" << BENCHMARK_SEED
                   << ", failure probability=" << failure_probability(machine_count(code))
                   << ", availability steps=" << measurements.time_steps << '\n'

@@ -6,7 +6,7 @@ CXXFLAGS ?= -std=c++23 -Wall -Wextra
 TEST_CXXFLAGS ?= -O0 -g -mpclmul -mavx2
 TEST_LDLIBS ?= -lgtest_main -lgtest
 TEST_ARGS ?=
-BENCHMARK_CXXFLAGS ?= -O3 -mpclmul -mavx2 -g
+BENCHMARK_CXXFLAGS ?= -O3 -mpclmul -mavx2 -DNDEBUG
 OPENMP_FLAGS ?= -fopenmp
 
 BUILD_DIR := build

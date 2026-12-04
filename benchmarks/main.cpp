@@ -9,25 +9,20 @@ namespace
 {
     using namespace benchmark;
 
-    std::unique_ptr<ErasureCode> make_code(std::string_view name, uint16_t thread_count)
+    std::unique_ptr<ErasureCode> make_code(const Options &options)
     {
-        if (name == "rs")
-        {
-            static_assert(BENCHMARK_DATA_SHARDS > 0 && BENCHMARK_DATA_SHARDS <= 255);
-            static_assert(BENCHMARK_PARITY_SHARDS > 0 && BENCHMARK_PARITY_SHARDS <= 255);
-            static_assert(BENCHMARK_DATA_SHARDS + BENCHMARK_PARITY_SHARDS <= 256);
+        if (options.code == "rs")
             return std::make_unique<ReedSolomonCode>(
-                BENCHMARK_DATA_SHARDS, BENCHMARK_PARITY_SHARDS, thread_count);
-        }
-        if (name == "replica")
-            return std::make_unique<ReplicaCode>(thread_count, BENCHMARK_PARITY_SHARDS + 1);
+                options.data_count, options.parity_count, options.thread_count);
+        if (options.code == "replica")
+            return std::make_unique<ReplicaCode>(options.thread_count, options.parity_count + 1);
         throw std::invalid_argument("Unknown code");
     }
 
-    void initialize_data(Recoverable &storage, const ErasureCode &code)
+    void initialize_data(Recoverable &storage, const ErasureCode &code, size_t extent_size)
     {
         std::mt19937_64 generator(BENCHMARK_SEED);
-        for (size_t offset = 0; offset < code.num_data_shards() * shard_bytes; ++offset)
+        for (size_t offset = 0; offset < extent_size; ++offset)
             storage.write(static_cast<std::byte>(generator() & 255), offset);
         storage.set_layout(code.get_layout_info());
         storage.encode(code);
@@ -55,14 +50,14 @@ namespace
         verify_output(result, expected);
     }
 
-    void run_benchmark(const ErasureCode &code, std::string_view name)
+    void run_benchmark(const ErasureCode &code, const Options &options)
     {
         const size_t data_count = code.num_data_shards();
         const double p = failure_probability(machine_count(code));
-        Recoverable storage(data_count * shard_bytes, data_count * shard_bytes);
+        Recoverable storage(options.extent_size, options.extent_size);
         auto conditions = make_conditions(machine_count(code));
         DeliveryScheduler scheduler; // Exclude worker creation from timing.
-        initialize_data(storage, code);
+        initialize_data(storage, code, options.extent_size);
         std::vector<std::span<const std::byte>> originals;
         for (size_t id = 0; id < data_count; ++id)
             originals.push_back(storage.read_shard(0, id, code, conditions, scheduler));
@@ -75,12 +70,12 @@ namespace
                 conditions, data_count, p, target_generator, measurements.time_steps);
             measure_repair(storage, code, conditions, scheduler, target, originals[target], measurements);
         }
-        std::cout << "End-to-end repair (" << name << "), including output clearing, requests, delivery,"
+        std::cout << "End-to-end repair (" << options.code << "), including output clearing, requests, delivery,"
                                                       " decoding, and scheduler cleanup.\n"
                                                       "Storage: baseline latency=100 us, link=1 kB/us. Verification excluded.\n"
                   << "Added lognormal congestion: median=" << congestion_median_us
                   << " us, log-space sigma=" << congestion_sigma << '\n';
-        print_summary("End-to-end", code, measurements);
+        print_summary("End-to-end", code, measurements, options.extent_size);
     }
 }
 
@@ -91,9 +86,9 @@ int main(int argc, char **argv)
         const auto options = benchmark::parse_options(argc, argv, true);
         omp_set_dynamic(0);
         omp_set_num_threads(options.thread_count);
-        const auto code = make_code(options.code, options.thread_count);
+        const auto code = make_code(options);
         std::cout << "Threads: " << options.thread_count << '\n';
-        run_benchmark(*code, options.code);
+        run_benchmark(*code, options);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

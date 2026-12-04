@@ -120,20 +120,10 @@ decode_status ReedSolomonCode::repair(
     span<std::byte> output,
     std::function<bool(size_t)> request_shard) const
 {
-    const size_t total_shards = size_t{k} + r;
-    std::vector<bool> pending(total_shards, false);
     std::vector<shard> received_data;
     std::vector<shard> received_parity;
-    size_t requested = 0;
-    for (size_t source = 0; source < total_shards && requested < size_t(k) + CRS_REDUNDANCY; ++source)
-    {
-        if (source != target_shard && request_shard(source))
-        {
-            pending[source] = true;
-            ++requested;
-        }
-    }
-    if (k == 0 || requested < k)
+    std::vector<bool> pending;
+    if (rs_request_shards(target_shard, k, r, request_shard, pending) == decode_status::failure)
         return decode_status::failure;
 
     if (receive_shards(*arrivals, pending, k, output.size(), received_data, received_parity) == decode_status::failure)
@@ -146,34 +136,16 @@ decode_status ReedSolomonCode::decode(
     size_t target_shard, span<const shard> received_data,
     span<const shard> received_parity, span<std::byte> output) const
 {
-    if (target_shard >= k || received_data.size() + received_parity.size() < k)
+    if (validate_decode_inputs(target_shard, received_data, received_parity,
+                               output.size(), get_layout_info()) == decode_status::failure)
         return decode_status::failure;
-    std::vector<bool> seen(size_t{k} + r, false);
-    for (auto const &s : received_data)
-    {
-        if (s.shard_id >= k || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != output.size())
-            return decode_status::failure;
-        seen[s.shard_id] = true;
-    }
-    for (auto const &s : received_parity)
-    {
-        if (s.shard_id < k || s.shard_id >= seen.size() || seen[s.shard_id] || s.data.size() != output.size())
-            return decode_status::failure;
-        seen[s.shard_id] = true;
-    }
     // Prefer available data, then select only the parity equations needed.
     received_parity = received_parity.first(k - received_data.size());
     const auto missing_data = get_missing_shard_ids(received_data, k);
 
     // compute residuals
     std::vector<std::vector<uint8_t>> residual_buffers(received_parity.size());
-    std::vector<span<uint8_t>> residuals;
-    residuals.reserve(residual_buffers.size());
-    for (auto &buffer : residual_buffers)
-    {
-        buffer.resize(output.size());
-        residuals.emplace_back(buffer);
-    }
+    auto residuals = init_residuals(residual_buffers, output.size());
     compute_residuals(received_data, received_parity, enc, residuals, k, num_threads);
     MatrixGF256 to_inv{received_parity.size()};
     for (size_t row = 0; row < missing_data.size(); row++)
