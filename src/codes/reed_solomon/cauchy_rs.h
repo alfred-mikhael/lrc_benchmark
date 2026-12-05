@@ -23,6 +23,8 @@ private:
     uint8_t w;
     uint8_t num_strips;
     MatrixGF2 enc;
+    // Pointees remain valid through delivery cleanup, even after an early return.
+    mutable std::vector<std::unique_ptr<uint8_t[]>> repair_buffers;
 
     void init_enc_matrix();
 
@@ -52,10 +54,14 @@ public:
         std::span<const shard> received_parity,
         std::span<std::byte> output) const override;
 
-    // output shard should be initialized to 0
+    // Output must be zeroed. With redundancy, batch raw helpers by rack and
+    // decode the first k arrivals. Without redundancy, aggregate one weighted
+    // target contribution per rack. Workspace cannot be used concurrently.
     [[nodiscard]] decode_status repair(
         size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
-        std::function<bool(size_t)> request_shard) const override;
+        ScheduleRackRequest schedule_rack_request,
+        LocateShard locate_shard,
+        std::function<bool(size_t)> is_shard_available) const override;
 };

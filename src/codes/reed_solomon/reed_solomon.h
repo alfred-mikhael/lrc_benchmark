@@ -17,12 +17,6 @@ private:
     mutable std::vector<std::unique_ptr<uint8_t[]>> repair_buffers;
 
     void init_enc_matrix();
-    decode_status repair_from_shards(
-        size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-        std::span<std::byte> output, const ScheduleRackRequest &schedule) const;
-    decode_status repair_from_rack_contributions(
-        size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-        std::span<std::byte> output, const ScheduleRackRequest &schedule) const;
 
 public:
     ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads);

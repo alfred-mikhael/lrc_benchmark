@@ -12,51 +12,6 @@ static constexpr size_t BLOCK_SIZE = 16 * 1024;
 using std::span;
 namespace
 {
-    std::vector<uint8_t> reconstruction_coefficients(
-        size_t target, size_t k, const std::vector<RepairRequest> &requests,
-        const MatrixGF256 &encoding)
-    {
-        std::vector<size_t> helpers;
-        std::vector<size_t> parity;
-        std::vector<bool> available_data(k, false);
-        for (const auto &request : requests)
-            for (const auto source : request.shard_ids)
-            {
-                helpers.push_back(source);
-                if (source < k)
-                    available_data[source] = true;
-                else
-                    parity.push_back(source);
-            }
-        std::vector<size_t> missing_data;
-        for (size_t source = 0; source < k; ++source)
-            if (!available_data[source])
-                missing_data.push_back(source);
-
-        // A contains only the selected parity equations for missing data.
-        MatrixGF256 missing_matrix(missing_data.size());
-        for (size_t row = 0; row < parity.size(); ++row)
-            for (size_t col = 0; col < missing_data.size(); ++col)
-                missing_matrix(row, col) = encoding(parity[row] - k, missing_data[col]);
-        const auto inverse = missing_matrix.inv();
-        const size_t target_row = std::find(missing_data.begin(), missing_data.end(), target) - missing_data.begin();
-        const auto weights = inverse.get_row(target_row);
-
-        // target = d * parity XOR (d * B) * available_data, where d is
-        // the target row of A^-1. Preserve the request/input order of helpers.
-        std::vector<uint8_t> coefficients(helpers.size(), 0);
-        size_t parity_index = 0;
-        for (size_t i = 0; i < helpers.size(); ++i)
-        {
-            if (helpers[i] >= k)
-                coefficients[i] = weights[parity_index++];
-            else
-                for (size_t p = 0; p < parity.size(); ++p)
-                    coefficients[i] ^= GF256::mult(weights[p], encoding(parity[p] - k, helpers[i]));
-        }
-        return coefficients;
-    }
-
     // Accumulate this rack's weighted inputs into its zero-initialized output.
     void aggregate_rack(span<const span<const uint8_t>> inputs, span<uint8_t> output,
                         span<const uint8_t> coefficients, uint16_t num_threads)
@@ -198,80 +153,24 @@ decode_status ReedSolomonCode::repair(
     LocateShard locate_shard,
     std::function<bool(size_t)> is_shard_available) const
 {
-    if (target_shard >= k)
-        return decode_status::failure;
     auto requests = select_repair_requests(target_shard, size_t{k} + r,
         size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
-    size_t helper_count = 0;
-    for (const auto &request : requests)
-        helper_count += request.shard_ids.size();
-    if (helper_count < k)
+    if (validate_repair_inputs(target_shard, output.size(), get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
     if (output.empty())
         return decode_status::success;
     repair_buffers.clear();
     if constexpr (CRS_REDUNDANCY > 0)
-        return repair_from_shards(target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
-    else
-        return repair_from_rack_contributions(target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
-}
+        return repair_from_shards(*this, repair_buffers, target_shard,
+            std::move(requests), *arrivals, output, schedule_rack_request);
 
-decode_status ReedSolomonCode::repair_from_shards(
-    size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-    span<std::byte> output, const ScheduleRackRequest &schedule) const
-{
-    std::unordered_map<const uint8_t *, size_t> shard_ids;
-    for (auto &request : requests)
-    {
-        for (const auto source : request.shard_ids)
-        {
-            repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
-            auto *buffer = repair_buffers.back().get();
-            request.outputs.emplace_back(buffer, output.size());
-            shard_ids.emplace(buffer, source);
-        }
-        request.compute = [](auto inputs, auto outputs) {
-            for (size_t i = 0; i < inputs.size(); ++i)
-                std::copy(inputs[i].begin(), inputs[i].end(), outputs[i].begin());
-        };
-        if (!schedule(request))
-            return decode_status::failure;
-    }
-    std::vector<shard> received_data;
-    std::vector<shard> received_parity;
-    if (receive_shards(arrivals, shard_ids, k, received_data, received_parity) == decode_status::failure)
-        return decode_status::failure;
-    return decode(target_shard, received_data, received_parity, output);
-}
-
-decode_status ReedSolomonCode::repair_from_rack_contributions(
-    size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-    span<std::byte> output, const ScheduleRackRequest &schedule) const
-{
-    const auto coefficients = reconstruction_coefficients(target_shard, k, requests, enc);
-    size_t offset = 0;
-    for (auto &request : requests)
-    {
-        repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
-        request.outputs.emplace_back(repair_buffers.back().get(), output.size());
-        std::vector<uint8_t> factors(coefficients.begin() + offset,
-                                     coefficients.begin() + offset + request.shard_ids.size());
-        offset += request.shard_ids.size();
-        request.compute = [factors = std::move(factors), threads = num_threads](auto inputs, auto outputs) {
+    const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> RepairComputation {
+        return [factors = std::move(factors), threads](auto inputs, auto outputs) {
             aggregate_rack(inputs, outputs.front(), factors, threads);
         };
-        if (!schedule(request))
-            return decode_status::failure;
-    }
-    const span<uint8_t> destination{reinterpret_cast<uint8_t *>(output.data()), output.size()};
-    for (size_t received = 0; received < requests.size(); ++received)
-    {
-        const auto batch = arrivals.wait_pop();
-        if (!batch)
-            return decode_status::failure;
-        xor_avx2(destination, batch->front());
-    }
-    return decode_status::success;
+    };
+    return repair_from_racks(k, repair_buffers, enc, make_computation,
+        target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
 }
 
 decode_status ReedSolomonCode::decode(

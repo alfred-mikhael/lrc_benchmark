@@ -77,6 +77,31 @@ namespace
         }
     }
 
+    // Apply the target coefficients to this rack's packets, preserving strip layout.
+    void aggregate_rack(span<const span<const uint8_t>> inputs, span<uint8_t> output,
+                        span<const uint8_t> coefficients, uint8_t w,
+                        size_t num_strips, uint16_t num_threads)
+    {
+        MatrixGF2 masks(w, inputs.size());
+        std::vector<size_t> columns(inputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            columns[i] = i;
+            expand_gf2w_cpack(coefficients[i], w, masks, {0, i});
+        }
+        const size_t strip_size = output.size() / num_strips;
+#pragma omp parallel for num_threads(num_threads)
+        for (size_t strip = 0; strip < num_strips; ++strip)
+        {
+            const size_t begin = strip * strip_size;
+            std::vector<span<const uint8_t>> strips;
+            strips.reserve(inputs.size());
+            for (const auto input : inputs)
+                strips.push_back(input.subspan(begin, strip_size));
+            accumulate_strip(output.subspan(begin, strip_size), strips, masks, 0, columns, w);
+        }
+    }
+
     void compute_residuals(span<shard const> data, span<shard const> parity,
                            MatrixGF2 const &enc, span<span<uint8_t>> residuals,
                            uint8_t num_data_shards, size_t num_strips, uint8_t w, uint16_t num_threads)
@@ -239,17 +264,30 @@ decode_status CauchyReedSolomonCode::decode(
 decode_status CauchyReedSolomonCode::repair(
     size_t target_shard,
     std::shared_ptr<ShardQueue> arrivals,
-    std::span<std::byte> output,
-    std::function<bool(size_t)> request_shard) const
+    span<std::byte> output,
+    ScheduleRackRequest schedule_rack_request,
+    LocateShard locate_shard,
+    std::function<bool(size_t)> is_shard_available) const
 {
-    std::vector<shard> received_data;
-    std::vector<shard> received_parity;
-    std::vector<bool> pending;
-    if (rs_request_shards(target_shard, k, r, request_shard, pending) == decode_status::failure)
+    auto requests = select_repair_requests(target_shard, size_t{k} + r,
+        size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
+    if (validate_repair_inputs(target_shard, output.size(), get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
+    if (output.empty())
+        return decode_status::success;
+    repair_buffers.clear();
+    if constexpr (CRS_REDUNDANCY > 0)
+        return repair_from_shards(*this, repair_buffers, target_shard,
+            std::move(requests), *arrivals, output, schedule_rack_request);
 
-    if (receive_shards(*arrivals, pending, k, output.size(), received_data, received_parity) == decode_status::failure)
-        return decode_status::failure;
-
-    return decode(target_shard, received_data, received_parity, output);
+    const auto encoding = [this](size_t parity, size_t data) {
+        return GF256::inv((k + parity) ^ data);
+    };
+    const auto make_computation = [this](std::vector<uint8_t> factors) -> RepairComputation {
+        return [this, factors = std::move(factors)](auto inputs, auto outputs) {
+            aggregate_rack(inputs, outputs.front(), factors, w, num_strips, num_threads);
+        };
+    };
+    return repair_from_racks(k, repair_buffers, encoding, make_computation,
+        target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
 }
