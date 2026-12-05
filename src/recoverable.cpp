@@ -227,7 +227,7 @@ std::span<const std::byte> Recoverable::read_shard(
     {
         const LocateShard locate_shard = [&](size_t source)
             { return conditions.get_shard_location({extent_number, source}); };
-        const RequestRepair request_repair = [&](const RepairRequest &request)
+        const ScheduleRackRequest schedule_rack_request = [&](const RepairRequest &request)
             { return schedule_repair_request(extent_number, request,
                                               conditions, scheduler); };
         std::span<const std::byte> result;
@@ -236,7 +236,7 @@ std::span<const std::byte> Recoverable::read_shard(
         {
             std::fill_n(output.get(), stored.size(), std::byte{0});
             const auto status = code.repair(shard_number, arrivals,
-                                            {output.get(), stored.size()}, request_repair, locate_shard);
+                                            {output.get(), stored.size()}, schedule_rack_request, locate_shard);
             scheduler.cancel_and_wait();
             if (status != decode_status::success)
                 throw std::runtime_error("Shard repair failed");

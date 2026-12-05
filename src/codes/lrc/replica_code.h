@@ -4,6 +4,8 @@ class ReplicaCode : public ErasureCode
 {
 private:
     size_t num_replicas;
+    // Persists through delivery cleanup after repair returns or throws.
+    mutable std::unique_ptr<uint8_t[]> repair_buffer;
 
 public:
     ReplicaCode(uint16_t num_threads, size_t num_replicas);
@@ -23,5 +25,6 @@ public:
         size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
-        std::function<bool(size_t)> request_shard) const override;
+        ScheduleRackRequest schedule_rack_request,
+        LocateShard locate_shard) const override;
 };

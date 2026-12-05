@@ -69,21 +69,29 @@ decode_status ReplicaCode::repair(
     size_t target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     std::span<std::byte> output,
-    std::function<bool(size_t)> request_shard) const
+    ScheduleRackRequest schedule_rack_request,
+    LocateShard locate_shard) const
 {
-    size_t source = 0;
-    while (source < num_replicas && (source == target_shard || !request_shard(source)))
-        ++source;
-    if (source == num_replicas)
+    if (target_shard >= num_replicas)
         return decode_status::failure;
-
-    while (auto received = arrivals->wait_pop())
+    repair_buffer = std::make_unique<uint8_t[]>(output.size());
+    for (size_t source = 0; source < num_replicas; ++source)
     {
-        if (received->shard_id != source)
+        if (source == target_shard)
             continue;
-        const std::span<const shard> helper{&*received, 1};
-        return source == 0 ? decode(target_shard, helper, {}, output)
-                           : decode(target_shard, {}, helper, output);
+        RepairRequest request{locate_shard(source).rack_id, {source},
+            {{repair_buffer.get(), output.size()}},
+            [](auto inputs, auto outputs) {
+                std::ranges::copy(inputs.front(), outputs.front().begin());
+            }};
+        if (!schedule_rack_request(request))
+            continue;
+        const auto received = arrivals->wait_pop();
+        if (!received)
+            return decode_status::failure;
+        const auto bytes = std::as_bytes(received->front());
+        std::ranges::copy(bytes, output.begin());
+        return decode_status::success;
     }
     return decode_status::failure;
 }

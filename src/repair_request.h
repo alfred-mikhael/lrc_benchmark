@@ -30,5 +30,5 @@ struct RepairRequest
 // Call serially within repair only. False means unavailable, with no computation
 // or delivery. Requests must satisfy the documented preconditions. Computation
 // and scheduling errors propagate to the caller.
-using RequestRepair = std::function<bool(const RepairRequest &)>;
+using ScheduleRackRequest = std::function<bool(const RepairRequest &)>;
 using LocateShard = std::function<shard_location(size_t)>;

@@ -61,7 +61,7 @@ public:
         std::span<std::byte> output) const = 0;
 
     // Reconstructs target_shard into zero-initialized output. locate_shard exposes
-    // placement for grouping helpers by rack. request_repair checks availability,
+    // placement for grouping helpers by rack. schedule_rack_request checks availability,
     // computes synchronously, then schedules one completion for all outputs.
     // False means at least one source is unavailable; nothing was computed or
     // scheduled. Requests must meet RepairRequest's preconditions; computation
@@ -81,6 +81,6 @@ public:
         size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
-        RequestRepair request_repair,
+        ScheduleRackRequest schedule_rack_request,
         LocateShard locate_shard) const = 0;
 };
