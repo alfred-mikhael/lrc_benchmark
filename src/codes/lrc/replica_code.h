@@ -26,5 +26,6 @@ public:
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
         ScheduleRackRequest schedule_rack_request,
-        LocateShard locate_shard) const override;
+        LocateShard locate_shard,
+        std::function<bool(size_t)> is_shard_available) const override;
 };

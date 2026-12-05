@@ -70,14 +70,15 @@ decode_status ReplicaCode::repair(
     std::shared_ptr<ShardQueue> arrivals,
     std::span<std::byte> output,
     ScheduleRackRequest schedule_rack_request,
-    LocateShard locate_shard) const
+    LocateShard locate_shard,
+    std::function<bool(size_t)> is_shard_available) const
 {
     if (target_shard >= num_replicas)
         return decode_status::failure;
     repair_buffer = std::make_unique<uint8_t[]>(output.size());
     for (size_t source = 0; source < num_replicas; ++source)
     {
-        if (source == target_shard)
+        if (source == target_shard || !is_shard_available(source))
             continue;
         RepairRequest request{locate_shard(source).rack_id, {source},
             {{repair_buffer.get(), output.size()}},

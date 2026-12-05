@@ -1,10 +1,16 @@
 #pragma once
 #include <vector>
 #include <span>
+#include <algorithm>
+#include <map>
+#include <unordered_map>
+#include <utility>
 #include "src/codes/erasure_code.h"
 #include "src/shard_queue.h"
 
+#ifndef CRS_REDUNDANCY
 #define CRS_REDUNDANCY 2
+#endif
 
 inline decode_status validate_decode_inputs(
     size_t target_shard, std::span<shard const> received_data,
@@ -46,51 +52,60 @@ inline std::vector<std::span<uint8_t>> init_residuals(
 }
 
 inline decode_status receive_shards(
-    ShardQueue &arrivals, std::vector<bool> &pending,
-    size_t num_data_shards, size_t shard_size,
+    ShardQueue &arrivals, const std::unordered_map<const uint8_t *, size_t> &shard_ids,
+    size_t num_data_shards,
     std::vector<shard> &received_data, std::vector<shard> &received_parity)
 {
     size_t received = 0;
     while (received < num_data_shards)
     {
-        auto s = arrivals.wait_pop();
-        if (!s)
+        auto batch = arrivals.wait_pop();
+        if (!batch)
             return decode_status::failure;
-        if (s->shard_id >= pending.size() || !pending[s->shard_id])
-            continue;
-        if (s->data.size() != shard_size)
-            return decode_status::failure;
-        pending[s->shard_id] = false;
-        ++received;
-        if (s->shard_id >= num_data_shards)
-            received_parity.push_back(*s);
-        else
-            received_data.push_back(*s);
+        for (const auto buffer : *batch)
+        {
+            const shard source{shard_ids.at(buffer.data()), std::as_bytes(buffer)};
+            if (source.shard_id >= num_data_shards)
+                received_parity.push_back(source);
+            else
+                received_data.push_back(source);
+            if (++received == num_data_shards)
+                break;
+        }
     }
     return decode_status::success;
 }
 
-// Request up to k + CRS_REDUNDANCY helpers and mark accepted requests in pending.
-// Resets pending to k + r entries; accepted requests remain marked on failure.
-inline decode_status rs_request_shards(
-    size_t target_shard, size_t k, size_t r,
-    std::function<bool(size_t)> const &request_shard, std::vector<bool> &pending)
+// Choose up to helper_count available helpers from the fewest racks. Racks with
+// more helpers come first; ties use rack ID. Within a rack, data precedes parity.
+// Output views and computation are filled by the code after selection.
+inline std::vector<RepairRequest> select_repair_requests(
+    size_t target_shard, size_t total_shards, size_t helper_count,
+    const LocateShard &locate_shard, const std::function<bool(size_t)> &is_shard_available)
 {
-    const size_t total_shards = k + r;
-    pending.assign(total_shards, false);
-    size_t requested = 0;
-    for (size_t source = 0; source < total_shards && requested < k + CRS_REDUNDANCY; ++source)
+    std::map<size_t, std::vector<size_t>> racks;
+    for (size_t source = 0; source < total_shards; ++source)
+        if (source != target_shard && is_shard_available(source))
+            racks[locate_shard(source).rack_id].push_back(source);
+    std::vector<RepairRequest> requests;
+    for (auto &[rack_id, sources] : racks)
+        requests.push_back({rack_id, std::move(sources), {}, {}});
+    std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b) {
+        if (a.shard_ids.size() != b.shard_ids.size())
+            return a.shard_ids.size() > b.shard_ids.size();
+        return a.rack_id < b.rack_id;
+    });
+    size_t selected = 0;
+    for (auto &request : requests)
     {
-        if (source != target_shard && request_shard(source))
-        {
-            pending[source] = true;
-            ++requested;
-        }
+        if (helper_count == 0)
+            break;
+        request.shard_ids.resize(std::min(helper_count, request.shard_ids.size()));
+        helper_count -= request.shard_ids.size();
+        ++selected;
     }
-    if (k == 0 || requested < k)
-        return decode_status::failure;
-
-    return decode_status::success;
+    requests.resize(selected);
+    return requests;
 }
 
 inline std::vector<size_t> get_missing_shard_ids(std::span<shard const> received_data, size_t num_data_shards)

@@ -68,7 +68,9 @@ public:
     // and scheduling errors may throw.
     // Each accepted request produces one arrival unless delivery fails or is
     // cancelled. Requests use valid shard IDs other than the target.
-    // Invoke both callbacks serially during this call only; do not retain them.
+    // is_shard_available checks availability without scheduling. Placement and
+    // availability remain fixed during repair. Invoke callbacks serially during
+    // this call only; do not retain them.
     // Submissions stay open during repair: track accepted requests rather than
     // waiting for end-of-input. Return failure if insufficient helpers exist.
     // Success means output is reconstructed; output is unspecified on failure.
@@ -82,5 +84,6 @@ public:
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
         ScheduleRackRequest schedule_rack_request,
-        LocateShard locate_shard) const = 0;
+        LocateShard locate_shard,
+        std::function<bool(size_t)> is_shard_available) const = 0;
 };
