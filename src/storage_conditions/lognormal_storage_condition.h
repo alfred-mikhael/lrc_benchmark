@@ -28,14 +28,14 @@ public:
         : StorageConditions(std::move(racks), std::move(locations), seed),
           generator(seed), distribution(make_distribution(mu, sigma)) {}
 
-    // Each call advances the random sequence, even for the same shard or machine.
+    // Each call advances the random sequence, even for the same rack.
     // Calls on one instance must be serialized. Equal seeds and call sequences
     // reproduce samples with the same standard-library implementation; exact
     // distribution results are not guaranteed to match across implementations.
-    double get_retrieval_delay(shard_location location, size_t input_data_size,
+    double get_retrieval_delay(size_t rack_id, size_t input_data_size,
                                size_t output_data_size) const override
     {
-        const auto baseline = get_baseline_retrieval_delay(location, input_data_size, output_data_size);
+        const auto baseline = get_baseline_retrieval_delay(rack_id, input_data_size, output_data_size);
         return baseline + distribution(generator);
     }
 };

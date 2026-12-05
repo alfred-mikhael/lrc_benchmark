@@ -11,15 +11,17 @@
 #include <memory>
 
 /**
- * Publishes shard views using one reusable worker thread and one active session.
+ * Publishes request completions using one reusable worker thread and one active session.
  * Construct before timing to exclude thread creation from measurements.
  * The caller computes delays; the scheduler handles deadlines and queue closure.
  * Public calls must be serialized; publication and queue consumption run
  * concurrently. Only the scheduler's worker pushes into the arrival queue.
  *
  * The queue must live until wait() or cancel_and_wait() finishes, even when it
- * reports an error. Shard data must remain alive and unchanged until publication
- * and all consuming decoding tasks have finished. The scheduler owns no data.
+ * reports an error. Completions borrow output buffers owned by the erasure code.
+ * Buffers must remain alive and unchanged until delivery is finalized and all
+ * consumers have finished; the scheduler never manages their storage.
+ * Computation finishes before submission; the worker only publishes results.
  */
 class DeliveryScheduler
 {
@@ -27,7 +29,7 @@ class DeliveryScheduler
 
     struct PendingDelivery
     {
-        shard value;
+        std::vector<std::span<const uint8_t>> value;
         Clock::time_point deadline;
     };
 
@@ -54,10 +56,10 @@ class DeliveryScheduler
     void run(std::stop_token stop);
 
 public:
-    struct ScheduledShard
+    struct ScheduledCompletion
     {
         Clock::duration delay;
-        shard value;
+        std::vector<std::span<const uint8_t>> value;
     };
 
     DeliveryScheduler();
@@ -73,24 +75,24 @@ public:
     // An empty pending list does not close the queue while submissions are open.
     void start(std::shared_ptr<ShardQueue> queue);
 
-    // Schedules one shard after delay, relative to this call's clock reading.
+    // Schedules one completion after delay, relative to this call's clock reading.
     // Accepts chrono durations such as milliseconds{10} or microseconds{250}.
     // A zero delay is immediately eligible; negative/overflowing delays are
-    // rejected. Requires an accepting session. Copies only the descriptor.
-    void schedule(shard value, Clock::duration delay);
+    // rejected. Requires an accepting session. Does not copy output bytes.
+    void schedule(std::vector<std::span<const uint8_t>> value, Clock::duration delay);
 
     // Schedules at an absolute deadline, allowing several calls to share one
     // reference time. Past deadlines are immediately eligible. Inserting an
     // earlier deadline wakes the worker to reconsider its current wait.
     // Actual delivery can be late due to OS scheduling.
-    void schedule_at(shard value, Clock::time_point deadline);
+    void schedule_at(std::vector<std::span<const uint8_t>> value, Clock::time_point deadline);
 
     // Schedules a batch relative to one clock reading after sorting by delay.
     // Equal delays preserve input order. Requires an accepting session, even
     // for an empty batch. Validates all delays before submitting any shard.
     // Allocation failures may leave a partially submitted batch; the caller
     // must still finalize the session. Does not end submissions.
-    void schedule_batch(std::vector<ScheduledShard> deliveries);
+    void schedule_batch(std::vector<ScheduledCompletion> deliveries);
 
     // Ends submissions without blocking. The worker closes the queue once all
     // pending deliveries have been published, including for an empty session.

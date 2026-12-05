@@ -31,6 +31,10 @@ private:
     std::span<const std::byte> read_available_shard(
         size_t extent_number, size_t shard_number) const;
 
+    bool schedule_repair_request(
+        size_t extent_number, const RepairRequest &request,
+        const StorageConditions &conditions, DeliveryScheduler &scheduler) const;
+
 public:
     Recoverable(const std::filesystem::path &path, size_t extent_size);
     Recoverable(size_t data_size, size_t extent_size);
@@ -53,9 +57,14 @@ public:
     size_t get_num_extents() const { return extents.size(); };
     size_t get_extent_size() const { return extent_size; };
 
-    // Reads a stored shard if its machine is alive; otherwise lets the code
-    // request helpers and repair into output. Requests report unavailable shards
-    // without scheduling them. Helper reads do not recursively initiate repairs.
+    // Reads a stored shard if its rack and machine are alive; otherwise lets the
+    // code request rack-local aggregation and repair into output. Requests check
+    // all sources before computation and never recursively repair helpers.
+    // Computation is synchronous; coefficients belong to its closure. Accepted
+    // output buffers are owned by the code and must remain valid and unchanged
+    // through delivery finalization, even when repair returns early or throws.
+    // Delay is calculated once per rack request using total input/output bytes.
+    // Simulated transfer starts after synchronous computation finishes.
     // Indices are zero-based: data first, then parity at num_data_shards.
     // Requires valid indices and locations, a layout compatible with code, and
     // valid parity for repairs. Conditions remain unchanged throughout the call.

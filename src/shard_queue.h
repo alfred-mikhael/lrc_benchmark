@@ -1,4 +1,5 @@
 #pragma once
+#include "repair_request.h"
 #include <span>
 #include <queue>
 #include <optional>
@@ -19,20 +20,22 @@ typedef struct shard
 class ShardQueue
 {
     std::condition_variable cv;
-    std::queue<shard> arrivals;
+    std::queue<std::vector<std::span<const uint8_t>>> arrivals;
     mutable std::mutex lock;
     bool open;
 
 public:
     ShardQueue();
 
-    // Nonblocking; returns empty if no shard is currently available.
-    std::optional<shard> try_pop();
+    // Nonblocking; returns empty if no completion is currently available.
+    std::optional<std::vector<std::span<const uint8_t>>> try_pop();
     // Waits for an arrival or closure. Returns empty only when closed and drained.
-    std::optional<shard> wait_pop();
-    // Publishes a borrowed shard view and wakes a waiting consumer.
+    std::optional<std::vector<std::span<const uint8_t>>> wait_pop();
+    // Publishes completed outputs and wakes a waiting consumer.
     // Requires an open queue.
-    void push(shard const &s);
+    // Each vector contains one request's borrowed output views. An empty vector
+    // signals readiness for a healthy direct read; it is distinct from nullopt.
+    void push(std::vector<std::span<const uint8_t>> outputs);
     // Marks delivery complete and wakes waiting consumers. Already queued shards
     // remain available for consumption. No further pushes are permitted.
     void close();

@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <cassert>
 
 namespace
 {
@@ -71,16 +72,12 @@ namespace
         }
     }
 
-    size_t machine_for(const StorageConditions &conditions, size_t extent_number, size_t shard_number)
-    {
-        return conditions.get_shard_location({extent_number, shard_number});
-    }
-
     using Clock = std::chrono::steady_clock;
 
-    Clock::duration retrieval_delay(const StorageConditions &conditions, size_t machine, size_t bytes)
+    Clock::duration retrieval_delay(const StorageConditions &conditions, size_t rack_id,
+                                    size_t input_bytes, size_t output_bytes)
     {
-        const double microseconds = conditions.get_retrieval_delay(machine, bytes);
+        const double microseconds = conditions.get_retrieval_delay(rack_id, input_bytes, output_bytes);
         const auto maximum = std::chrono::duration<double, std::micro>(Clock::duration::max()).count();
         if (!std::isfinite(microseconds) || microseconds < 0 || microseconds >= maximum)
             throw std::invalid_argument("Retrieval delay must be finite, nonnegative and representable");
@@ -186,6 +183,36 @@ std::span<const std::byte> Recoverable::read_available_shard(
     return {item.parity_shards.at(shard_number - layout->num_data_shards).get(), bytes};
 }
 
+bool Recoverable::schedule_repair_request(
+    size_t extent_number, const RepairRequest &request,
+    const StorageConditions &conditions, DeliveryScheduler &scheduler) const
+{
+    assert(!request.shard_ids.empty() && !request.outputs.empty() && request.compute);
+    std::vector<std::span<const uint8_t>> inputs;
+    bool available = true;
+    size_t input_bytes = 0;
+    size_t output_bytes = 0;
+    for (const auto source : request.shard_ids)
+    {
+        const auto data = read_available_shard(extent_number, source);
+        const auto location = conditions.get_shard_location({extent_number, source});
+        assert(location.rack_id == request.rack_id);
+        available = conditions.get_machine_status(location) && available;
+        inputs.emplace_back(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+        input_bytes += data.size();
+    }
+    for (const auto buffer : request.outputs)
+        output_bytes += buffer.size();
+    if (!available)
+        return false;
+    const auto delay = retrieval_delay(conditions, request.rack_id, input_bytes, output_bytes);
+    std::vector<std::span<const uint8_t>> outputs(request.outputs.begin(), request.outputs.end());
+    request.compute(inputs, request.outputs);
+    const auto start = Clock::now();
+    scheduler.schedule_at(std::move(outputs), start + delay);
+    return true;
+}
+
 std::span<const std::byte> Recoverable::read_shard(
     size_t extent_number, size_t shard_number,
     const ErasureCode &code, const StorageConditions &conditions,
@@ -198,21 +225,18 @@ std::span<const std::byte> Recoverable::read_shard(
     scheduler.start(arrivals);
     try
     {
-        const auto request_shard = [&](size_t source)
-        {
-            const auto data = read_available_shard(extent_number, source);
-            const auto machine = machine_for(conditions, extent_number, source);
-            if (!conditions.get_machine_status(machine))
-                return false;
-            scheduler.schedule({source, data}, retrieval_delay(conditions, machine, data.size()));
-            return true;
-        };
+        const LocateShard locate_shard = [&](size_t source)
+            { return conditions.get_shard_location({extent_number, source}); };
+        const RequestRepair request_repair = [&](const RepairRequest &request)
+            { return schedule_repair_request(extent_number, request,
+                                              conditions, scheduler); };
         std::span<const std::byte> result;
-        if (!request_shard(shard_number))
+        const auto location = locate_shard(shard_number);
+        if (!conditions.get_machine_status(location))
         {
             std::fill_n(output.get(), stored.size(), std::byte{0});
             const auto status = code.repair(shard_number, arrivals,
-                                            {output.get(), stored.size()}, request_shard);
+                                            {output.get(), stored.size()}, request_repair, locate_shard);
             scheduler.cancel_and_wait();
             if (status != decode_status::success)
                 throw std::runtime_error("Shard repair failed");
@@ -220,12 +244,13 @@ std::span<const std::byte> Recoverable::read_shard(
         }
         else
         {
+            scheduler.schedule({}, retrieval_delay(conditions, location.rack_id, stored.size(), stored.size()));
             scheduler.finish_scheduling();
             const auto received = arrivals->wait_pop();
             scheduler.cancel_and_wait();
             if (!received)
                 throw std::runtime_error("Shard delivery failed");
-            result = received->data;
+            result = stored;
         }
         return result;
     }

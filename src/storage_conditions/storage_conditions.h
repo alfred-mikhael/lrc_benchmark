@@ -27,27 +27,20 @@ class StorageConditions
     // Maps (extent number, shard number) to a rack and node.
     std::unordered_map<std::pair<size_t, size_t>, shard_location, shard_location_hash> shard_locations;
 
-    static void validate_machine(const machine_info &machine)
-    {
-        if (!std::isfinite(machine.base_latency_us) || machine.base_latency_us < 0.0)
-            throw std::invalid_argument("Machine latency must be finite and nonnegative");
-    }
-
 protected:
     const machine_info &get_machine_info(shard_location location) const
     {
         return cluster_info.at(location.rack_id).nodes.at(location.machine_id);
     }
 
-    // Returns microseconds: node latency + inter-rack output + intra-rack input.
+    // Returns microseconds: rack latency + inter-rack output + intra-rack input.
     // Both sizes are total bytes for the request; concurrent requests do not
     // reserve or share bandwidth with one another yet.
-    double get_baseline_retrieval_delay(shard_location location, size_t input_data_size,
+    double get_baseline_retrieval_delay(size_t rack_id, size_t input_data_size,
                                         size_t output_data_size) const
     {
-        const auto &machine = get_machine_info(location);
-        const auto &rack = cluster_info.at(location.rack_id);
-        return machine.base_latency_us
+        const auto &rack = cluster_info.at(rack_id);
+        return rack.base_latency_us
             + static_cast<double>(output_data_size) / 1000.0 / rack.link_speed
             + static_cast<double>(input_data_size) / 1000.0 / rack.internal_link_speed;
     }
@@ -73,8 +66,8 @@ public:
         if (!std::isfinite(rack.link_speed) || rack.link_speed <= 0.0
             || !std::isfinite(rack.internal_link_speed) || rack.internal_link_speed <= 0.0)
             throw std::invalid_argument("Rack link speeds must be finite and positive");
-        for (const auto &[id, machine] : rack.nodes)
-            validate_machine(machine);
+        if (!std::isfinite(rack.base_latency_us) || rack.base_latency_us < 0.0)
+            throw std::invalid_argument("Rack latency must be finite and nonnegative");
         const auto id = rack.rack_id;
         if (!cluster_info.emplace(id, std::move(rack)).second)
             throw std::invalid_argument("Rack ID already exists");
@@ -83,7 +76,6 @@ public:
 
     shard_location add_machine(shard_location location, const machine_info &machine)
     {
-        validate_machine(machine);
         auto &nodes = cluster_info.at(location.rack_id).nodes;
         if (!nodes.emplace(location.machine_id, machine).second)
             throw std::invalid_argument("Machine ID already exists in rack");
@@ -141,6 +133,6 @@ public:
         return get_rack_status(location.rack_id) && machine.alive;
     }
     // Returns microseconds; input and output sizes are measured in bytes.
-    virtual double get_retrieval_delay(shard_location location, size_t input_data_size,
+    virtual double get_retrieval_delay(size_t rack_id, size_t input_data_size,
                                        size_t output_data_size) const = 0;
 };

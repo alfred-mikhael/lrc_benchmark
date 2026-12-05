@@ -60,20 +60,27 @@ public:
         std::span<const shard> received_parity,
         std::span<std::byte> output) const = 0;
 
-    // Reconstructs target_shard into zero-initialized output. Requests helpers through a callback
-    // that promptly schedules delivery and returns true, or returns false for
-    // an unavailable shard. Invalid requests and scheduling errors may throw.
-    // Each accepted request produces one arrival unless delivery fails and the
-    // queue closes. Requests use valid shard IDs other than the target.
-    // Invoke the callback serially during this call only; do not retain it.
+    // Reconstructs target_shard into zero-initialized output. locate_shard exposes
+    // placement for grouping helpers by rack. request_repair checks availability,
+    // computes synchronously, then schedules one completion for all outputs.
+    // False means at least one source is unavailable; nothing was computed or
+    // scheduled. Requests must meet RepairRequest's preconditions; computation
+    // and scheduling errors may throw.
+    // Each accepted request produces one arrival unless delivery fails or is
+    // cancelled. Requests use valid shard IDs other than the target.
+    // Invoke both callbacks serially during this call only; do not retain them.
     // Submissions stay open during repair: track accepted requests rather than
     // waiting for end-of-input. Return failure if insufficient helpers exist.
     // Success means output is reconstructed; output is unspecified on failure.
     // All decoding workers finish before return. The caller finalizes delivery
-    // on return or exception and keeps shard buffers alive until then.
+    // on return or exception. The code owns aggregation buffers as workspace;
+    // they must survive repair returning/throwing and remain unchanged until
+    // the enclosing read_shard finishes delivery cleanup. Completions borrow
+    // const views of these buffers, which identify the corresponding results.
     [[nodiscard]] virtual decode_status repair(
         size_t target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
-        std::function<bool(size_t)> request_shard) const = 0;
+        RequestRepair request_repair,
+        LocateShard locate_shard) const = 0;
 };

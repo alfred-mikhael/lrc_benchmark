@@ -24,6 +24,8 @@ DeliveryScheduler::~DeliveryScheduler()
 
 void DeliveryScheduler::start(std::shared_ptr<ShardQueue> queue)
 {
+    if (!queue)
+        throw std::invalid_argument("Delivery requires an arrival queue");
     std::lock_guard guard(mutex);
     if (state != State::idle)
         throw std::logic_error("Finalize the previous delivery session before starting another");
@@ -34,17 +36,17 @@ void DeliveryScheduler::start(std::shared_ptr<ShardQueue> queue)
     changed.notify_all();
 }
 
-void DeliveryScheduler::schedule(shard value, Clock::duration delay)
+void DeliveryScheduler::schedule(std::vector<std::span<const uint8_t>> value, Clock::duration delay)
 {
     const auto now = Clock::now();
     if (delay < Clock::duration::zero())
         throw std::invalid_argument("Delivery delay must be nonnegative");
     if (now.time_since_epoch() > Clock::duration::max() - delay)
         throw std::invalid_argument("Delivery deadline overflow");
-    schedule_at(value, now + delay);
+    schedule_at(std::move(value), now + delay);
 }
 
-void DeliveryScheduler::schedule_at(shard value, Clock::time_point deadline)
+void DeliveryScheduler::schedule_at(std::vector<std::span<const uint8_t>> value, Clock::time_point deadline)
 {
     std::lock_guard guard(mutex);
     if (state != State::accepting)
@@ -52,11 +54,11 @@ void DeliveryScheduler::schedule_at(shard value, Clock::time_point deadline)
     const auto position = std::upper_bound(pending.begin(), pending.end(), deadline,
                                            [](auto time, const PendingDelivery &delivery)
                                            { return time < delivery.deadline; });
-    pending.insert(position, PendingDelivery{value, deadline});
+    pending.insert(position, PendingDelivery{std::move(value), deadline});
     changed.notify_all();
 }
 
-void DeliveryScheduler::schedule_batch(std::vector<ScheduledShard> deliveries)
+void DeliveryScheduler::schedule_batch(std::vector<ScheduledCompletion> deliveries)
 {
     {
         std::lock_guard guard(mutex);
@@ -74,8 +76,8 @@ void DeliveryScheduler::schedule_batch(std::vector<ScheduledShard> deliveries)
         if (start.time_since_epoch() > Clock::duration::max() - delivery.delay)
             throw std::invalid_argument("Delivery deadline overflow");
     }
-    for (const auto &delivery : deliveries)
-        schedule_at(delivery.value, start + delivery.delay);
+    for (auto &delivery : deliveries)
+        schedule_at(std::move(delivery.value), start + delivery.delay);
 }
 
 void DeliveryScheduler::finish_scheduling()
@@ -152,7 +154,7 @@ void DeliveryScheduler::run(std::stop_token stop)
         {
             // Queue push is nonblocking apart from its short mutex acquisition.
             // Holding our mutex serializes publication with cancellation.
-            arrivals->push(pending.front().value);
+            arrivals->push(std::move(pending.front().value));
             pending.erase(pending.begin());
         }
         catch (...)
