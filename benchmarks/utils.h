@@ -15,6 +15,12 @@
 #ifndef BENCHMARK_SEED
 #define BENCHMARK_SEED 42
 #endif
+#ifndef BENCHMARK_NODES_PER_RACK
+#define BENCHMARK_NODES_PER_RACK 4
+#endif
+#ifndef BENCHMARK_RACK_FAILURE_PROBABILITY
+#define BENCHMARK_RACK_FAILURE_PROBABILITY 0.0
+#endif
 #ifndef BENCHMARK_CONGESTION_MEDIAN_US
 #define BENCHMARK_CONGESTION_MEDIAN_US 100.0
 #endif
@@ -47,6 +53,7 @@ namespace benchmark
     inline constexpr double congestion_median_us = BENCHMARK_CONGESTION_MEDIAN_US;
     inline constexpr double congestion_sigma = BENCHMARK_CONGESTION_SIGMA;
     static_assert(BENCHMARK_REPETITIONS > 0 && shard_bytes > 0);
+    static_assert(BENCHMARK_NODES_PER_RACK > 0);
     static_assert(congestion_median_us > 0.0 && congestion_sigma > 0.0);
 
     struct Options
@@ -213,25 +220,33 @@ namespace benchmark
         return p;
     }
 
-    inline LognormalStorageCondition make_conditions(size_t machines)
+    inline LognormalStorageCondition make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK)
     {
-        // One machine per shard, 100 us latency, 1 decimal kB/us bandwidth.
+        // One node per shard; each rack shares its external and internal links.
         // Added congestion has median exp(mu) microseconds and log-space sigma.
+        std::vector<rack_info> racks;
+        for (size_t id = 0; id < machines; ++id)
+        {
+            if (id % nodes_per_rack == 0)
+                racks.push_back({true, id / nodes_per_rack, 100.0, 1.0, 10.0, {}});
+            racks.back().nodes.emplace(id % nodes_per_rack, machine_info{true});
+        }
         LognormalStorageCondition conditions(
-            std::vector<machine_info>(machines, {true, 100.0, 1.0}), {},
+            std::move(racks), {},
             std::log(congestion_median_us), congestion_sigma, BENCHMARK_SEED);
         for (size_t id = 0; id < machines; ++id)
-            conditions.add_shard({0, id}, id);
+            conditions.add_shard({0, id}, {id / nodes_per_rack, id % nodes_per_rack});
         return conditions;
     }
 
     inline size_t choose_offline_target(StorageConditions &conditions,
                                         size_t data_count, double p,
-                                        std::mt19937_64 &generator, size_t &time_steps)
+                                        std::mt19937_64 &generator, size_t &time_steps,
+                                        double rack_failure_probability = BENCHMARK_RACK_FAILURE_PROBABILITY)
     {
         for (size_t attempt = 0; attempt < 10000; ++attempt)
         {
-            conditions.advance_availability(p);
+            conditions.advance_availability(p, rack_failure_probability);
             ++time_steps;
             std::vector<size_t> candidates;
             for (size_t id = 0; id < data_count; ++id)

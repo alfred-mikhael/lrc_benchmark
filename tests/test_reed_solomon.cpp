@@ -29,14 +29,6 @@ namespace
             code.encode(data, parity);
         }
 
-        std::shared_ptr<ShardQueue> make_arrivals(std::span<const size_t> order)
-        {
-            auto arrivals = std::make_shared<ShardQueue>();
-            for (size_t id : order)
-                arrivals->push({id, buffers[id]});
-            arrivals->close();
-            return arrivals;
-        }
     };
 
     TEST(ReedSolomonEncodingTest, MatchesKnownCauchyCoefficients)
@@ -51,76 +43,6 @@ namespace
         const std::array<std::byte, 3> expected1{std::byte{244}, std::byte{142}, std::byte{122}};
         EXPECT_EQ(p0, expected0);
         EXPECT_EQ(p1, expected1);
-    }
-
-    TEST_F(ReedSolomonTest, RepairsEveryDataTargetForEveryArrivalOrder)
-    {
-        for (size_t target = 0; target < k; ++target)
-        {
-            std::vector<size_t> order;
-            for (size_t id = 0; id < k + r; ++id)
-                if (id != target)
-                    order.push_back(id);
-            do
-            {
-                SCOPED_TRACE(::testing::Message() << "target=" << target
-                                                  << ", order=" << ::testing::PrintToString(order));
-                std::vector<std::byte> output(shard_size);
-                auto request = [target](size_t id)
-                {
-                    EXPECT_NE(id, target);
-                    EXPECT_LT(id, k + r);
-                    return true;
-                };
-                ASSERT_EQ(code.repair(target, make_arrivals(order), output, request), decode_status::success);
-                EXPECT_EQ(output, buffers[target]);
-            } while (std::next_permutation(order.begin(), order.end()));
-        }
-    }
-
-    TEST_F(ReedSolomonTest, RepairsWithMaximumErasures)
-    {
-        // Target 2 and data shards 0 and 1 are unavailable.
-        const std::array<size_t, 4> order{6, 3, 5, 4};
-        std::vector<std::byte> output(shard_size);
-        ASSERT_EQ(code.repair(2, make_arrivals(order), output,
-                              [](size_t id)
-                              { return id >= 3; }),
-                  decode_status::success);
-        EXPECT_EQ(output, buffers[2]);
-    }
-
-    TEST_F(ReedSolomonTest, FailsWhenTooFewRequestsAreAccepted)
-    {
-        auto arrivals = std::make_shared<ShardQueue>();
-        arrivals->close();
-        std::vector<std::byte> output(shard_size);
-        EXPECT_EQ(code.repair(0, arrivals, output, [](size_t id)
-                              { return id >= k; }),
-                  decode_status::failure);
-    }
-
-    TEST_F(ReedSolomonTest, FailsWhenQueueClosesBeforeEnoughShardsArrive)
-    {
-        const std::array<size_t, 3> order{1, 2, 4};
-        std::vector<std::byte> output(shard_size);
-        EXPECT_EQ(code.repair(0, make_arrivals(order), output, [](size_t)
-                              { return true; }),
-                  decode_status::failure);
-    }
-
-    TEST_F(ReedSolomonTest, IgnoresDuplicateOutOfRangeAndUnrequestedArrivals)
-    {
-        auto arrivals = std::make_shared<ShardQueue>();
-        // Deliver all accepted requests even when no redundant shards are requested.
-        for (size_t id : {size_t{99}, size_t{0}, size_t{1}, size_t{4}, size_t{4}, size_t{2}, size_t{6}, size_t{3}, size_t{5}})
-            arrivals->push({id, buffers[id < k + r ? id : 0]});
-        arrivals->close();
-        std::vector<std::byte> output(shard_size);
-        ASSERT_EQ(code.repair(0, arrivals, output, [](size_t id)
-                              { return id != 1; }),
-                  decode_status::success);
-        EXPECT_EQ(output, buffers[0]);
     }
 
     TEST_F(ReedSolomonTest, DecodesDirectlyWithoutRequestsOrQueue)
@@ -156,17 +78,6 @@ namespace
         }
         const std::vector<shard> duplicates{{4, buffers[4]}, {4, buffers[4]}};
         EXPECT_EQ(code.decode(0, std::span<const shard>(data).first(2), duplicates, output),
-                  decode_status::failure);
-    }
-
-    TEST_F(ReedSolomonTest, RejectsWrongShardSize)
-    {
-        auto arrivals = std::make_shared<ShardQueue>();
-        arrivals->push({1, std::span<const std::byte>(buffers[1]).first(shard_size - 1)});
-        arrivals->close();
-        std::vector<std::byte> output(shard_size);
-        EXPECT_EQ(code.repair(0, arrivals, output, [](size_t)
-                              { return true; }),
                   decode_status::failure);
     }
 

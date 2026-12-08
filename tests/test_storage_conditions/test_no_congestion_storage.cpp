@@ -4,56 +4,85 @@
 #include <unordered_set>
 #include "src/storage_conditions/no_congestion_storage_condition.h"
 
-TEST(NoCongestionStorageTest, SingleServerDelay)
-{
-    NoCongestionStorageCondition conditions({{true, 10.0, 2.0}}, {});
-
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 0), 10.0);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 500), 10.25);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 1000), 10.5);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 8000), 14.0);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 8000), 14.0);
-}
-
-TEST(NoCongestionStorageTest, MultipleServerDelay)
+TEST(NoCongestionStorageTest, RackLatencyIncludesBothLinks)
 {
     NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}, {true, 20.0, 4.0}, {true, 0.0, 0.5}}, {});
-
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 4000), 12.0);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(1, 4000), 21.0);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(2, 4000), 8.0);
+        {{true, 7, 10.0, 2.0, 20.0, {{9, {true}}, {15, {true}}}},
+         {true, 42, 20.0, 4.0, 40.0, {{9, {true}}}}}, {});
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(7, 0, 0), 10.0);
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(7, 8000, 4000), 12.4);
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(42, 8000, 4000), 21.2);
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(7, 4000, 0), 10.2);
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(7, 0, 4000), 12.0);
+    EXPECT_THROW(conditions.get_retrieval_delay(0, 1000, 1000), std::out_of_range);
 }
 
-TEST(NoCongestionStorageTest, ZeroMachinesThrowsError)
+TEST(NoCongestionStorageTest, ExplicitRackAndLocalNodeAddresses)
 {
     NoCongestionStorageCondition conditions({}, {});
-    EXPECT_THROW(conditions.get_machine_status(0), std::out_of_range);
-    EXPECT_THROW(conditions.get_retrieval_delay(0, 1000), std::out_of_range);
-}
-
-TEST(NoCongestionStorageTest, SingleServerShardLocations)
-{
-    NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}}, {{{0, 0}, 0}, {{0, 1}, 0}, {{1, 0}, 0}});
-
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 0u);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), 0u);
-    EXPECT_EQ(conditions.get_shard_location({1, 0}), 0u);
-    EXPECT_THROW(conditions.get_shard_location({1, 1}), std::out_of_range);
-}
-
-TEST(NoCongestionStorageTest, MultipleServerShardLocations)
-{
-    NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}, {true, 20.0, 4.0}, {true, 0.0, 0.5}},
-        {{{0, 0}, 2}, {{0, 1}, 0}, {{1, 0}, 1}, {{1, 1}, 2}});
-
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 2u);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), 0u);
-    EXPECT_EQ(conditions.get_shard_location({1, 0}), 1u);
-    EXPECT_EQ(conditions.get_shard_location({1, 1}), 2u);
+    EXPECT_EQ(conditions.add_rack({true, 7, 10, 2, 20, {}}), 7u);
+    conditions.add_rack({true, 42, 20, 4, 40, {}});
+    const auto first = conditions.add_machine({7, 9}, {true});
+    const auto second = conditions.add_machine({42, 9}, {false});
+    EXPECT_EQ(first, (shard_location{7, 9}));
+    EXPECT_EQ(second, (shard_location{42, 9}));
+    conditions.add_shard({0, 1}, first);
+    conditions.add_shard({1, 0}, second);
+    EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
+    EXPECT_EQ(conditions.get_shard_location({1, 0}), second);
+    EXPECT_TRUE(conditions.get_machine_status(first));
+    EXPECT_FALSE(conditions.get_machine_status(second));
+    conditions.change_machine_status(second, true);
+    EXPECT_TRUE(conditions.get_machine_status(second));
+    conditions.move_shard({0, 1}, second);
+    EXPECT_EQ(conditions.get_shard_location({0, 1}), second);
+    conditions.add_shard({0, 1}, first);
+    EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
+    EXPECT_THROW(conditions.move_shard({0, 1}, {7, 10}), std::out_of_range);
+    EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
+    EXPECT_THROW(conditions.move_shard({2, 0}, first), std::out_of_range);
+    EXPECT_THROW(conditions.add_shard({0, 1}, {99, 9}), std::out_of_range);
     EXPECT_THROW(conditions.get_shard_location({2, 0}), std::out_of_range);
+    EXPECT_THROW(conditions.add_machine(first, {true}), std::invalid_argument);
+    EXPECT_THROW(conditions.add_machine({99, 9}, {true}), std::out_of_range);
+    EXPECT_THROW(conditions.change_machine_status({7, 10}, true), std::out_of_range);
+}
+
+TEST(NoCongestionStorageTest, RackOutagePreservesIndividualNodeStates)
+{
+    NoCongestionStorageCondition conditions(
+        {{true, 7, 0, 1, 10, {{1, {true}}, {2, {false}}}},
+         {true, 8, 0, 1, 10, {{1, {true}}}}}, {});
+    conditions.change_rack_status(7, false);
+    EXPECT_FALSE(conditions.get_rack_status(7));
+    EXPECT_FALSE(conditions.get_machine_status({7, 1}));
+    EXPECT_FALSE(conditions.get_machine_status({7, 2}));
+    EXPECT_TRUE(conditions.get_machine_status({8, 1}));
+    EXPECT_THROW(conditions.get_machine_status({7, 3}), std::out_of_range);
+    conditions.change_rack_status(7, true);
+    EXPECT_TRUE(conditions.get_machine_status({7, 1}));
+    EXPECT_FALSE(conditions.get_machine_status({7, 2}));
+    EXPECT_THROW(conditions.change_rack_status(99, false), std::out_of_range);
+}
+
+TEST(NoCongestionStorageTest, RejectsInvalidTopology)
+{
+    NoCongestionStorageCondition conditions({}, {});
+    EXPECT_THROW(conditions.get_machine_status({0, 0}), std::out_of_range);
+    EXPECT_THROW(conditions.get_retrieval_delay(0, 0, 0), std::out_of_range);
+    for (double value : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()})
+    {
+        EXPECT_THROW(conditions.add_rack({true, 0, 0, value, 10, {}}), std::invalid_argument);
+        EXPECT_THROW(conditions.add_rack({true, 0, 0, 1, value, {}}), std::invalid_argument);
+    }
+    for (double value : {-1.0, std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()})
+        EXPECT_THROW(conditions.add_rack({true, 0, value, 1, 10, {}}), std::invalid_argument);
+    conditions.add_rack({true, 0, 0, 1, 10, {}});
+    EXPECT_THROW(conditions.add_rack({true, 0, 0, 1, 10, {}}), std::invalid_argument);
+    EXPECT_THROW((NoCongestionStorageCondition({{true, 7, 0, 1, 10, {{1, {true}}}}},
+        {{{0, 0}, {7, 2}}})), std::out_of_range);
 }
 
 TEST(NoCongestionStorageTest, FewShardHashCollisions)
@@ -75,88 +104,4 @@ TEST(NoCongestionStorageTest, FewShardHashCollisions)
             ++collisions;
     }
     EXPECT_LT(collisions, 10u);
-}
-
-TEST(NoCongestionStorageTest, AddMachine)
-{
-    NoCongestionStorageCondition conditions({}, {});
-    const auto first = conditions.add_machine({true, 10.0, 2.0});
-    const auto second = conditions.add_machine({false, 20.0, 4.0});
-    EXPECT_EQ(first, 0u);
-    EXPECT_EQ(second, 1u);
-    EXPECT_TRUE(conditions.get_machine_status(first));
-    EXPECT_FALSE(conditions.get_machine_status(second));
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(first, 1000), 10.5);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(second, 1000), 20.25);
-    EXPECT_THROW(conditions.add_machine({true, 0.0, 0.0}), std::invalid_argument);
-    EXPECT_THROW(conditions.add_machine({true, -1.0, 1.0}), std::invalid_argument);
-    EXPECT_THROW(conditions.add_machine({true, 0.0, std::numeric_limits<double>::infinity()}), std::invalid_argument);
-    EXPECT_THROW(conditions.add_machine({true, std::numeric_limits<double>::quiet_NaN(), 1.0}), std::invalid_argument);
-    EXPECT_EQ(conditions.add_machine({true, 0.0, 1.0}), 2u);
-}
-
-TEST(NoCongestionStorageTest, AddShard)
-{
-    NoCongestionStorageCondition conditions({}, {});
-    EXPECT_THROW(conditions.add_shard({0, 0}, 0), std::out_of_range);
-    EXPECT_THROW(conditions.get_shard_location({0, 0}), std::out_of_range);
-    const auto first = conditions.add_machine({true, 10.0, 2.0});
-    const auto second = conditions.add_machine({true, 20.0, 4.0});
-    conditions.add_shard({0, 1}, first);
-    conditions.add_shard({1, 0}, second);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
-    EXPECT_EQ(conditions.get_shard_location({1, 0}), second);
-    conditions.add_shard({0, 1}, second);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), second);
-    EXPECT_THROW(conditions.add_shard({0, 1}, 2), std::out_of_range);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), second);
-}
-
-TEST(NoCongestionStorageTest, MachineStatus)
-{
-    NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}, {false, 20.0, 4.0}, {true, 0.0, 0.5}}, {});
-
-    EXPECT_TRUE(conditions.get_machine_status(0));
-    EXPECT_FALSE(conditions.get_machine_status(1));
-    EXPECT_TRUE(conditions.get_machine_status(2));
-    EXPECT_THROW(conditions.get_machine_status(3), std::out_of_range);
-}
-
-TEST(NoCongestionStorageTest, ChangeMachineStatus)
-{
-    NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}, {false, 20.0, 4.0}}, {{{0, 0}, 0}});
-
-    conditions.change_machine_status(0, false);
-    EXPECT_FALSE(conditions.get_machine_status(0));
-    EXPECT_FALSE(conditions.get_machine_status(1));
-    conditions.change_machine_status(0, true);
-    conditions.change_machine_status(1, true);
-    EXPECT_TRUE(conditions.get_machine_status(0));
-    EXPECT_TRUE(conditions.get_machine_status(1));
-    conditions.change_machine_status(1, true);
-    EXPECT_TRUE(conditions.get_machine_status(1));
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 0u);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 1000), 10.5);
-    EXPECT_THROW(conditions.change_machine_status(2, false), std::out_of_range);
-    EXPECT_TRUE(conditions.get_machine_status(0));
-    EXPECT_TRUE(conditions.get_machine_status(1));
-}
-
-TEST(NoCongestionStorageTest, MoveShard)
-{
-    NoCongestionStorageCondition conditions(
-        {{true, 10.0, 2.0}, {true, 20.0, 4.0}}, {{{0, 0}, 0}, {{0, 1}, 0}});
-
-    conditions.move_shard({0, 0}, 1);
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 1u);
-    EXPECT_EQ(conditions.get_shard_location({0, 1}), 0u);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(conditions.get_shard_location({0, 0}), 1000), 20.25);
-    conditions.move_shard({0, 0}, 1);
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 1u);
-    EXPECT_THROW(conditions.move_shard({0, 0}, 2), std::out_of_range);
-    EXPECT_EQ(conditions.get_shard_location({0, 0}), 1u);
-    EXPECT_THROW(conditions.move_shard({1, 0}, 0), std::out_of_range);
-    EXPECT_THROW(conditions.get_shard_location({1, 0}), std::out_of_range);
 }

@@ -4,6 +4,7 @@
 #include <vector>
 #include <span>
 #include <optional>
+#include <chrono>
 #include "src/codes/erasure_code.h"
 
 class StorageConditions;
@@ -23,6 +24,7 @@ private:
     std::optional<layout_info> layout;
     std::vector<struct extent> extents;
     std::unique_ptr<std::byte[]> output;
+    std::chrono::steady_clock::time_point repair_started;
 
     // Returns a borrowed view into extent storage without initiating repair or
     // scheduling delivery. Requires an installed layout, valid indices, and
@@ -36,6 +38,17 @@ private:
         const StorageConditions &conditions, DeliveryScheduler &scheduler) const;
 
 public:
+    // TEMPORARY: paired timing experiment; does not change scheduling.
+    struct RequestTiming
+    {
+        double computation_ms;
+        double transfer_ms;
+        double finished_ms;
+        size_t outputs;
+    };
+    bool trace_repair_requests = false;
+    mutable std::vector<RequestTiming> request_timings;
+
     Recoverable(const std::filesystem::path &path, size_t extent_size);
     Recoverable(size_t data_size, size_t extent_size);
 

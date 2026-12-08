@@ -109,3 +109,47 @@ TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
     benchmark::print_statistics("Decode", samples, output);
     EXPECT_EQ(output.str(), "Decode: n=4, mean=2.5 ms, median=2.5 ms, variance=1.25 ms^2, p90=3.7 ms, p99=3.97 ms\n");
 }
+
+TEST(BenchmarkTopologyTest, GroupsNodesIntoRacksIncludingPartialLastRack)
+{
+    auto conditions = benchmark::make_conditions(7, 3);
+    for (size_t id = 0; id < 7; ++id)
+    {
+        const auto location = conditions.get_shard_location({0, id});
+        EXPECT_EQ(location, (shard_location{id / 3, id % 3}));
+        EXPECT_TRUE(conditions.get_machine_status(location));
+    }
+    conditions.change_rack_status(1, false);
+    conditions.change_machine_status({0, 1}, false);
+    for (size_t id = 0; id < 7; ++id)
+        EXPECT_EQ(conditions.get_machine_status(conditions.get_shard_location({0, id})),
+                  id != 1 && (id < 3 || id >= 6));
+    conditions.change_rack_status(1, true);
+    EXPECT_TRUE(conditions.get_machine_status({1, 1}));
+    EXPECT_FALSE(conditions.get_machine_status({0, 1}));
+}
+
+TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
+{
+    for (bool rack_failures : {false, true})
+    {
+        auto first = benchmark::make_conditions(7, 2);
+        auto second = benchmark::make_conditions(7, 2);
+        std::mt19937_64 generator(123), reference(123);
+        size_t steps = 0, reference_steps = 0;
+        for (size_t trial = 0; trial < 20; ++trial)
+        {
+            const double node_p = rack_failures ? 0 : 0.5;
+            const double rack_p = rack_failures ? 0.5 : 0;
+            const auto target = benchmark::choose_offline_target(first, 4, node_p, generator, steps, rack_p);
+            EXPECT_EQ(target, benchmark::choose_offline_target(second, 4, node_p, reference, reference_steps, rack_p));
+            EXPECT_LT(target, 4u);
+            EXPECT_FALSE(first.get_machine_status(first.get_shard_location({0, target})));
+            if (rack_failures)
+            {
+                EXPECT_FALSE(first.get_rack_status(first.get_shard_location({0, target}).rack_id));
+            }
+            EXPECT_EQ(steps, reference_steps);
+        }
+    }
+}

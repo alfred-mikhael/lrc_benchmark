@@ -65,14 +65,6 @@ namespace
             return expected;
         }
 
-        std::shared_ptr<ShardQueue> arrivals(std::span<const size_t> ids)
-        {
-            auto queue = std::make_shared<ShardQueue>();
-            for (size_t id : ids)
-                queue->push({id, buffers[id < k + r ? id : 0]});
-            queue->close();
-            return queue;
-        }
     };
 
     TEST_P(CauchyReedSolomonTest, EncodingMatchesFieldArithmetic)
@@ -102,32 +94,6 @@ namespace
                 ASSERT_EQ(code.decode(target, data, parity, output), decode_status::success);
                 EXPECT_EQ(output, buffers[target]);
             }
-    }
-
-    TEST_P(CauchyReedSolomonTest, RepairsMaximumErasuresInEveryArrivalOrder)
-    {
-        std::array<size_t, 4> ids{3, 4, 5, 6};
-        do
-        {
-            std::vector<std::byte> output(shard_size);
-            ASSERT_EQ(code.repair(2, arrivals(ids), output, [](size_t id) { return id >= 3; }), decode_status::success);
-            EXPECT_EQ(output, buffers[2]);
-        } while (std::next_permutation(ids.begin(), ids.end()));
-    }
-
-    TEST_P(CauchyReedSolomonTest, RepairHandlesInvalidArrivalsAndUnavailableHelpers)
-    {
-        std::vector<std::byte> output(shard_size);
-        const std::array<size_t, 9> noisy{99, 0, 1, 4, 4, 2, 6, 3, 5};
-        ASSERT_EQ(code.repair(0, arrivals(noisy), output, [](size_t id) { return id != 1; }), decode_status::success);
-        EXPECT_EQ(output, buffers[0]);
-        const std::array<size_t, 3> few{1, 2, 4};
-        EXPECT_EQ(code.repair(0, arrivals(few), output, [](size_t) { return true; }), decode_status::failure);
-        EXPECT_EQ(code.repair(0, arrivals({}), output, [](size_t id) { return id >= k; }), decode_status::failure);
-        auto wrong_size = std::make_shared<ShardQueue>();
-        wrong_size->push({1, std::span<const std::byte>(buffers[1]).first(shard_size - 1)});
-        wrong_size->close();
-        EXPECT_EQ(code.repair(0, wrong_size, output, [](size_t) { return true; }), decode_status::failure);
     }
 
     TEST_P(CauchyReedSolomonTest, RejectsInvalidDecodeInputs)

@@ -101,18 +101,23 @@ public:
         cluster_info.at(rack_id).alive = alive;
     }
 
-    // Advance one discrete time step: online machines fail with probability p,
-    // and offline machines recover with probability 1-p. Each machine is sampled
-    // independently, in rack-ID then node-ID order, including in offline racks.
-    // Call only between reads/repairs; locations and rack states are unchanged.
-    void advance_availability(double p)
+    // Resample rack and node states independently at each discrete time step.
+    // Traverse rack IDs in order, sampling each rack then its nodes in ID order.
+    // Nodes are sampled even in offline racks; an outage only masks their states.
+    // Call only between reads/repairs. Shard locations remain unchanged.
+    void advance_availability(double node_failure_probability, double rack_failure_probability = 0.0)
     {
-        if (!std::isfinite(p) || p < 0.0 || p > 1.0)
-            throw std::invalid_argument("Failure probability must be between zero and one");
-        std::bernoulli_distribution failed(p);
+        for (double p : {node_failure_probability, rack_failure_probability})
+            if (!std::isfinite(p) || p < 0.0 || p > 1.0)
+                throw std::invalid_argument("Failure probability must be between zero and one");
+        std::bernoulli_distribution node_failed(node_failure_probability);
+        std::bernoulli_distribution rack_failed(rack_failure_probability);
         for (auto &[rack_id, rack] : cluster_info)
+        {
+            rack.alive = !rack_failed(availability_generator);
             for (auto &[machine_id, machine] : rack.nodes)
-                machine.alive = !failed(availability_generator);
+                machine.alive = !node_failed(availability_generator);
+        }
     }
 
     // Updates an existing shard's location; does not simulate a data transfer.

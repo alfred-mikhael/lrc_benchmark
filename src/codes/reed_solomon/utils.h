@@ -11,7 +11,7 @@
 #include "src/algebra/bitwise.h"
 
 #ifndef CRS_REDUNDANCY
-#define CRS_REDUNDANCY 2
+#define CRS_REDUNDANCY 0
 #endif
 
 inline decode_status validate_decode_inputs(
@@ -92,11 +92,11 @@ inline std::vector<RepairRequest> select_repair_requests(
     std::vector<RepairRequest> requests;
     for (auto &[rack_id, sources] : racks)
         requests.push_back({rack_id, std::move(sources), {}, {}});
-    std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b) {
+    std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
+              {
         if (a.shard_ids.size() != b.shard_ids.size())
             return a.shard_ids.size() > b.shard_ids.size();
-        return a.rack_id < b.rack_id;
-    });
+        return a.rack_id < b.rack_id; });
     size_t selected = 0;
     for (auto &request : requests)
     {
@@ -186,7 +186,8 @@ inline decode_status repair_from_shards(
             request.outputs.emplace_back(buffer, output.size());
             shard_ids.emplace(buffer, source);
         }
-        request.compute = [](auto inputs, auto outputs) {
+        request.compute = [](auto inputs, auto outputs)
+        {
             for (size_t i = 0; i < inputs.size(); ++i)
                 std::copy(inputs[i].begin(), inputs[i].end(), outputs[i].begin());
         };

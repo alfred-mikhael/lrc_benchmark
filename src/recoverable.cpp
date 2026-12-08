@@ -207,9 +207,16 @@ bool Recoverable::schedule_repair_request(
         return false;
     const auto delay = retrieval_delay(conditions, request.rack_id, input_bytes, output_bytes);
     std::vector<std::span<const uint8_t>> outputs(request.outputs.begin(), request.outputs.end());
+    const auto compute_start = trace_repair_requests ? Clock::now() : Clock::time_point{};
     request.compute(inputs, request.outputs);
     const auto start = Clock::now();
     scheduler.schedule_at(std::move(outputs), start + delay);
+    if (trace_repair_requests)
+        request_timings.push_back({
+            std::chrono::duration<double, std::milli>(start - compute_start).count(),
+            std::chrono::duration<double, std::milli>(delay).count(),
+            std::chrono::duration<double, std::milli>(start - repair_started).count(),
+            request.outputs.size()});
     return true;
 }
 
@@ -236,6 +243,12 @@ std::span<const std::byte> Recoverable::read_shard(
         const auto location = locate_shard(shard_number);
         if (!conditions.get_machine_status(location))
         {
+            if (trace_repair_requests)
+            {
+                request_timings.clear();
+                request_timings.reserve(layout->num_data_shards + layout->num_parity_shards);
+                repair_started = Clock::now();
+            }
             std::fill_n(output.get(), stored.size(), std::byte{0});
             const auto status = code.repair(shard_number, arrivals,
                                             {output.get(), stored.size()}, schedule_rack_request,
