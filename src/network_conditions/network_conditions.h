@@ -1,20 +1,81 @@
 #pragma once
 #include "common.h"
-#include "src/storage_conditions/storage_conditions.h"
-#include "src/storage_conditions/storage_types.h"
+#include "src/identifiers.h"
 #include <chrono>
+#include <map>
+#include <optional>
+#include <vector>
 
+// forward declaration to reduce header dependencies.
+class BackgroundLoad;
+
+// A single-threaded fluid model: advance time before submitting arrivals at that
+// time. No wall-clock reads, threads, callbacks, or shard buffers are owned here.
 class NetworkConditions
 {
 public:
-    void add_rack(RackId rack_id);
-    void add_machine(shard_location location);
-    void add_link(RackId tor, LinkCapacity capacity);
-    void add_link(shard_location machine, LinkCapacity capacity);
-    FlowId initiate_transfer(shard_location src, shard_location dest, size_t byte_size);
-    std::chrono::time_point next_event() const;
-    void advance_to(std::chrono::time_point time);
-    NetworkConditions(BackgroundLoad &bg_load);
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    NetworkConditions() = default;
+    // Configuration is fixed after the first sample or transfer. Rack outgoing
+    // means toward the fabric; machine outgoing means toward its ToR.
+    void add_rack(RackId rack_id, LinkCapacity link = {});
+    void add_machine(MachineLocation location, LinkCapacity link = {});
+
+    // Uses current simulated time (initially TimePoint{}). Validate even local
+    // and zero-byte transfers; these complete immediately through the same API.
+    FlowId initiate_transfer(MachineLocation src, MachineLocation dest, size_t byte_size);
+    // Prediction changes on arrivals/completions; nullopt means no active flows.
+    // Rounded up to the clock tick. Throws if the event exceeds TimePoint::max().
+    std::optional<TimePoint> next_event() const;
+    void advance_to(TimePoint time);
+
+    // Only while no transfers are active. Samples rack links in RackId order,
+    // then machine links in MachineLocation order, from original capacities.
+    // The scenario remains fixed until explicitly resampled. Without sampling,
+    // all configured capacity is available.
+    void sample_background_load(BackgroundLoad &bg_load);
+    // Drain exactly once, in completion order (submission order for ties).
+    std::vector<FlowId> get_completed_flows();
 
 private:
+    struct Link
+    {
+        LinkCapacity capacity;
+        LinkCapacity available_capacity;
+        double outgoing_flow = 0; // Current usage in kilobits/microsecond.
+        double incoming_flow = 0;
+    };
+
+    struct LinkDirection
+    {
+        double capacity;
+        double &usage;
+    };
+
+    struct Flow
+    {
+        FlowId id;
+        MachineLocation src;
+        MachineLocation dest;
+        long double remaining_bytes;
+        long double rate = 0; // Kilobits/microsecond.
+    };
+
+    void require_configuration_open() const;
+    Link add_link(LinkCapacity capacity);
+    std::vector<LinkDirection> route(MachineLocation src, MachineLocation dest);
+    void allocate_rates();
+    long double next_completion_delay() const;
+    void progress_flows(long double elapsed_us);
+    void complete_next_flows(long double delay_us);
+
+    std::map<RackId, Link> racks_;
+    std::map<MachineLocation, Link> machines_;
+    std::vector<Flow> flows_;
+    std::vector<FlowId> completed_;
+    TimePoint now_{};
+    uint64_t next_flow_id_ = 0;
+    bool configuration_locked_ = false;
 };

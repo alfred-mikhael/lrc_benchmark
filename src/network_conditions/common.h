@@ -1,13 +1,24 @@
 #pragma once
-#include <stdint.h>
+#include <compare>
+#include <cmath>
+#include <cstdint>
+#include <cassert>
 
 struct FlowId
 {
     uint64_t value;
+    auto operator<=>(const FlowId &) const = default;
 };
 
 struct LinkCapacity
 {
-    double outgoing_capacity;
-    double incoming_capacity;
+    // Decimal kilobits/microsecond. Each direction has independent capacity.
+    double outgoing_capacity = 1.0;
+    double incoming_capacity = 1.0;
+
+    void validate() const
+    {
+        assert(std::isfinite(outgoing_capacity) && std::isfinite(incoming_capacity));
+        assert(outgoing_capacity > 0 && incoming_capacity > 0);
+    };
 };

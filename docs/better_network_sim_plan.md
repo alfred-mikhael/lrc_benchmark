@@ -95,18 +95,28 @@ machine.
 ### Changes
 
 Add a `src/network_conditions/` module with network types, `NetworkConditions`,
-`BackgroundLoad`, and no-load/uniform-load implementations. Keep new topology
+and a configurable uniform `BackgroundLoad` sampler (`[0, 0]` gives no load). Keep new topology
 configuration compatible with the rack/machine identities already present on
 `main`; do not change storage behavior in this stage.
 
-- Define directed resource IDs and validated network configuration.
-- Implement background sampling as a separate component. Produce a reusable
-  immutable scenario, traverse resources in stable ID order, and reject invalid
+- Keep rack/machine link configuration in `NetworkConditions`, using shared
+  `RackId`/`MachineLocation` identities and private directed resource indices.
+  Do not introduce a separate topology class.
+- Implement background sampling as a separate component. Return reservation
+  fractions by value, traverse links in stable ID order, and reject invalid
   distributions, nonfinite values, and fractions outside `[0, 1)`.
-- Track transfer ID, source, destination, remaining bytes, rate, and an opaque
-  completion identifier. The engine must not depend on shard data buffers.
+- Keep each sampled scenario fixed during the operation. Sample rack links in
+  RackId order, then machine links in MachineLocation order. Copies of a sampler
+  preserve its RNG state for replay; equal seeds reproduce scenarios for the same
+  configured links within the same standard-library implementation.
+- Track each `FlowId`, routed resources, remaining bytes, and allocated rate.
+  Return completed IDs directly; the engine must not depend on shard buffers,
+  callbacks, or a separate completion structure.
 - Provide operations to submit transfers, advance to an explicit monotonic time,
-  retrieve completions, inspect the next completion time, and cancel transfers.
+  drain completed IDs, inspect the optional next completion time, and sample
+  background load while idle. Cancellation is deferred by agreement.
+- Freeze configuration at the first sample or transfer. Background resampling
+  uses original capacities, and never compounds previous reservations.
 - Implement progressive filling for max-min fair rates. Redistribute capacity
   that a transfer cannot use because another resource limits it.
 - Before changing the active set, account for elapsed progress at the old rates.
@@ -114,6 +124,12 @@ configuration compatible with the rack/machine identities already present on
   Do not extend stale allocations across a long elapsed interval.
 - Process simultaneous completions together. Define floating-point tolerances,
   deterministic tie handling, and protection against zero-progress loops.
+- Use steady-clock time points, starting at the epoch, with no wall-clock reads.
+  Callers advance time before submitting arrivals at that time. Calculate progress
+  in fractional microseconds and round predicted event times up to clock ticks;
+  process intervening sub-tick completions without rounding each internal event.
+  Use a relative tolerance of 64 long-double machine epsilons for numerical ties,
+  with submission order within each completion group.
 - Handle local/zero-byte transfers without dividing by zero. Validate endpoints,
   positive finite capacities, and monotonic time.
 - Define fairness at transfer level: helper shard transfers are individual
@@ -128,9 +144,10 @@ Add deterministic tests using explicit simulated time, without sleeping:
 - Shared sender, receiver, and rack constraints, including combined bottlenecks.
 - Intrarack uplink bypass, local transfer, and independent duplex directions.
 - Capacity redistribution when a competing transfer is limited elsewhere.
-- Rate decreases on arrivals and increases on completion/cancellation.
+- Rate decreases on arrivals and increases on completion.
 - Simultaneous completions and advancing past several completion events.
-- Background residual capacities, seed reproducibility, and invalid inputs.
+- Background residual capacities, seed reproducibility, stable assignment across
+  registration orders, idle resampling, and invalid inputs.
 
 Acceptance: the engine is independently testable and does not alter existing
 read/repair behavior.
