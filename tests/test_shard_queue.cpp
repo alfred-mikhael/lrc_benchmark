@@ -13,6 +13,15 @@ TEST(ShardQueueTest, EmptyQueueReturnsNoShard)
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
+TEST(ShardQueueTest, RejectsPushAfterRepeatedClosure)
+{
+    ShardQueue queue;
+    queue.close();
+    queue.close();
+    EXPECT_THROW(queue.push({}), std::logic_error);
+    EXPECT_FALSE(queue.wait_pop());
+}
+
 TEST(ShardQueueTest, WaitPopDrainsPendingShards)
 {
     ShardQueue queue;

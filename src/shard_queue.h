@@ -1,10 +1,7 @@
 #pragma once
+#include "blocking_queue.h"
 #include "repair_request.h"
 #include <span>
-#include <queue>
-#include <optional>
-#include <mutex>
-#include <condition_variable>
 
 typedef struct shard
 {
@@ -14,29 +11,7 @@ typedef struct shard
     std::span<const std::byte> data;
 } shard;
 
-// SPSC queue for repair operations. A producer may publish
-// while a consumer decodes. Synchronization makes published data visible to
-// the consumer; it does not protect subsequent mutations of the backing data.
-class ShardQueue
-{
-    std::condition_variable cv;
-    std::queue<std::vector<std::span<const uint8_t>>> arrivals;
-    mutable std::mutex lock;
-    bool open;
-
-public:
-    ShardQueue();
-
-    // Nonblocking; returns empty if no completion is currently available.
-    std::optional<std::vector<std::span<const uint8_t>>> try_pop();
-    // Waits for an arrival or closure. Returns empty only when closed and drained.
-    std::optional<std::vector<std::span<const uint8_t>>> wait_pop();
-    // Publishes completed outputs and wakes a waiting consumer.
-    // Requires an open queue.
-    // Each vector contains one request's borrowed output views. An empty vector
-    // signals readiness for a healthy direct read; it is distinct from nullopt.
-    void push(std::vector<std::span<const uint8_t>> outputs);
-    // Marks delivery complete and wakes waiting consumers. Already queued shards
-    // remain available for consumption. No further pushes are permitted.
-    void close();
-};
+// Each vector contains one request's borrowed output views. An empty vector
+// signals readiness for a healthy direct read; it is distinct from nullopt.
+// The scheduler publishes while the decoder consumes completed requests.
+using ShardQueue = BlockingQueue<std::vector<std::span<const uint8_t>>>;
