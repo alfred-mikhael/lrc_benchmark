@@ -31,10 +31,10 @@ private:
     // availability already established by the caller. Delivery delays are
     // handled separately so helper-shard retrievals can overlap.
     std::span<const std::byte> read_available_shard(
-        size_t extent_number, size_t shard_number) const;
+        ExtentId extent_number, ShardId shard_number) const;
 
     bool schedule_repair_request(
-        size_t extent_number, const RepairRequest &request,
+        ExtentId extent_number, const RepairRequest &request,
         const StorageConditions &conditions, DeliveryScheduler &scheduler) const;
 
 public:
@@ -88,7 +88,7 @@ public:
     // Requires an idle scheduler, used exclusively for this call. Delivery is
     // finalized before return or exception, so the scheduler can be reused.
     std::span<const std::byte> read_shard(
-        size_t extent_number, size_t shard_number,
+        ExtentId extent_number, ShardId shard_number,
         const ErasureCode &code, const StorageConditions &conditions,
         DeliveryScheduler &scheduler);
     // Borrows the reusable output buffer; contents are meaningful after a

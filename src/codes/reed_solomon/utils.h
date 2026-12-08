@@ -15,26 +15,26 @@
 #endif
 
 inline decode_status validate_decode_inputs(
-    size_t target_shard, std::span<shard const> received_data,
+    ShardId target_shard, std::span<shard const> received_data,
     std::span<shard const> received_parity, size_t shard_size,
     layout_info const &layout)
 {
     const size_t k = layout.num_data_shards;
-    if (target_shard >= k || received_data.size() + received_parity.size() < k ||
+    if (target_shard.id >= k || received_data.size() + received_parity.size() < k ||
         layout.pad_to == 0 || shard_size % layout.pad_to != 0)
         return decode_status::failure;
     std::vector<bool> seen(k + layout.num_parity_shards, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id >= k || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != shard_size)
+        if (s.shard_id.id >= k || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != shard_size)
             return decode_status::failure;
-        seen[s.shard_id] = true;
+        seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id < k || s.shard_id >= seen.size() || seen[s.shard_id] || s.data.size() != shard_size)
+        if (s.shard_id.id < k || s.shard_id.id >= seen.size() || seen[s.shard_id.id] || s.data.size() != shard_size)
             return decode_status::failure;
-        seen[s.shard_id] = true;
+        seen[s.shard_id.id] = true;
     }
     return decode_status::success;
 }
@@ -54,7 +54,7 @@ inline std::vector<std::span<uint8_t>> init_residuals(
 }
 
 inline decode_status receive_shards(
-    ShardQueue &arrivals, const std::unordered_map<const uint8_t *, size_t> &shard_ids,
+    ShardQueue &arrivals, const std::unordered_map<const uint8_t *, ShardId> &shard_ids,
     size_t num_data_shards,
     std::vector<shard> &received_data, std::vector<shard> &received_parity)
 {
@@ -67,7 +67,7 @@ inline decode_status receive_shards(
         for (const auto buffer : *batch)
         {
             const shard source{shard_ids.at(buffer.data()), std::as_bytes(buffer)};
-            if (source.shard_id >= num_data_shards)
+            if (source.shard_id.id >= num_data_shards)
                 received_parity.push_back(source);
             else
                 received_data.push_back(source);
@@ -82,13 +82,13 @@ inline decode_status receive_shards(
 // more helpers come first; ties use rack ID. Within a rack, data precedes parity.
 // Output views and computation are filled by the code after selection.
 inline std::vector<RepairRequest> select_repair_requests(
-    size_t target_shard, size_t total_shards, size_t helper_count,
-    const LocateShard &locate_shard, const std::function<bool(size_t)> &is_shard_available)
+    ShardId target_shard, size_t total_shards, size_t helper_count,
+    const LocateShard &locate_shard, const std::function<bool(ShardId)> &is_shard_available)
 {
-    std::map<size_t, std::vector<size_t>> racks;
+    std::map<RackId, std::vector<ShardId>> racks;
     for (size_t source = 0; source < total_shards; ++source)
-        if (source != target_shard && is_shard_available(source))
-            racks[locate_shard(source).rack_id].push_back(source);
+        if (ShardId{source} != target_shard && is_shard_available(ShardId{source}))
+            racks[locate_shard(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RepairRequest> requests;
     for (auto &[rack_id, sources] : racks)
         requests.push_back({rack_id, std::move(sources), {}, {}});
@@ -110,48 +110,48 @@ inline std::vector<RepairRequest> select_repair_requests(
     return requests;
 }
 
-inline std::vector<size_t> get_missing_shard_ids(std::span<shard const> received_data, size_t num_data_shards)
+inline std::vector<ShardId> get_missing_shard_ids(std::span<shard const> received_data, size_t num_data_shards)
 {
     std::vector<bool> received(num_data_shards, false);
     for (auto const &s : received_data)
-        received[s.shard_id] = true;
+        received[s.shard_id.id] = true;
 
-    std::vector<size_t> missing;
+    std::vector<ShardId> missing;
     for (size_t id = 0; id < num_data_shards; ++id)
     {
         if (!received[id])
-            missing.push_back(id);
+            missing.push_back(ShardId{id});
     }
     return missing;
 }
 
 template <typename Encoding>
 std::vector<uint8_t> reconstruction_coefficients(
-    size_t target, size_t k, const std::vector<RepairRequest> &requests,
+    ShardId target, size_t k, const std::vector<RepairRequest> &requests,
     const Encoding &encoding)
 {
-    std::vector<size_t> helpers;
-    std::vector<size_t> parity;
+    std::vector<ShardId> helpers;
+    std::vector<ShardId> parity;
     std::vector<bool> available_data(k, false);
     for (const auto &request : requests)
         for (const auto source : request.shard_ids)
         {
             helpers.push_back(source);
-            if (source < k)
-                available_data[source] = true;
+            if (source.id < k)
+                available_data[source.id] = true;
             else
                 parity.push_back(source);
         }
-    std::vector<size_t> missing_data;
+    std::vector<ShardId> missing_data;
     for (size_t source = 0; source < k; ++source)
         if (!available_data[source])
-            missing_data.push_back(source);
+            missing_data.push_back(ShardId{source});
 
     // A contains only the selected parity equations for missing data.
     MatrixGF256 missing_matrix(missing_data.size());
     for (size_t row = 0; row < parity.size(); ++row)
         for (size_t col = 0; col < missing_data.size(); ++col)
-            missing_matrix(row, col) = encoding(parity[row] - k, missing_data[col]);
+            missing_matrix(row, col) = encoding(parity[row].id - k, missing_data[col].id);
     const auto inverse = missing_matrix.inv();
     const size_t target_row = std::find(missing_data.begin(), missing_data.end(), target) - missing_data.begin();
     const auto weights = inverse.get_row(target_row);
@@ -162,21 +162,21 @@ std::vector<uint8_t> reconstruction_coefficients(
     size_t parity_index = 0;
     for (size_t i = 0; i < helpers.size(); ++i)
     {
-        if (helpers[i] >= k)
+        if (helpers[i].id >= k)
             coefficients[i] = weights[parity_index++];
         else
             for (size_t p = 0; p < parity.size(); ++p)
-                coefficients[i] ^= GF256::mult(weights[p], encoding(parity[p] - k, helpers[i]));
+                coefficients[i] ^= GF256::mult(weights[p], encoding(parity[p].id - k, helpers[i].id));
     }
     return coefficients;
 }
 
 inline decode_status repair_from_shards(
     const ErasureCode &code, std::vector<std::unique_ptr<uint8_t[]>> &repair_buffers,
-    size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
+    ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const ScheduleRackRequest &schedule)
 {
-    std::unordered_map<const uint8_t *, size_t> shard_ids;
+    std::unordered_map<const uint8_t *, ShardId> shard_ids;
     for (auto &request : requests)
     {
         for (const auto source : request.shard_ids)
@@ -206,7 +206,7 @@ decode_status repair_from_racks(
     size_t k, std::vector<std::unique_ptr<uint8_t[]>> &repair_buffers,
     const Encoding &encoding,
     const std::function<RepairComputation(std::vector<uint8_t>)> &make_computation,
-    size_t target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
+    ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const ScheduleRackRequest &schedule)
 {
     const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
@@ -234,11 +234,11 @@ decode_status repair_from_racks(
 }
 
 inline decode_status validate_repair_inputs(
-    size_t target_shard, size_t shard_size, const layout_info &layout,
+    ShardId target_shard, size_t shard_size, const layout_info &layout,
     const std::vector<RepairRequest> &requests)
 {
     const size_t k = layout.num_data_shards;
-    if (target_shard >= k || shard_size % layout.pad_to != 0)
+    if (target_shard.id >= k || shard_size % layout.pad_to != 0)
         return decode_status::failure;
     size_t helper_count = 0;
     for (const auto &request : requests)

@@ -74,7 +74,7 @@ namespace
 
     using Clock = std::chrono::steady_clock;
 
-    Clock::duration retrieval_delay(const StorageConditions &conditions, size_t rack_id,
+    Clock::duration retrieval_delay(const StorageConditions &conditions, RackId rack_id,
                                     size_t input_bytes, size_t output_bytes)
     {
         const double microseconds = conditions.get_retrieval_delay(rack_id, input_bytes, output_bytes);
@@ -174,17 +174,17 @@ void Recoverable::write(std::byte byte, size_t offset)
 }
 
 std::span<const std::byte> Recoverable::read_available_shard(
-    size_t extent_number, size_t shard_number) const
+    ExtentId extent_number, ShardId shard_number) const
 {
     const auto bytes = shard_bytes(extent_size, layout.value());
-    const auto &item = extents.at(extent_number);
-    if (shard_number < layout->num_data_shards)
-        return {item.data_shards.at(shard_number).get(), bytes};
-    return {item.parity_shards.at(shard_number - layout->num_data_shards).get(), bytes};
+    const auto &item = extents.at(extent_number.id);
+    if (shard_number.id < layout->num_data_shards)
+        return {item.data_shards.at(shard_number.id).get(), bytes};
+    return {item.parity_shards.at(shard_number.id - layout->num_data_shards).get(), bytes};
 }
 
 bool Recoverable::schedule_repair_request(
-    size_t extent_number, const RepairRequest &request,
+    ExtentId extent_number, const RepairRequest &request,
     const StorageConditions &conditions, DeliveryScheduler &scheduler) const
 {
     assert(!request.shard_ids.empty() && !request.outputs.empty() && request.compute);
@@ -221,7 +221,7 @@ bool Recoverable::schedule_repair_request(
 }
 
 std::span<const std::byte> Recoverable::read_shard(
-    size_t extent_number, size_t shard_number,
+    ExtentId extent_number, ShardId shard_number,
     const ErasureCode &code, const StorageConditions &conditions,
     DeliveryScheduler &scheduler)
 {
@@ -232,12 +232,12 @@ std::span<const std::byte> Recoverable::read_shard(
     scheduler.start(arrivals);
     try
     {
-        const LocateShard locate_shard = [&](size_t source)
+        const LocateShard locate_shard = [&](ShardId source)
             { return conditions.get_shard_location({extent_number, source}); };
         const ScheduleRackRequest schedule_rack_request = [&](const RepairRequest &request)
             { return schedule_repair_request(extent_number, request,
                                               conditions, scheduler); };
-        const auto is_shard_available = [&](size_t source)
+        const auto is_shard_available = [&](ShardId source)
             { return conditions.get_machine_status(locate_shard(source)); };
         std::span<const std::byte> result;
         const auto location = locate_shard(shard_number);

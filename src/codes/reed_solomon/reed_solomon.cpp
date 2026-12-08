@@ -63,7 +63,7 @@ namespace
                           std::as_writable_bytes(residuals[i]).begin() + begin);
                 for (auto ds : data)
                 {
-                    auto factor = enc(p.shard_id - num_data_shards, ds.shard_id);
+                    auto factor = enc(p.shard_id.id - num_data_shards, ds.shard_id.id);
                     // avoid repeated loads inside hot loop
                     auto const rdest = residuals[i].data();
                     auto const ddest = ds.data.data();
@@ -146,12 +146,12 @@ void ReedSolomonCode::encode(
 }
 
 decode_status ReedSolomonCode::repair(
-    size_t target_shard,
+    ShardId target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     span<std::byte> output,
     ScheduleRackRequest schedule_rack_request,
     LocateShard locate_shard,
-    std::function<bool(size_t)> is_shard_available) const
+    std::function<bool(ShardId)> is_shard_available) const
 {
     auto requests = select_repair_requests(target_shard, size_t{k} + r,
         size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
@@ -174,7 +174,7 @@ decode_status ReedSolomonCode::repair(
 }
 
 decode_status ReedSolomonCode::decode(
-    size_t target_shard, span<const shard> received_data,
+    ShardId target_shard, span<const shard> received_data,
     span<const shard> received_parity, span<std::byte> output) const
 {
     if (validate_decode_inputs(target_shard, received_data, received_parity,
@@ -193,7 +193,7 @@ decode_status ReedSolomonCode::decode(
     {
         for (size_t col = 0; col < missing_data.size(); col++)
         {
-            to_inv(row, col) = enc(received_parity[row].shard_id - k, missing_data[col]);
+            to_inv(row, col) = enc(received_parity[row].shard_id.id - k, missing_data[col].id);
         }
     }
     auto dec = to_inv.inv();

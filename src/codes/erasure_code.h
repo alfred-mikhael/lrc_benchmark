@@ -55,7 +55,7 @@ public:
     // Return failure for invalid helpers, unsupported targets, or insufficient
     // information. All decoding work finishes before return.
     [[nodiscard]] virtual decode_status decode(
-        size_t target_shard,
+        ShardId target_shard,
         std::span<const shard> received_data,
         std::span<const shard> received_parity,
         std::span<std::byte> output) const = 0;
@@ -80,10 +80,10 @@ public:
     // the enclosing read_shard finishes delivery cleanup. Completions borrow
     // const views of these buffers, which identify the corresponding results.
     [[nodiscard]] virtual decode_status repair(
-        size_t target_shard,
+        ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
         ScheduleRackRequest schedule_rack_request,
         LocateShard locate_shard,
-        std::function<bool(size_t)> is_shard_available) const = 0;
+        std::function<bool(ShardId)> is_shard_available) const = 0;
 };

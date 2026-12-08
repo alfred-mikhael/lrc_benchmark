@@ -42,23 +42,23 @@ void ReplicaCode::encode(
 }
 
 decode_status ReplicaCode::decode(
-    size_t target_shard, std::span<const shard> received_data,
+    ShardId target_shard, std::span<const shard> received_data,
     std::span<const shard> received_parity, std::span<std::byte> output) const
 {
-    if (target_shard >= num_replicas || received_data.size() + received_parity.size() == 0)
+    if (target_shard.id >= num_replicas || received_data.size() + received_parity.size() == 0)
         return decode_status::failure;
     std::vector<bool> seen(num_replicas, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id != 0 || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != output.size())
+        if (s.shard_id.id != 0 || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != output.size())
             return decode_status::failure;
-        seen[s.shard_id] = true;
+        seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id == 0 || s.shard_id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id] || s.data.size() != output.size())
+        if (s.shard_id.id == 0 || s.shard_id.id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != output.size())
             return decode_status::failure;
-        seen[s.shard_id] = true;
+        seen[s.shard_id.id] = true;
     }
     const auto &source = received_data.empty() ? received_parity.front() : received_data.front();
     std::ranges::copy(source.data, output.begin());
@@ -66,21 +66,21 @@ decode_status ReplicaCode::decode(
 }
 
 decode_status ReplicaCode::repair(
-    size_t target_shard,
+    ShardId target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     std::span<std::byte> output,
     ScheduleRackRequest schedule_rack_request,
     LocateShard locate_shard,
-    std::function<bool(size_t)> is_shard_available) const
+    std::function<bool(ShardId)> is_shard_available) const
 {
-    if (target_shard >= num_replicas)
+    if (target_shard.id >= num_replicas)
         return decode_status::failure;
     repair_buffer = std::make_unique<uint8_t[]>(output.size());
     for (size_t source = 0; source < num_replicas; ++source)
     {
-        if (source == target_shard || !is_shard_available(source))
+        if (ShardId{source} == target_shard || !is_shard_available(ShardId{source}))
             continue;
-        RepairRequest request{locate_shard(source).rack_id, {source},
+        RepairRequest request{locate_shard(ShardId{source}).rack_id, {ShardId{source}},
             {{repair_buffer.get(), output.size()}},
             [](auto inputs, auto outputs) {
                 std::ranges::copy(inputs.front(), outputs.front().begin());

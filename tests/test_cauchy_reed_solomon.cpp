@@ -91,7 +91,7 @@ namespace
                     if (mask & (1u << id))
                         (id < k ? data : parity).push_back({id, buffers[id]});
                 std::vector<std::byte> output(shard_size);
-                ASSERT_EQ(code.decode(target, data, parity, output), decode_status::success);
+                ASSERT_EQ(code.decode(ShardId{target}, data, parity, output), decode_status::success);
                 EXPECT_EQ(output, buffers[target]);
             }
     }
@@ -101,31 +101,31 @@ namespace
         const std::vector<shard> data{{1, buffers[1]}, {2, buffers[2]}, {3, buffers[3]}};
         const std::vector<shard> parity{{4, buffers[4]}};
         std::vector<std::byte> output(shard_size);
-        EXPECT_EQ(code.decode(k, data, parity, output), decode_status::failure);
-        EXPECT_EQ(code.decode(1, data, parity, output), decode_status::failure);
-        EXPECT_EQ(code.decode(0, data, {}, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{k}, data, parity, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{1}, data, parity, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, data, {}, output), decode_status::failure);
         auto invalid = data;
         invalid[1] = invalid[0];
-        EXPECT_EQ(code.decode(0, invalid, parity, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, invalid, parity, output), decode_status::failure);
         invalid = data;
-        invalid[0].shard_id = k;
-        EXPECT_EQ(code.decode(0, invalid, parity, output), decode_status::failure);
+        invalid[0].shard_id = ShardId{k};
+        EXPECT_EQ(code.decode(ShardId{0}, invalid, parity, output), decode_status::failure);
         invalid = data;
         invalid[0].data = invalid[0].data.first(shard_size - 1);
-        EXPECT_EQ(code.decode(0, invalid, parity, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, invalid, parity, output), decode_status::failure);
         for (size_t id : {size_t{1}, k + r})
         {
             const std::array<shard, 1> bad_parity{{{id, buffers[4]}}};
-            EXPECT_EQ(code.decode(0, data, bad_parity, output), decode_status::failure);
+            EXPECT_EQ(code.decode(ShardId{0}, data, bad_parity, output), decode_status::failure);
         }
         const std::array<shard, 2> duplicates{{{4, buffers[4]}, {4, buffers[4]}}};
-        EXPECT_EQ(code.decode(0, std::span(data).first(2), duplicates, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, std::span(data).first(2), duplicates, output), decode_status::failure);
         auto short_data = data;
         auto short_parity = parity;
         for (auto &s : short_data)
             s.data = s.data.first(shard_size - 1);
         short_parity[0].data = short_parity[0].data.first(shard_size - 1);
-        EXPECT_EQ(code.decode(0, short_data, short_parity, std::span(output).first(shard_size - 1)), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, short_data, short_parity, std::span(output).first(shard_size - 1)), decode_status::failure);
     }
 
     INSTANTIATE_TEST_SUITE_P(PacketLayouts, CauchyReedSolomonTest,

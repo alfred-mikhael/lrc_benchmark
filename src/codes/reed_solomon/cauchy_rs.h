@@ -49,7 +49,7 @@ public:
     // and have output-sized buffers that do not overlap the zeroed output.
     // Invalid IDs, counts, duplicates, or lengths return failure.
     [[nodiscard]] decode_status decode(
-        size_t target_shard,
+        ShardId target_shard,
         std::span<const shard> received_data,
         std::span<const shard> received_parity,
         std::span<std::byte> output) const override;
@@ -58,10 +58,10 @@ public:
     // decode the first k arrivals. Without redundancy, aggregate one weighted
     // target contribution per rack. Workspace cannot be used concurrently.
     [[nodiscard]] decode_status repair(
-        size_t target_shard,
+        ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
         ScheduleRackRequest schedule_rack_request,
         LocateShard locate_shard,
-        std::function<bool(size_t)> is_shard_available) const override;
+        std::function<bool(ShardId)> is_shard_available) const override;
 };

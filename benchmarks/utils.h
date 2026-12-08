@@ -229,7 +229,7 @@ namespace benchmark
         {
             if (id % nodes_per_rack == 0)
                 racks.push_back({true, id / nodes_per_rack, 100.0, 1.0, 10.0, {}});
-            racks.back().nodes.emplace(id % nodes_per_rack, machine_info{true});
+            racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true});
         }
         LognormalStorageCondition conditions(
             std::move(racks), {},
@@ -239,7 +239,7 @@ namespace benchmark
         return conditions;
     }
 
-    inline size_t choose_offline_target(StorageConditions &conditions,
+    inline ShardId choose_offline_target(StorageConditions &conditions,
                                         size_t data_count, double p,
                                         std::mt19937_64 &generator, size_t &time_steps,
                                         double rack_failure_probability = BENCHMARK_RACK_FAILURE_PROBABILITY)
@@ -248,10 +248,10 @@ namespace benchmark
         {
             conditions.advance_availability(p, rack_failure_probability);
             ++time_steps;
-            std::vector<size_t> candidates;
+            std::vector<ShardId> candidates;
             for (size_t id = 0; id < data_count; ++id)
                 if (!conditions.get_machine_status(conditions.get_shard_location({0, id})))
-                    candidates.push_back(id);
+                    candidates.push_back(ShardId{id});
             if (!candidates.empty())
                 return candidates[std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(generator)];
         }

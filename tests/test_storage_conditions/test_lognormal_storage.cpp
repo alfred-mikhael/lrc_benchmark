@@ -6,7 +6,7 @@
 TEST(LognormalStorageTest, SeedControlsAvailabilityIndependentlyOfDelaySampling)
 {
     rack_info rack{true, 0, 0, 1, 10, {}};
-    for (size_t id = 0; id < 16; ++id) rack.nodes.emplace(id, machine_info{true});
+    for (size_t id = 0; id < 16; ++id) rack.nodes.emplace(MachineId{id}, machine_info{true});
     const std::vector<rack_info> machines{rack};
     LognormalStorageCondition first(machines, {}, 0.0, 1.0, 123);
     LognormalStorageCondition same_seed(machines, {}, 0.0, 1.0, 123);
@@ -14,11 +14,11 @@ TEST(LognormalStorageTest, SeedControlsAvailabilityIndependentlyOfDelaySampling)
     bool differs = false;
     for (size_t step = 0; step < 10; ++step)
     {
-        first.get_retrieval_delay(0, 0, 1000);
+        first.get_retrieval_delay(RackId{0}, 0, 1000);
         first.advance_availability(0.5, 0.3);
         same_seed.advance_availability(0.5, 0.3);
         other_seed.advance_availability(0.5, 0.3);
-        EXPECT_EQ(first.get_rack_status(0), same_seed.get_rack_status(0));
+        EXPECT_EQ(first.get_rack_status(RackId{0}), same_seed.get_rack_status(RackId{0}));
         for (size_t id = 0; id < 16; ++id)
         {
             EXPECT_EQ(first.get_machine_status({0, id}), same_seed.get_machine_status({0, id}));
@@ -31,37 +31,37 @@ TEST(LognormalStorageTest, SeedControlsAvailabilityIndependentlyOfDelaySampling)
 TEST(LognormalStorageTest, AddsCongestionToBaseline)
 {
     // Identical seeds isolate the deterministic baseline from the random delay.
-    LognormalStorageCondition zero_baseline({{true, 0, 0.0, 1.0, 10.0, {{0, {true}}}}}, {}, 0.0, 0.5, 42);
+    LognormalStorageCondition zero_baseline({{true, 0, 0.0, 1.0, 10.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 0.5, 42);
     LognormalStorageCondition conditions(
-        {{true, 0, 10.0, 2.0, 20.0, {{0, {true}}}}, {true, 1, 20.0, 4.0, 40.0, {{0, {true}}}}}, {}, 0.0, 0.5, 42);
+        {{true, 0, 10.0, 2.0, 20.0, {{MachineId{0}, {true}}}}, {true, 1, 20.0, 4.0, 40.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 0.5, 42);
     for (size_t i = 0; i < 100; ++i)
     {
-        const auto sample = zero_baseline.get_retrieval_delay(0, 0, 0);
+        const auto sample = zero_baseline.get_retrieval_delay(RackId{0}, 0, 0);
         ASSERT_TRUE(std::isfinite(sample));
         ASSERT_GT(sample, 0.0);
         const auto baseline = i % 2 == 0 ? 10.30 : 20.15;
-        EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(i % 2, 1000, 500), baseline + sample);
+        EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{i % 2}, 1000, 500), baseline + sample);
     }
 }
 
 TEST(LognormalStorageTest, SameSeedReproducesSequence)
 {
-    LognormalStorageCondition first({{true, 0, 10.0, 2.0, 10.0, {{0, {true}}}}}, {}, -0.5, 0.75, 123);
-    LognormalStorageCondition second({{true, 0, 10.0, 2.0, 10.0, {{0, {true}}}}}, {}, -0.5, 0.75, 123);
+    LognormalStorageCondition first({{true, 0, 10.0, 2.0, 10.0, {{MachineId{0}, {true}}}}}, {}, -0.5, 0.75, 123);
+    LognormalStorageCondition second({{true, 0, 10.0, 2.0, 10.0, {{MachineId{0}, {true}}}}}, {}, -0.5, 0.75, 123);
     for (size_t i = 0; i < 100; ++i)
-        EXPECT_DOUBLE_EQ(first.get_retrieval_delay(0, 0, i * 100),
-                         second.get_retrieval_delay(0, 0, i * 100));
+        EXPECT_DOUBLE_EQ(first.get_retrieval_delay(RackId{0}, 0, i * 100),
+                         second.get_retrieval_delay(RackId{0}, 0, i * 100));
 }
 
 TEST(LognormalStorageTest, DifferentSeedsProduceDifferentSequences)
 {
-    LognormalStorageCondition first({{true, 0, 0.0, 1.0, 10.0, {{0, {true}}}}}, {}, 0.0, 1.0, 123);
-    LognormalStorageCondition second({{true, 0, 0.0, 1.0, 10.0, {{0, {true}}}}}, {}, 0.0, 1.0, 456);
+    LognormalStorageCondition first({{true, 0, 0.0, 1.0, 10.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 1.0, 123);
+    LognormalStorageCondition second({{true, 0, 0.0, 1.0, 10.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 1.0, 456);
     bool differs = false;
     for (size_t i = 0; i < 100; ++i)
     {
-        const auto a = first.get_retrieval_delay(0, 0, 0);
-        const auto b = second.get_retrieval_delay(0, 0, 0);
+        const auto a = first.get_retrieval_delay(RackId{0}, 0, 0);
+        const auto b = second.get_retrieval_delay(RackId{0}, 0, 0);
         differs = differs || a != b;
     }
     EXPECT_TRUE(differs);
@@ -72,12 +72,12 @@ TEST(LognormalStorageTest, LogSamplesHaveRequestedMeanAndVariance)
     constexpr size_t count = 100000;
     constexpr double mu = 0.7;
     constexpr double sigma = 0.4;
-    LognormalStorageCondition conditions({{true, 0, 0.0, 1.0, 10.0, {{0, {true}}}}}, {}, mu, sigma, 42);
+    LognormalStorageCondition conditions({{true, 0, 0.0, 1.0, 10.0, {{MachineId{0}, {true}}}}}, {}, mu, sigma, 42);
     double sum = 0.0;
     double squared_sum = 0.0;
     for (size_t i = 0; i < count; ++i)
     {
-        const auto sample = conditions.get_retrieval_delay(0, 0, 0);
+        const auto sample = conditions.get_retrieval_delay(RackId{0}, 0, 0);
         ASSERT_TRUE(std::isfinite(sample));
         ASSERT_GT(sample, 0.0);
         const auto value = std::log(sample);
@@ -105,13 +105,13 @@ TEST(LognormalStorageTest, InvalidDistributionParametersThrow)
 
 TEST(LognormalStorageTest, InvalidRackAccessDoesNotConsumeSample)
 {
-    LognormalStorageCondition conditions({{true, 0, 10.0, 2.0, 10.0, {{0, {true}}}}}, {}, 0.0, 0.5, 42);
-    LognormalStorageCondition reference({{true, 0, 10.0, 2.0, 10.0, {{0, {true}}}}}, {}, 0.0, 0.5, 42);
-    EXPECT_THROW(conditions.get_retrieval_delay(1, 0, 1000), std::out_of_range);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(0, 0, 1000), reference.get_retrieval_delay(0, 0, 1000));
+    LognormalStorageCondition conditions({{true, 0, 10.0, 2.0, 10.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 0.5, 42);
+    LognormalStorageCondition reference({{true, 0, 10.0, 2.0, 10.0, {{MachineId{0}, {true}}}}}, {}, 0.0, 0.5, 42);
+    EXPECT_THROW(conditions.get_retrieval_delay(RackId{1}, 0, 1000), std::out_of_range);
+    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{0}, 0, 1000), reference.get_retrieval_delay(RackId{0}, 0, 1000));
     LognormalStorageCondition empty({}, {}, 0.0, 0.5, 42);
     EXPECT_THROW(empty.get_machine_status({0, 0}), std::out_of_range);
-    EXPECT_THROW(empty.get_retrieval_delay(0, 0, 1000), std::out_of_range);
+    EXPECT_THROW(empty.get_retrieval_delay(RackId{0}, 0, 1000), std::out_of_range);
 }
 
 TEST(LognormalStorageTest, SupportsMachineAndShardChanges)

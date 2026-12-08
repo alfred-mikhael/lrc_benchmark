@@ -8,7 +8,7 @@
 
 typedef struct shard
 {
-    size_t shard_id;
+    ShardId shard_id;
     // Borrowed data: publication does not transfer ownership. Keep storage alive
     // and unchanged until the consumer has finished processing it.
     std::span<const std::byte> data;

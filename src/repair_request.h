@@ -1,6 +1,6 @@
 #pragma once
 
-#include "storage_conditions/storage_types.h"
+#include "identifiers.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,9 +13,9 @@ using RepairComputation = std::function<void(
 
 struct RepairRequest
 {
-    size_t rack_id;
+    RackId rack_id;
     // Distinct helpers from this rack, in callback input order; exclude target.
-    std::vector<size_t> shard_ids;
+    std::vector<ShardId> shard_ids;
     // Borrowed, nonempty, nonoverlapping views into the code's workspace.
     // The code owns storage and keeps it valid and unchanged after computation
     // until delivery is finalized, including after repair returns or throws.
@@ -31,4 +31,4 @@ struct RepairRequest
 // or delivery. Requests must satisfy the documented preconditions. Computation
 // and scheduling errors propagate to the caller.
 using ScheduleRackRequest = std::function<bool(const RepairRequest &)>;
-using LocateShard = std::function<shard_location(size_t)>;
+using LocateShard = std::function<MachineLocation(ShardId)>;

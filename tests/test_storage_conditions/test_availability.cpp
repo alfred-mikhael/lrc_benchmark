@@ -11,7 +11,7 @@ std::vector<rack_info> topology()
     for (size_t id : {7u, 42u, 99u})
     {
         rack_info rack{true, id, 10, 2, 20, {}};
-        for (size_t node = 0; node < 16; ++node) rack.nodes.emplace(node, machine_info{node % 2 == 0});
+        for (size_t node = 0; node < 16; ++node) rack.nodes.emplace(MachineId{node}, machine_info{node % 2 == 0});
         racks.push_back(std::move(rack));
     }
     return racks;
@@ -27,15 +27,15 @@ TEST(StorageAvailabilityTest, ProbabilityEndpointsAndNodesInsideOfflineRacks)
             conditions.advance_availability(node_p, rack_p);
             for (size_t rack : {7u, 42u, 99u})
             {
-                EXPECT_EQ(conditions.get_rack_status(rack), rack_p == 0);
+                EXPECT_EQ(conditions.get_rack_status(RackId{rack}), rack_p == 0);
                 for (size_t node = 0; node < 16; ++node)
                     EXPECT_EQ(conditions.get_machine_status({rack, node}), node_p == 0 && rack_p == 0);
-                conditions.change_rack_status(rack, true);
+                conditions.change_rack_status(RackId{rack}, true);
                 for (size_t node = 0; node < 16; ++node)
                     EXPECT_EQ(conditions.get_machine_status({rack, node}), node_p == 0);
             }
-            EXPECT_EQ(conditions.get_shard_location({0, 0}), (shard_location{42, 3}));
-            EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(42, 2000, 1000), 10.6);
+            EXPECT_EQ(conditions.get_shard_location({0, 0}), (MachineLocation{42, 3}));
+            EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{42}, 2000, 1000), 10.6);
         }
     NoCongestionStorageCondition empty({}, {});
     EXPECT_NO_THROW(empty.advance_availability(1, 1));
@@ -56,14 +56,14 @@ TEST(StorageAvailabilityTest, SeedAndIdOrderReproduceBothLevels)
         other_seed.advance_availability(0.5, 0.4);
         for (size_t rack : {7u, 42u, 99u})
         {
-            EXPECT_EQ(defaults.get_rack_status(rack), same_seed.get_rack_status(rack));
-            saw_up |= defaults.get_rack_status(rack);
-            saw_down |= !defaults.get_rack_status(rack);
-            differs |= defaults.get_rack_status(rack) != other_seed.get_rack_status(rack);
+            EXPECT_EQ(defaults.get_rack_status(RackId{rack}), same_seed.get_rack_status(RackId{rack}));
+            saw_up |= defaults.get_rack_status(RackId{rack});
+            saw_down |= !defaults.get_rack_status(RackId{rack});
+            differs |= defaults.get_rack_status(RackId{rack}) != other_seed.get_rack_status(RackId{rack});
             // Expose the underlying node states, including for an offline rack.
-            defaults.change_rack_status(rack, true);
-            same_seed.change_rack_status(rack, true);
-            other_seed.change_rack_status(rack, true);
+            defaults.change_rack_status(RackId{rack}, true);
+            same_seed.change_rack_status(RackId{rack}, true);
+            other_seed.change_rack_status(RackId{rack}, true);
             for (size_t node = 0; node < 16; ++node)
             {
                 EXPECT_EQ(defaults.get_machine_status({rack, node}), same_seed.get_machine_status({rack, node}));
@@ -87,7 +87,7 @@ TEST(StorageAvailabilityTest, InvalidProbabilityDoesNotChangeStateOrRandomSequen
     {
         EXPECT_THROW(conditions.advance_availability(p, 0.5), std::invalid_argument);
         EXPECT_THROW(conditions.advance_availability(0.5, p), std::invalid_argument);
-        EXPECT_TRUE(conditions.get_rack_status(7));
+        EXPECT_TRUE(conditions.get_rack_status(RackId{7}));
         EXPECT_TRUE(conditions.get_machine_status({7, 0}));
         EXPECT_FALSE(conditions.get_machine_status({7, 1}));
     }
@@ -97,9 +97,9 @@ TEST(StorageAvailabilityTest, InvalidProbabilityDoesNotChangeStateOrRandomSequen
         reference.advance_availability(0.5, 0.5);
         for (size_t rack : {7u, 42u, 99u})
         {
-            EXPECT_EQ(conditions.get_rack_status(rack), reference.get_rack_status(rack));
-            conditions.change_rack_status(rack, true);
-            reference.change_rack_status(rack, true);
+            EXPECT_EQ(conditions.get_rack_status(RackId{rack}), reference.get_rack_status(RackId{rack}));
+            conditions.change_rack_status(RackId{rack}, true);
+            reference.change_rack_status(RackId{rack}, true);
             for (size_t node = 0; node < 16; ++node)
                 EXPECT_EQ(conditions.get_machine_status({rack, node}), reference.get_machine_status({rack, node}));
         }

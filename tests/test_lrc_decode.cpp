@@ -14,11 +14,11 @@ TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
     const std::array<std::byte, 2> input{std::byte{42}, std::byte{255}};
     const std::array<shard, 2> parity{{{1, input}, {2, input}}};
     std::array<std::byte, 2> output{};
-    ASSERT_EQ(code.decode(0, {}, parity, output), decode_status::success);
+    ASSERT_EQ(code.decode(ShardId{0}, {}, parity, output), decode_status::success);
     EXPECT_EQ(output, input);
     const std::array<shard, 1> data{{{0, input}}};
     output.fill(std::byte{0});
-    ASSERT_EQ(code.decode(2, data, {}, output), decode_status::success);
+    ASSERT_EQ(code.decode(ShardId{2}, data, {}, output), decode_status::success);
     EXPECT_EQ(output, input);
 }
 
@@ -28,19 +28,19 @@ TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
     const ErasureCode &code = implementation;
     const std::array<std::byte, 2> input{};
     std::array<std::byte, 2> output{};
-    EXPECT_EQ(code.decode(0, {}, {}, output), decode_status::failure);
+    EXPECT_EQ(code.decode(ShardId{0}, {}, {}, output), decode_status::failure);
     for (size_t id : {size_t{0}, size_t{3}})
     {
         const std::array<shard, 1> helpers{{{id, input}}};
-        EXPECT_EQ(code.decode(0, {}, helpers, output), decode_status::failure);
+        EXPECT_EQ(code.decode(ShardId{0}, {}, helpers, output), decode_status::failure);
     }
     const std::array<shard, 2> duplicates{{{1, input}, {1, input}}};
-    EXPECT_EQ(code.decode(0, {}, duplicates, output), decode_status::failure);
+    EXPECT_EQ(code.decode(ShardId{0}, {}, duplicates, output), decode_status::failure);
     const std::array<shard, 1> wrong_size{{{1, std::span<const std::byte>(input).first(1)}}};
-    EXPECT_EQ(code.decode(0, {}, wrong_size, output), decode_status::failure);
+    EXPECT_EQ(code.decode(ShardId{0}, {}, wrong_size, output), decode_status::failure);
     const std::array<shard, 1> misplaced{{{1, input}}};
-    EXPECT_EQ(code.decode(0, misplaced, {}, output), decode_status::failure);
-    EXPECT_EQ(code.decode(3, {}, misplaced, output), decode_status::failure);
+    EXPECT_EQ(code.decode(ShardId{0}, misplaced, {}, output), decode_status::failure);
+    EXPECT_EQ(code.decode(ShardId{3}, {}, misplaced, output), decode_status::failure);
 }
 
 TEST(LRCDecodeTest, ReedSolomonAcceptsExtraHelpersThroughInterface)
@@ -53,7 +53,7 @@ TEST(LRCDecodeTest, ReedSolomonAcceptsExtraHelpersThroughInterface)
     code.encode({first, second}, {p0, p1});
     const std::array<shard, 1> data{{{1, second}}};
     const std::array<shard, 2> parity{{{2, p0}, {3, p1}}};
-    ASSERT_EQ(code.decode(0, data, parity, output), decode_status::success);
+    ASSERT_EQ(code.decode(ShardId{0}, data, parity, output), decode_status::success);
     EXPECT_EQ(output, first);
 }
 
@@ -88,18 +88,19 @@ protected:
         const size_t helpers = std::min(static_cast<size_t>(std::popcount(available)), k + CRS_REDUNDANCY);
         auto queue = std::make_shared<ShardQueue>();
         std::vector<std::vector<std::span<const uint8_t>>> pending;
-        std::set<size_t> requested, requested_racks;
+        std::set<ShardId> requested;
+        std::set<RackId> requested_racks;
         size_t input_count = 0;
         auto schedule = [&](const RepairRequest &request) {
             EXPECT_TRUE(requested_racks.insert(request.rack_id).second);
             std::vector<std::span<const uint8_t>> inputs;
-            for (size_t id : request.shard_ids)
+            for (const ShardId id : request.shard_ids)
             {
-                EXPECT_NE(id, target);
-                EXPECT_TRUE(available & (1u << id));
-                EXPECT_EQ(id % racks, request.rack_id);
+                EXPECT_NE(id, ShardId{target});
+                EXPECT_TRUE(available & (1u << id.id));
+                EXPECT_EQ(RackId{id.id % racks}, request.rack_id);
                 EXPECT_TRUE(requested.insert(id).second);
-                inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id].data()), bytes);
+                inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes);
             }
             EXPECT_EQ(request.outputs.size(), CRS_REDUNDANCY > 0 ? inputs.size() : 1u);
             for (auto output : request.outputs)
@@ -116,18 +117,18 @@ protected:
             return true;
         };
         std::vector<std::byte> output(bytes);
-        const auto status = code->repair(target, queue, output, schedule,
-            [racks](size_t id) { return shard_location{id % racks, id / racks}; },
-            [available](size_t id) { return available & (1u << id); });
+        const auto status = code->repair(ShardId{target}, queue, output, schedule,
+            [racks](ShardId id) { return MachineLocation{RackId{id.id % racks}, MachineId{id.id / racks}}; },
+            [available](ShardId id) { return available & (1u << id.id); });
         ASSERT_EQ(status, helpers < k ? decode_status::failure : decode_status::success);
         if (helpers < k) { EXPECT_TRUE(requested.empty()); return; }
         EXPECT_EQ(requested.size(), helpers);
         check_rack_count(available, racks, helpers, requested_racks.size());
         std::vector<shard> data, parity;
-        for (size_t id : requested)
-            (id < k ? data : parity).push_back({id, buffers[id]});
+        for (const ShardId id : requested)
+            (id.id < k ? data : parity).push_back({id, buffers[id.id]});
         std::vector<std::byte> direct(bytes);
-        ASSERT_EQ(code->decode(target, data, parity, direct), decode_status::success);
+        ASSERT_EQ(code->decode(ShardId{target}, data, parity, direct), decode_status::success);
         EXPECT_EQ(output, direct);
         EXPECT_EQ(output, buffers[target]);
     }
@@ -167,10 +168,10 @@ TEST_P(RackRepairTest, RejectedRequestsAndEarlyQueueClosureFail)
         auto queue = std::make_shared<ShardQueue>();
         queue->close();
         std::vector<std::byte> output(bytes);
-        EXPECT_EQ(code->repair(0, queue, output,
+        EXPECT_EQ(code->repair(ShardId{0}, queue, output,
             [reject](const RepairRequest &) { return !reject; },
-            [](size_t id) { return shard_location{id / 2, id % 2}; },
-            [](size_t id) { return id != 0; }), decode_status::failure);
+            [](ShardId id) { return MachineLocation{RackId{id.id / 2}, MachineId{id.id % 2}}; },
+            [](ShardId id) { return id != ShardId{0}; }), decode_status::failure);
     }
 }
 
@@ -184,19 +185,19 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeAndOwnsOutput)
     auto queue = std::make_shared<ShardQueue>();
     std::array<std::byte, 2> output{}, direct{};
     const uint8_t *borrowed = nullptr;
-    ASSERT_EQ(code.repair(0, queue, output, [&](const RepairRequest &request) {
-        EXPECT_EQ(request.rack_id, 7u);
-        EXPECT_EQ(request.shard_ids, (std::vector<size_t>{2}));
+    ASSERT_EQ(code.repair(ShardId{0}, queue, output, [&](const RepairRequest &request) {
+        EXPECT_EQ(request.rack_id, RackId{7});
+        EXPECT_EQ(request.shard_ids, (std::vector<ShardId>{ShardId{2}}));
         const std::array<std::span<const uint8_t>, 1> inputs{input};
         request.compute(inputs, request.outputs);
         borrowed = request.outputs.front().data();
         EXPECT_NE(borrowed, input.data());
         queue->push({request.outputs.begin(), request.outputs.end()});
         return true;
-    }, [](size_t id) { return shard_location{7, id}; },
-       [](size_t id) { return id == 2; }), decode_status::success);
+    }, [](ShardId id) { return MachineLocation{RackId{7}, MachineId{id.id}}; },
+       [](ShardId id) { return id == ShardId{2}; }), decode_status::success);
     const std::array<shard, 1> helpers{{{2, std::as_bytes(std::span(input))}}};
-    ASSERT_EQ(code.decode(0, {}, helpers, direct), decode_status::success);
+    ASSERT_EQ(code.decode(ShardId{0}, {}, helpers, direct), decode_status::success);
     EXPECT_EQ(output, direct);
     EXPECT_EQ(borrowed[0], 42u);
 }

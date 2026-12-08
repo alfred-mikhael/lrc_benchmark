@@ -82,14 +82,14 @@ namespace
 
     void measure_repair(Recoverable &storage, const ErasureCode &code,
                         StorageConditions &conditions, DeliveryScheduler &scheduler,
-                        size_t target, std::span<const std::byte> expected, Measurements &measurements,
+                        ShardId target, std::span<const std::byte> expected, Measurements &measurements,
                         SerializationExperiment &experiment)
     {
         std::span<const std::byte> result;
         const auto start = Clock::now();
         try
         {
-            result = storage.read_shard(0, target, code, conditions, scheduler);
+            result = storage.read_shard(ExtentId{0}, target, code, conditions, scheduler);
         }
         catch (const std::runtime_error &error)
         {
@@ -115,16 +115,16 @@ namespace
         initialize_data(storage, code, options.extent_size);
         std::vector<std::span<const std::byte>> originals;
         for (size_t id = 0; id < data_count; ++id)
-            originals.push_back(storage.read_shard(0, id, code, conditions, scheduler));
+            originals.push_back(storage.read_shard(ExtentId{0}, ShardId{id}, code, conditions, scheduler));
 
         std::mt19937_64 target_generator(BENCHMARK_SEED);
         Measurements measurements;
         SerializationExperiment experiment;
         for (size_t trial = 0; trial < BENCHMARK_REPETITIONS; ++trial)
         {
-            const size_t target = choose_offline_target(
+            const ShardId target = choose_offline_target(
                 conditions, data_count, p, target_generator, measurements.time_steps);
-            measure_repair(storage, code, conditions, scheduler, target, originals[target], measurements, experiment);
+            measure_repair(storage, code, conditions, scheduler, target, originals[target.id], measurements, experiment);
         }
         std::cout << "End-to-end repair (" << options.code << "), including output clearing, requests, delivery,"
                                                       " decoding, and scheduler cleanup.\n"

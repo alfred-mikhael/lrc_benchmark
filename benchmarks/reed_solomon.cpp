@@ -68,7 +68,7 @@ namespace
         return helpers;
     }
 
-    void measure_decode(const ErasureCode &code, const Helpers &helpers, size_t target,
+    void measure_decode(const ErasureCode &code, const Helpers &helpers, ShardId target,
                         std::span<const std::byte> expected, Measurements &measurements)
     {
         std::vector<std::byte> output(expected.size()); // Exclude output allocation/zeroing.
@@ -99,10 +99,10 @@ namespace
         Measurements measurements;
         for (size_t trial = 0; trial < BENCHMARK_REPETITIONS; ++trial)
         {
-            const size_t target = choose_offline_target(
+            const ShardId target = choose_offline_target(
                 conditions, data_count, p, target_generator, measurements.time_steps);
             const auto helpers = select_helpers(conditions, buffers, data_count);
-            measure_decode(code, helpers, target, buffers[target], measurements);
+            measure_decode(code, helpers, target, buffers[target.id], measurements);
         }
         std::cout << "Decoding only: includes validation, helper selection inside decode, and scratch allocation;"
                      " excludes delivery, encoding, output zeroing, and verification.\n";

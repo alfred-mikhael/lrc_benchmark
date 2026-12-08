@@ -113,7 +113,7 @@ namespace
         std::vector<size_t> input_shards;
         input_shards.reserve(data.size());
         for (auto const &source : data)
-            input_shards.push_back(source.shard_id);
+            input_shards.push_back(source.shard_id.id);
 #pragma omp parallel for num_threads(num_threads)
         for (size_t s = 0; s < num_strips; ++s)
         {
@@ -130,7 +130,7 @@ namespace
                 auto output = residuals[p].subspan(strip_start, strip_size);
                 const auto parity_bytes = reinterpret_cast<uint8_t const *>(parity[p].data.data());
                 std::copy_n(parity_bytes + strip_start, strip_size, output.begin());
-                const size_t parity_index = parity[p].shard_id - num_data_shards;
+                const size_t parity_index = parity[p].shard_id.id - num_data_shards;
                 accumulate_strip(output, inputs, enc, parity_index, input_shards, w);
             }
         }
@@ -209,7 +209,7 @@ void CauchyReedSolomonCode::encode(
 }
 
 decode_status CauchyReedSolomonCode::decode(
-    size_t target_shard,
+    ShardId target_shard,
     std::span<const shard> received_data,
     std::span<const shard> received_parity,
     std::span<std::byte> output) const
@@ -234,7 +234,7 @@ decode_status CauchyReedSolomonCode::decode(
     {
         for (size_t col = 0; col < missing_data.size(); col++)
         {
-            to_inv(row, col) = GF256::inv(received_parity[row].shard_id ^ missing_data[col]);
+            to_inv(row, col) = GF256::inv(received_parity[row].shard_id.id ^ missing_data[col].id);
         }
     }
     auto dec = to_inv.inv();
@@ -262,12 +262,12 @@ decode_status CauchyReedSolomonCode::decode(
 }
 
 decode_status CauchyReedSolomonCode::repair(
-    size_t target_shard,
+    ShardId target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     span<std::byte> output,
     ScheduleRackRequest schedule_rack_request,
     LocateShard locate_shard,
-    std::function<bool(size_t)> is_shard_available) const
+    std::function<bool(ShardId)> is_shard_available) const
 {
     auto requests = select_repair_requests(target_shard, size_t{k} + r,
         size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
