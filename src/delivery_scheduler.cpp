@@ -1,11 +1,53 @@
 #include "delivery_scheduler.h"
 #include <algorithm>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
+namespace
+{
+    void validate_request(const RepairRequest &request, const std::vector<MachineLocation> &sources,
+                          size_t input_count, std::optional<MachineLocation> aggregation)
+    {
+        if (sources.size() != input_count || input_count != request.shard_ids.size())
+            throw std::invalid_argument("Sources, inputs and shard IDs must have equal lengths");
+        if (request.mode != RepairMode::direct && request.mode != RepairMode::aggregated)
+            throw std::invalid_argument("Unknown repair mode");
+        if ((request.mode == RepairMode::aggregated) != aggregation.has_value())
+            throw std::invalid_argument("Only aggregated requests require an aggregation machine");
+        if (aggregation && (aggregation->rack_id != request.rack_id || !request.compute || request.outputs.empty()))
+            throw std::invalid_argument("Aggregation requires a rack-local helper, computation and outputs");
+        if (!request.compute && !request.outputs.empty())
+            throw std::invalid_argument("Output preparation requires a computation");
+        std::set<ShardId> distinct(request.shard_ids.begin(), request.shard_ids.end());
+        if (distinct.size() != input_count)
+            throw std::invalid_argument("Helpers must have distinct shard IDs");
+        for (auto source : sources)
+            if (source.rack_id != request.rack_id)
+                throw std::invalid_argument("Helper source is outside the request rack");
+    }
+
+    size_t output_size(const RepairRequest &request)
+    {
+        size_t total = 0;
+        for (auto output : request.outputs)
+        {
+            if (output.empty())
+                throw std::invalid_argument("Output views must be nonempty");
+            if (output.size() > std::numeric_limits<size_t>::max() - total)
+                throw std::overflow_error("Output byte count overflow");
+            total += output.size();
+        }
+        return total;
+    }
+}
+
 DeliveryScheduler::DeliveryScheduler()
-    : worker([this](std::stop_token stop)
-             { run(stop); }) {}
+    : network_worker_([this](std::stop_token stop)
+                      { run(stop); }),
+      repair_worker_([this](std::stop_token stop)
+                     { run_repairs(stop); }) {}
 
 DeliveryScheduler::~DeliveryScheduler()
 {
@@ -15,152 +57,294 @@ DeliveryScheduler::~DeliveryScheduler()
     }
     catch (...)
     {
-        // Completion and queue closure precede propagation of producer errors.
-    }
-    worker.request_stop();
-    changed.notify_all();
-    // The jthread member joins before the remaining members are destroyed.
+    } // cancel_and_wait has already cleaned up; destructors must not throw.
+    // Take the lock so neither worker can miss the stop request as it goes to sleep.
+    std::lock_guard guard(mutex_);
+    network_worker_.request_stop();
+    repair_worker_.request_stop();
+    changed_.notify_all();
 }
 
-void DeliveryScheduler::start(std::shared_ptr<ShardQueue> queue)
+void DeliveryScheduler::start(std::shared_ptr<ShardQueue> arrivals, NetworkConditions network)
 {
-    if (!queue)
-        throw std::invalid_argument("Delivery requires an arrival queue");
-    std::lock_guard guard(mutex);
-    if (state != State::idle)
-        throw std::logic_error("Finalize the previous delivery session before starting another");
-    arrivals = queue;
-    cancelled = false;
-    error = nullptr;
-    state = State::accepting;
-    changed.notify_all();
+    if (!arrivals)
+        throw std::invalid_argument("An arrival queue is required");
+    if (network.next_event() || !network.get_completed_flows().empty())
+        throw std::invalid_argument("Start with an idle network scenario");
+    std::lock_guard guard(mutex_);
+    if (state_ != State::idle)
+        throw std::logic_error("Finalize the previous session first");
+    auto repairs = std::make_unique<RepairQueue>();
+    network_ = std::move(network);
+    arrivals_ = std::move(arrivals);
+    repairs_ = std::move(repairs);
+    cancelled_ = false;
+    error_ = nullptr;
+    state_ = State::accepting;
+    changed_.notify_all();
 }
 
-void DeliveryScheduler::schedule(std::vector<std::span<const uint8_t>> value, Clock::duration delay)
+void DeliveryScheduler::schedule_rack_request(RepairRequest request,
+                                              std::vector<MachineLocation> sources, std::vector<std::span<const uint8_t>> inputs,
+                                              MachineLocation reconstruction, std::optional<MachineLocation> aggregation)
 {
-    const auto now = Clock::now();
-    if (delay < Clock::duration::zero())
-        throw std::invalid_argument("Delivery delay must be nonnegative");
-    if (now.time_since_epoch() > Clock::duration::max() - delay)
-        throw std::invalid_argument("Delivery deadline overflow");
-    schedule_at(std::move(value), now + delay);
-}
-
-void DeliveryScheduler::schedule_at(std::vector<std::span<const uint8_t>> value, Clock::time_point deadline)
-{
-    std::lock_guard guard(mutex);
-    if (state != State::accepting)
-        throw std::logic_error("Delivery session is not accepting submissions");
-    const auto position = std::upper_bound(pending.begin(), pending.end(), deadline,
-                                           [](auto time, const PendingDelivery &delivery)
-                                           { return time < delivery.deadline; });
-    pending.insert(position, PendingDelivery{std::move(value), deadline});
-    changed.notify_all();
-}
-
-void DeliveryScheduler::schedule_batch(std::vector<ScheduledCompletion> deliveries)
-{
-    {
-        std::lock_guard guard(mutex);
-        if (state != State::accepting)
-            throw std::logic_error("Delivery session is not accepting submissions");
-    }
-    std::stable_sort(deliveries.begin(), deliveries.end(),
-                     [](const auto &a, const auto &b)
-                     { return a.delay < b.delay; });
-    const auto start = Clock::now();
-    for (const auto &delivery : deliveries)
-    {
-        if (delivery.delay < Clock::duration::zero())
-            throw std::invalid_argument("Delivery delay must be nonnegative");
-        if (start.time_since_epoch() > Clock::duration::max() - delivery.delay)
-            throw std::invalid_argument("Delivery deadline overflow");
-    }
-    for (auto &delivery : deliveries)
-        schedule_at(std::move(delivery.value), start + delivery.delay);
+    validate_request(request, sources, inputs.size(), aggregation);
+    output_size(request);
+    std::lock_guard guard(mutex_);
+    if (state_ != State::accepting || cancelled_)
+        throw std::logic_error("Session is not accepting submissions");
+    auto operation = std::make_shared<Operation>(Operation{next_operation_id_++,
+                                                           std::move(request), std::move(sources), std::move(inputs), reconstruction, aggregation});
+    submissions_.push_back(std::move(operation));
+    changed_.notify_all();
 }
 
 void DeliveryScheduler::finish_scheduling()
 {
-    std::lock_guard guard(mutex);
-    if (state == State::idle)
-        throw std::logic_error("No delivery session has been started");
-    if (state == State::accepting)
-        state = State::draining;
-    changed.notify_all();
+    std::lock_guard guard(mutex_);
+    if (state_ == State::idle)
+        throw std::logic_error("No active session");
+    if (state_ == State::accepting)
+        state_ = State::draining;
+    changed_.notify_all();
 }
 
 void DeliveryScheduler::wait()
 {
-    std::unique_lock guard(mutex);
-    if (state == State::idle)
+    std::unique_lock guard(mutex_);
+    if (state_ == State::idle)
         return;
-    if (state == State::accepting)
-        state = State::draining;
-    changed.notify_all();
-    changed.wait(guard, [this]
-                 { return state == State::completed; });
-    const auto failure = std::exchange(error, nullptr);
-    arrivals = nullptr;
-    state = State::idle;
+    if (state_ == State::accepting)
+        state_ = State::draining;
+    changed_.notify_all();
+    changed_.wait(guard, [this]
+                  { return state_ == State::completed; });
+    auto error = std::exchange(error_, nullptr);
+    network_.reset();
+    arrivals_.reset();
+    repairs_.reset();
+    state_ = State::idle;
     guard.unlock();
-    if (failure)
-        std::rethrow_exception(failure);
+    if (error)
+        std::rethrow_exception(error);
 }
 
 void DeliveryScheduler::cancel_and_wait()
 {
     {
-        std::lock_guard guard(mutex);
-        if (state == State::idle)
+        std::lock_guard guard(mutex_);
+        if (state_ == State::idle)
             return;
-        cancelled = true;
-        changed.notify_all();
+        cancelled_ = true;
+        changed_.notify_all();
     }
     wait();
 }
 
+void DeliveryScheduler::record_failure(std::exception_ptr failure)
+{
+    if (!error_)
+        error_ = failure;
+    cancelled_ = true;
+    changed_.notify_all();
+}
+
+void DeliveryScheduler::start_inputs(const std::shared_ptr<Operation> &operation)
+{
+    operations_.push_back(operation);
+    operation->inputs_pending = operation->inputs.size();
+    const auto destination = operation->aggregation.value_or(operation->reconstruction);
+    // Record every input transfer before handling completions. A local input
+    // finishes immediately, but computation must still wait for the other inputs.
+    for (size_t i = 0; i < operation->inputs.size(); ++i)
+    {
+        auto flow = network_->initiate_transfer(operation->sources[i], destination, operation->inputs[i].size());
+        transfers_.emplace(flow, Transfer{operation, false});
+    }
+    if (operation->inputs_pending == 0)
+        queue_computation(operation);
+}
+
+void DeliveryScheduler::queue_computation(const std::shared_ptr<Operation> &operation)
+{
+    if (!operation->request.compute)
+    {
+        operation->phase = Phase::computed;
+        return;
+    }
+    operation->phase = Phase::computation;
+    RepairJob job{operation->id, operation->inputs, operation->request.outputs, operation->request.compute,
+                  [this, operation](std::exception_ptr error)
+                  {
+                      std::lock_guard guard(mutex_);
+                      operation->phase = Phase::computed;
+                      if (error)
+                          record_failure(error);
+                      changed_.notify_all();
+                  }};
+    // The callback keeps this operation alive until the worker reports completion.
+    // The operation does not own the callback, so they cannot keep each other alive.
+    // Cleanup waits for the worker before this scheduler can be reused or destroyed.
+    repairs_->push(std::move(job));
+    ++queued_jobs_;
+    changed_.notify_all();
+}
+
+void DeliveryScheduler::drain_transfers()
+{
+    for (auto id : network_->get_completed_flows())
+    {
+        auto transfer = transfers_.at(id);
+        transfers_.erase(id);
+        if (transfer.output)
+            publish(transfer.operation);
+        else if (--transfer.operation->inputs_pending == 0)
+            queue_computation(transfer.operation);
+    }
+}
+
+void DeliveryScheduler::finish_computation(const std::shared_ptr<Operation> &operation)
+{
+    if (operation->request.mode == RepairMode::direct)
+    {
+        publish(operation);
+        return;
+    }
+    operation->phase = Phase::output;
+    // Treat all output buffers as one transfer so splitting a result into more
+    // buffers does not give the request a larger share of the available bandwidth.
+    auto flow = network_->initiate_transfer(*operation->aggregation, operation->reconstruction,
+                                            output_size(operation->request));
+    transfers_.emplace(flow, Transfer{operation, true});
+}
+
+void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
+{
+    std::vector<std::span<const uint8_t>> outputs;
+    if (!operation->request.compute)
+        outputs = operation->inputs;
+    else
+        for (auto output : operation->request.outputs)
+            outputs.push_back(output);
+    arrivals_->push(std::move(outputs));
+    operation->phase = Phase::delivered;
+}
+
+void DeliveryScheduler::process_session()
+{
+    network_->advance_to(Clock::now());
+    while (!submissions_.empty())
+    {
+        start_inputs(submissions_.front());
+        submissions_.pop_front();
+    }
+    drain_transfers();
+    for (const auto &operation : operations_)
+        if (operation->phase == Phase::computed)
+            finish_computation(operation);
+    drain_transfers(); // Outputs already at reconstruction need no network time.
+    std::erase_if(operations_, [](const auto &operation)
+                  { return operation->phase == Phase::delivered; });
+}
+
+void DeliveryScheduler::discard_pending()
+{
+    submissions_.clear();
+    transfers_.clear();
+    operations_.clear();
+    network_.reset(); // Discard our transfers; the caller's network copy is unchanged.
+    while (queued_jobs_ != 0)
+    {
+        repairs_->wait_pop();
+        --queued_jobs_;
+    }
+    repairs_->close();
+    arrivals_->close();
+}
+
+void DeliveryScheduler::complete_session()
+{
+    repairs_->close();
+    arrivals_->close();
+    state_ = State::completed;
+    changed_.notify_all();
+}
+
 void DeliveryScheduler::run(std::stop_token stop)
 {
-    std::unique_lock guard(mutex);
+    std::unique_lock guard(mutex_);
     while (!stop.stop_requested())
     {
-        changed.wait(guard, stop, [this]
-                     { return state == State::accepting || state == State::draining; });
+        changed_.wait(guard, [&]
+                      { return stop.stop_requested() || state_ == State::accepting || state_ == State::draining; });
         if (stop.stop_requested())
             break;
-        if (cancelled || (state == State::draining && pending.empty()))
-        {
-            pending.clear();
-            arrivals->close();
-            state = State::completed;
-            changed.notify_all();
-            continue;
-        }
-        if (pending.empty())
-        {
-            changed.wait(guard, stop, [this]
-                         { return cancelled || state != State::accepting || !pending.empty(); });
-            continue;
-        }
-        const auto deadline = pending.front().deadline;
-        if (Clock::now() < deadline)
-        {
-            changed.wait_until(guard, stop, deadline, [this, deadline]
-                               { return cancelled || pending.front().deadline < deadline; });
-            continue;
-        }
         try
         {
-            // Queue push is nonblocking apart from its short mutex acquisition.
-            // Holding our mutex serializes publication with cancellation.
-            arrivals->push(std::move(pending.front().value));
-            pending.erase(pending.begin());
+            if (cancelled_)
+            {
+                discard_pending();
+                if (!repair_running_)
+                    complete_session();
+                else
+                    changed_.wait(guard, [this]
+                                  { return !repair_running_; });
+                continue;
+            }
+            process_session();
+            if (state_ == State::draining && operations_.empty() && !repair_running_ && queued_jobs_ == 0)
+            {
+                complete_session();
+                continue;
+            }
+            if (auto deadline = network_->next_event())
+                changed_.wait_until(guard, *deadline);
+            else
+                changed_.wait(guard);
+        }
+        catch (...)
+        {
+            record_failure(std::current_exception());
+        }
+    }
+}
+
+void DeliveryScheduler::run_repairs(std::stop_token stop)
+{
+    std::unique_lock guard(mutex_);
+    while (!stop.stop_requested())
+    {
+        changed_.wait(guard, [&]
+                      { return stop.stop_requested() || (!cancelled_ && queued_jobs_ != 0); });
+        if (stop.stop_requested())
+            break;
+        auto job = repairs_->wait_pop(); // queued_jobs_ is positive, so this cannot wait for data.
+        --queued_jobs_;
+        repair_running_ = true;
+        guard.unlock();
+        std::exception_ptr error;
+        try
+        {
+            job->compute(job->inputs, job->outputs);
         }
         catch (...)
         {
             error = std::current_exception();
-            cancelled = true;
         }
+        try
+        {
+            job->on_complete(error);
+        }
+        catch (...)
+        {
+            if (!error)
+                error = std::current_exception();
+        }
+        job.reset(); // Destroy callback captures before allowing wait/cancel_and_wait to return.
+        guard.lock();
+        if (error)
+            record_failure(error);
+        repair_running_ = false;
+        changed_.notify_all();
     }
 }

@@ -1,112 +1,122 @@
 #pragma once
 
+#include "network_conditions/network_conditions.h"
+#include "repair_queue.h"
 #include "shard_queue.h"
-#include <chrono>
 #include <condition_variable>
-#include <exception>
-#include <mutex>
-#include <stop_token>
-#include <thread>
-#include <vector>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 
-/**
- * Publishes request completions using one reusable worker thread and one active session.
- * Construct before timing to exclude thread creation from measurements.
- * The caller computes delays; the scheduler handles deadlines and queue closure.
- * Public calls must be serialized; publication and queue consumption run
- * concurrently. Only the scheduler's worker pushes into the arrival queue.
- *
- * The queue must live until wait() or cancel_and_wait() finishes, even when it
- * reports an error. Completions borrow output buffers owned by the erasure code.
- * Buffers must remain alive and unchanged until delivery is finalized and all
- * consumers have finished; the scheduler never manages their storage.
- * Computation finishes before submission; the worker only publishes results.
- */
+// Transfers helper data, runs repair computations, and delivers their results
+// through a ShardQueue. Handles one read or repair at a time.
+//
+// Call start(), submit requests, then call finish_scheduling() before decoding.
+// Call wait() to let all work finish, or cancel_and_wait() if decoding ends early.
+// Do not call these methods concurrently.
+//
+// The scheduler does not own the data buffers. Keep them and any objects borrowed
+// by callbacks alive until wait() or cancel_and_wait() returns or throws. Wait
+// for the decoder to finish using delivered buffers before reusing them.
 class DeliveryScheduler
 {
-    using Clock = std::chrono::steady_clock;
-
-    struct PendingDelivery
-    {
-        std::vector<std::span<const uint8_t>> value;
-        Clock::time_point deadline;
-    };
-
-    enum class State
-    {
-        idle,
-        accepting,
-        draining,
-        completed
-    };
-
-    // All session state is protected by mutex. Pending deliveries are ordered
-    // by deadline, with submission order preserved for equal deadlines.
-    std::mutex mutex;
-    std::condition_variable_any changed;
-    std::vector<PendingDelivery> pending;
-    std::shared_ptr<ShardQueue> arrivals = nullptr;
-    State state = State::idle;
-    bool cancelled = false;
-    std::exception_ptr error;
-
-    // Last member so it is destroyed before the state it accesses.
-    std::jthread worker;
-    void run(std::stop_token stop);
-
 public:
-    struct ScheduledCompletion
-    {
-        Clock::duration delay;
-        std::vector<std::span<const uint8_t>> value;
-    };
-
+    // Starts two reusable threads: one schedules transfers, one runs computations.
+    // Construct before starting benchmark timers.
     DeliveryScheduler();
-    // Cancels outstanding delivery and joins the worker without throwing.
+    // Stops pending work and waits for running computation; does not throw.
     ~DeliveryScheduler();
     DeliveryScheduler(const DeliveryScheduler &) = delete;
     DeliveryScheduler &operator=(const DeliveryScheduler &) = delete;
-    DeliveryScheduler(DeliveryScheduler &&) = delete;
-    DeliveryScheduler &operator=(DeliveryScheduler &&) = delete;
 
-    // Begins a session with a fresh, open, empty queue and no other producer.
-    // The previous session must have been finalized by wait/cancel_and_wait.
-    // An empty pending list does not close the queue while submissions are open.
-    void start(std::shared_ptr<ShardQueue> queue);
+    // Begins a read or repair using a copy of the supplied network. Configure
+    // links and sample background load beforehand; no transfers may be pending.
+    // Supply a fresh, open queue. Only this scheduler may push into it.
+    // Call wait() or cancel_and_wait() for the previous read before starting again.
+    void start(std::shared_ptr<ShardQueue> arrivals, NetworkConditions network);
 
-    // Schedules one completion after delay, relative to this call's clock reading.
-    // Accepts chrono durations such as milliseconds{10} or microseconds{250}.
-    // A zero delay is immediately eligible; negative/overflowing delays are
-    // rejected. Requires an accepting session. Does not copy output bytes.
-    void schedule(std::vector<std::span<const uint8_t>> value, Clock::duration delay);
-
-    // Schedules at an absolute deadline, allowing several calls to share one
-    // reference time. Past deadlines are immediately eligible. Inserting an
-    // earlier deadline wakes the worker to reconsider its current wait.
-    // Actual delivery can be late due to OS scheduling.
-    void schedule_at(std::vector<std::span<const uint8_t>> value, Clock::time_point deadline);
-
-    // Schedules a batch relative to one clock reading after sorting by delay.
-    // Equal delays preserve input order. Requires an accepting session, even
-    // for an empty batch. Validates all delays before submitting any shard.
-    // Allocation failures may leave a partially submitted batch; the caller
-    // must still finalize the session. Does not end submissions.
-    void schedule_batch(std::vector<ScheduledCompletion> deliveries);
-
-    // Ends submissions without blocking. The worker closes the queue once all
-    // pending deliveries have been published, including for an empty session.
-    // Call before blocking in a decoder that may need end-of-input to finish.
+    // Starts work for one rack without waiting for its result. Each entry in
+    // sources and inputs corresponds to the same entry in request.shard_ids.
+    //
+    // For direct requests, send inputs to reconstruction and compute there.
+    // For aggregated requests, supply a helper in request.rack_id: inputs go to
+    // that helper, which computes before sending its outputs to reconstruction.
+    //
+    // Copies the request and buffer views, but not the underlying bytes. Invalid
+    // request structure throws here. Unknown machines and errors during execution
+    // are reported by wait() or cancel_and_wait().
+    void schedule_rack_request(RepairRequest request,
+                               std::vector<MachineLocation> sources,
+                               std::vector<std::span<const uint8_t>> inputs,
+                               MachineLocation reconstruction,
+                               std::optional<MachineLocation> aggregation = std::nullopt);
+    // Stops accepting new requests without waiting. Accepted work continues,
+    // including output transfers after computation. The arrival queue closes
+    // when that work finishes, so the decoder can detect the end of its input.
     void finish_scheduling();
-
-    // Ends submissions if still open, waits for delivery and queue closure, and
-    // returns the scheduler to idle. Rethrows any producer error after cleanup.
-    // Does not wait for decoding workers or terminate the reusable worker.
+    // Stops accepting requests and waits for all work to finish. Closes the
+    // arrival queue and allows another read to start. If execution failed,
+    // cleans up outstanding work before rethrowing the first error.
     void wait();
-
-    // Discards pending deliveries, interrupts deadline waits, and waits for
-    // publication to stop and the queue to close. Already queued shards remain.
-    // A publication racing with cancellation may finish before return.
-    // Returns to idle and rethrows any producer error after cleanup.
+    // Stops the current read or repair. Discards pending transfers and queued
+    // computations. If a computation is running, waits for it and its completion
+    // callback to finish. Closes the arrival queue; results already in it remain
+    // readable. Allows another read to start and rethrows any execution error.
     void cancel_and_wait();
+
+private:
+    using Clock = NetworkConditions::Clock;
+    enum class State { idle, accepting, draining, completed };
+    enum class Phase { inputs, computation, computed, output, delivered };
+    struct Operation
+    {
+        size_t id;
+        RepairRequest request;
+        std::vector<MachineLocation> sources;
+        std::vector<std::span<const uint8_t>> inputs;
+        MachineLocation reconstruction;
+        std::optional<MachineLocation> aggregation;
+        size_t inputs_pending = 0;
+        Phase phase = Phase::inputs;
+    };
+    struct Transfer
+    {
+        std::shared_ptr<Operation> operation;
+        bool output;
+    };
+
+    void run(std::stop_token stop);
+    void run_repairs(std::stop_token stop);
+    void process_session();
+    void start_inputs(const std::shared_ptr<Operation> &operation);
+    void queue_computation(const std::shared_ptr<Operation> &operation);
+    void drain_transfers();
+    void finish_computation(const std::shared_ptr<Operation> &operation);
+    void publish(const std::shared_ptr<Operation> &operation);
+    void discard_pending();
+    void complete_session();
+    void record_failure(std::exception_ptr failure);
+
+    // Hold mutex_ when accessing scheduler state. Execute computation callbacks
+    // without it so transfers can continue while a computation runs.
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    State state_ = State::idle;
+    bool cancelled_ = false;
+    std::exception_ptr error_;
+    std::optional<NetworkConditions> network_;
+    std::shared_ptr<ShardQueue> arrivals_;
+    std::unique_ptr<RepairQueue> repairs_;
+    std::deque<std::shared_ptr<Operation>> submissions_;
+    std::vector<std::shared_ptr<Operation>> operations_;
+    std::map<FlowId, Transfer> transfers_;
+    size_t next_operation_id_ = 0; // Labels jobs for debugging.
+    size_t queued_jobs_ = 0;
+    bool repair_running_ = false;
+
+    // Keep threads last so their destructors join them before state is destroyed.
+    std::jthread network_worker_;
+    std::jthread repair_worker_;
 };
