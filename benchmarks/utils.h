@@ -21,15 +21,44 @@
 #ifndef BENCHMARK_RACK_FAILURE_PROBABILITY
 #define BENCHMARK_RACK_FAILURE_PROBABILITY 0.0
 #endif
-#ifndef BENCHMARK_CONGESTION_MEDIAN_US
-#define BENCHMARK_CONGESTION_MEDIAN_US 100.0
+#ifndef BENCHMARK_MACHINE_SPEED
+#define BENCHMARK_MACHINE_SPEED 1.0
 #endif
-#ifndef BENCHMARK_CONGESTION_SIGMA
-#define BENCHMARK_CONGESTION_SIGMA 1.0
+#ifndef BENCHMARK_RACK_SPEED
+#define BENCHMARK_RACK_SPEED 1.0
+#endif
+#ifndef BENCHMARK_BACKGROUND_MIN
+#define BENCHMARK_BACKGROUND_MIN 0.0
+#endif
+#ifndef BENCHMARK_BACKGROUND_MAX
+#define BENCHMARK_BACKGROUND_MAX 0.5
+#endif
+#ifndef BENCHMARK_AVAILABILITY_SEED
+#define BENCHMARK_AVAILABILITY_SEED BENCHMARK_SEED
+#endif
+#ifndef BENCHMARK_BACKGROUND_SEED
+#define BENCHMARK_BACKGROUND_SEED (BENCHMARK_SEED + 1ULL)
+#endif
+#ifndef BENCHMARK_SELECTION_SEED
+#define BENCHMARK_SELECTION_SEED (BENCHMARK_SEED + 2ULL)
+#endif
+#ifndef BENCHMARK_TARGET_SEED
+#define BENCHMARK_TARGET_SEED (BENCHMARK_SEED + 3ULL)
+#endif
+#ifndef BENCHMARK_DATA_SEED
+#define BENCHMARK_DATA_SEED (BENCHMARK_SEED + 4ULL)
+#endif
+#ifndef BENCHMARK_CAUCHY_STRIPS
+#define BENCHMARK_CAUCHY_STRIPS 8
 #endif
 
 #include "src/codes/erasure_code.h"
-#include "src/storage_conditions/lognormal_storage_condition.h"
+#include "src/codes/lrc/replica_code.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
+#include "src/codes/reed_solomon/cauchy_rs.h"
+#include "src/storage_conditions.h"
+#include "src/network_conditions/network_conditions.h"
+#include "src/network_conditions/background_load.h"
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -50,11 +79,9 @@ namespace benchmark
 {
     using Clock = std::chrono::steady_clock;
     inline constexpr size_t shard_bytes = BENCHMARK_SHARD_BYTES;
-    inline constexpr double congestion_median_us = BENCHMARK_CONGESTION_MEDIAN_US;
-    inline constexpr double congestion_sigma = BENCHMARK_CONGESTION_SIGMA;
     static_assert(BENCHMARK_REPETITIONS > 0 && shard_bytes > 0);
     static_assert(BENCHMARK_NODES_PER_RACK > 0);
-    static_assert(congestion_median_us > 0.0 && congestion_sigma > 0.0);
+    static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
 
     struct Options
     {
@@ -63,6 +90,23 @@ namespace benchmark
         size_t parity_count = BENCHMARK_PARITY_SHARDS;
         size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         std::string_view code = "rs";
+        size_t repetitions = BENCHMARK_REPETITIONS;
+        size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK;
+        double machine_speed = BENCHMARK_MACHINE_SPEED;
+        double rack_speed = BENCHMARK_RACK_SPEED;
+        double background_min = BENCHMARK_BACKGROUND_MIN;
+        double background_max = BENCHMARK_BACKGROUND_MAX;
+        double rack_failure = BENCHMARK_RACK_FAILURE_PROBABILITY;
+#ifdef BENCHMARK_FAILURE_PROBABILITY
+        double node_failure = BENCHMARK_FAILURE_PROBABILITY;
+#else
+        double node_failure = -1; // Resolved from the final shard count during parsing.
+#endif
+        uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED;
+        uint64_t background_seed = BENCHMARK_BACKGROUND_SEED;
+        uint64_t selection_seed = BENCHMARK_SELECTION_SEED;
+        uint64_t target_seed = BENCHMARK_TARGET_SEED;
+        uint64_t data_seed = BENCHMARK_DATA_SEED;
     };
 
     inline size_t parse_positive_integer(std::string_view value)
@@ -74,10 +118,58 @@ namespace benchmark
         return result;
     }
 
+    template <typename T>
+    inline T parse_number(std::string_view value)
+    {
+        T result{};
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+        if (error != std::errc{} || end != value.data() + value.size())
+            throw std::invalid_argument("Invalid numeric option");
+        return result;
+    }
+
+    inline void parse_simulation_option(Options &options, std::string_view flag, std::string_view value)
+    {
+        for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, double *>>{
+                 {"--machine-speed", &options.machine_speed}, {"--rack-speed", &options.rack_speed},
+                 {"--background-min", &options.background_min}, {"--background-max", &options.background_max},
+                 {"--node-failure", &options.node_failure}, {"--rack-failure", &options.rack_failure}})
+            if (flag == name)
+            {
+                *field = parse_number<double>(value);
+                if (flag == "--node-failure" && (*field < 0 || *field > 1))
+                    throw std::invalid_argument("Node failure probability must be in [0, 1]");
+                return;
+            }
+        for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, uint64_t *>>{
+                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed},
+                 {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed},
+                 {"--data-seed", &options.data_seed}})
+            if (flag == name) { *field = parse_number<uint64_t>(value); return; }
+        if (flag == "--repetitions") options.repetitions = parse_positive_integer(value);
+        else if (flag == "--nodes-per-rack") options.nodes_per_rack = parse_positive_integer(value);
+        else throw std::invalid_argument("Unknown benchmark option");
+    }
+
+    inline void validate_simulation_options(Options &options)
+    {
+        for (double speed : {options.machine_speed, options.rack_speed})
+            if (!std::isfinite(speed) || speed <= 0)
+                throw std::invalid_argument("Link speeds must be finite and positive (kb/us)");
+        BackgroundLoad check(options.background_min, options.background_max, options.background_seed);
+        if (options.node_failure == -1)
+            options.node_failure = 2.0 / (options.data_count + options.parity_count);
+        for (double probability : {options.node_failure, options.rack_failure})
+            if (!std::isfinite(probability) || probability < 0 || probability > 1)
+                throw std::invalid_argument("Failure probabilities must be in [0, 1]");
+        if (options.node_failure == 0 && options.rack_failure == 0)
+            throw std::invalid_argument("At least one failure probability must be positive");
+    }
+
     inline Options parse_options(int argc, char **argv, bool allow_code_selection)
     {
         const char *usage = allow_code_selection
-                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|replica]"
+                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica] [simulation options; see readme.md]"
                                 : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
         Options options;
         bool code_selected = false;
@@ -111,11 +203,13 @@ namespace benchmark
             }
             else if (!allow_code_selection && argument == "--cauchy")
                 options.code = "cauchy";
-            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "replica"))
+            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "cauchy" || argument == "replica"))
             {
                 options.code = argument;
                 code_selected = true;
             }
+            else if (argument.starts_with("--") && i + 1 < argc)
+                parse_simulation_option(options, argument, argv[++i]);
             else
                 throw std::invalid_argument(usage);
         }
@@ -135,7 +229,18 @@ namespace benchmark
                 throw std::invalid_argument("Default extent size overflows size_t");
             options.extent_size = options.data_count * shard_bytes;
         }
+        validate_simulation_options(options);
         return options;
+    }
+
+    inline std::unique_ptr<ErasureCode> make_code(const Options &options)
+    {
+        if (options.code == "replica")
+            return std::make_unique<ReplicaCode>(options.thread_count, options.parity_count + 1);
+        if (options.code == "cauchy")
+            return std::make_unique<CauchyReedSolomonCode>(options.data_count, options.parity_count,
+                8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
+        return std::make_unique<ReedSolomonCode>(options.data_count, options.parity_count, options.thread_count);
     }
 
     inline size_t padded_shard_bytes(size_t extent_size, layout_info const &layout)
@@ -208,35 +313,34 @@ namespace benchmark
         return layout.num_data_shards + layout.num_parity_shards;
     }
 
-    inline double failure_probability([[maybe_unused]] size_t machines)
+    inline StorageConditions make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK,
+                                              uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED)
     {
-#ifdef BENCHMARK_FAILURE_PROBABILITY
-        const double p = BENCHMARK_FAILURE_PROBABILITY;
-#else
-        const double p = 2.0 / machines;
-#endif
-        if (!std::isfinite(p) || p <= 0.0 || p > 1.0)
-            throw std::invalid_argument("Benchmark requires a failure probability in (0, 1]");
-        return p;
-    }
-
-    inline LognormalStorageCondition make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK)
-    {
-        // One node per shard; each rack shares its external and internal links.
-        // Added congestion has median exp(mu) microseconds and log-space sigma.
+        if (machines == 0 || nodes_per_rack == 0)
+            throw std::invalid_argument("Machine count and nodes per rack must be positive");
         std::vector<rack_info> racks;
         for (size_t id = 0; id < machines; ++id)
         {
             if (id % nodes_per_rack == 0)
-                racks.push_back({true, id / nodes_per_rack, 100.0, 1.0, 10.0, {}});
+                racks.push_back({true, id / nodes_per_rack, {}});
             racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true});
         }
-        LognormalStorageCondition conditions(
-            std::move(racks), {},
-            std::log(congestion_median_us), congestion_sigma, BENCHMARK_SEED);
+        StorageConditions conditions(std::move(racks), {}, availability_seed);
         for (size_t id = 0; id < machines; ++id)
             conditions.add_shard({0, id}, {id / nodes_per_rack, id % nodes_per_rack});
         return conditions;
+    }
+
+    inline NetworkConditions make_network(const StorageConditions &conditions, const Options &options)
+    {
+        NetworkConditions network;
+        for (const auto &[rack_id, rack] : conditions.get_racks())
+        {
+            network.add_rack(rack_id, {options.rack_speed, options.rack_speed});
+            for (const auto &[machine_id, machine] : rack.nodes)
+                network.add_machine({rack_id, machine_id}, {options.machine_speed, options.machine_speed});
+        }
+        return network;
     }
 
     inline ShardId choose_offline_target(StorageConditions &conditions,
@@ -270,26 +374,39 @@ namespace benchmark
         std::vector<double> failure;
         size_t time_steps = 0;
 
-        Measurements()
+        explicit Measurements(size_t repetitions = BENCHMARK_REPETITIONS)
         {
-            success.reserve(BENCHMARK_REPETITIONS);
-            failure.reserve(BENCHMARK_REPETITIONS);
+            success.reserve(repetitions);
+            failure.reserve(repetitions);
         }
     };
 
     inline void print_summary(std::string_view label, const ErasureCode &code, const Measurements &measurements,
-                              size_t extent_size)
+                              const Options &options)
     {
         const auto layout = code.get_layout_info();
-        std::cout << std::fixed << std::setprecision(6)
+        std::cout << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10)
                   << label << ": " << layout.num_data_shards << " data + " << layout.num_parity_shards
-                  << " parity, " << padded_shard_bytes(extent_size, layout) << " bytes/shard, one machine/shard\n"
-                  << "Extent size=" << extent_size << " bytes (before padding and parity)\n"
-                  << "Repetitions=" << BENCHMARK_REPETITIONS << ", seed=" << BENCHMARK_SEED
-                  << ", failure probability=" << failure_probability(machine_count(code))
+                  << " parity, " << padded_shard_bytes(options.extent_size, layout) << " bytes/shard, one machine/shard\n"
+                  << "Extent size=" << options.extent_size << " bytes (before padding and parity)\n"
+                  << "Repetitions=" << options.repetitions << ", nodes/rack=" << options.nodes_per_rack
+                  << ", node failure probability=" << options.node_failure << ", rack failure probability=" << options.rack_failure
                   << ", availability steps=" << measurements.time_steps << '\n'
+                  << "Seeds: data=" << options.data_seed << ", availability=" << options.availability_seed
+                  << ", target=" << options.target_seed << ", selection=" << options.selection_seed
+                  << ", background=" << options.background_seed << '\n'
                   << "Population variance; linearly interpolated percentiles.\n";
+        std::cout << std::fixed << std::setprecision(6);
         print_statistics("Success", measurements.success);
         print_statistics("Failure", measurements.failure);
+    }
+
+    inline void print_network_configuration(const Options &options, std::ostream &out = std::cout)
+    {
+        out << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10)
+            << "Network: machine=" << options.machine_speed << " kb/us, rack=" << options.rack_speed
+            << " kb/us in each direction; background blocked fraction=uniform["
+            << options.background_min << ", " << options.background_max << "]\n"
+            << "One repair worker; fixed background scenario per trial; local transfers are immediate.\n";
     }
 }

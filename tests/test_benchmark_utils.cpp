@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <sstream>
+#include "src/machine_selection.h"
 
 namespace
 {
@@ -152,4 +153,104 @@ TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
             EXPECT_EQ(steps, reference_steps);
         }
     }
+}
+
+TEST(BenchmarkOptionsTest, ParsesNetworkAndIndependentSeeds)
+{
+    const auto options = parse_arguments({"cauchy", "--machine-speed", "2.5", "--rack-speed", "0.75",
+        "--background-min", "0.1", "--background-max", "0.6", "--nodes-per-rack", "3",
+        "--repetitions", "7", "--node-failure", "0", "--rack-failure", "0.2",
+        "--availability-seed", "1", "--background-seed", "2", "--selection-seed", "3",
+        "--target-seed", "4", "--data-seed", "0"}, true);
+    EXPECT_EQ(options.code, "cauchy");
+    EXPECT_DOUBLE_EQ(options.machine_speed, 2.5);
+    EXPECT_DOUBLE_EQ(options.rack_speed, 0.75);
+    EXPECT_DOUBLE_EQ(options.background_min, 0.1);
+    EXPECT_DOUBLE_EQ(options.background_max, 0.6);
+    EXPECT_EQ(options.nodes_per_rack, 3u);
+    EXPECT_EQ(options.repetitions, 7u);
+    EXPECT_DOUBLE_EQ(options.node_failure, 0);
+    EXPECT_DOUBLE_EQ(options.rack_failure, 0.2);
+    EXPECT_EQ(options.availability_seed, 1u);
+    EXPECT_EQ(options.background_seed, 2u);
+    EXPECT_EQ(options.selection_seed, 3u);
+    EXPECT_EQ(options.target_seed, 4u);
+    EXPECT_EQ(options.data_seed, 0u);
+}
+
+TEST(BenchmarkOptionsTest, RejectsInvalidNetworkAndSamplingParameters)
+{
+    for (const std::string flag : {"--machine-speed", "--rack-speed"})
+        for (const std::string value : {"0", "-1", "inf", "nan", "1x"})
+            EXPECT_THROW(parse_arguments({flag, value}), std::invalid_argument);
+    for (const std::string flag : {"--background-min", "--background-max", "--node-failure", "--rack-failure"})
+        for (const std::string value : {"-1", "1.1", "inf", "nan"})
+            EXPECT_THROW(parse_arguments({flag, value}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--background-min", "0.7", "--background-max", "0.5"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--background-max", "1"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--node-failure", "0", "--rack-failure", "0"}), std::invalid_argument);
+    for (const std::string flag : {"--repetitions", "--nodes-per-rack"})
+        EXPECT_THROW(parse_arguments({flag, "0"}), std::invalid_argument);
+    for (const std::string flag : {"--availability-seed", "--background-seed", "--selection-seed", "--target-seed", "--data-seed"})
+    {
+        EXPECT_THROW(parse_arguments({flag, "-1"}), std::invalid_argument);
+        EXPECT_THROW(parse_arguments({flag, "18446744073709551616"}), std::invalid_argument);
+        EXPECT_THROW(parse_arguments({flag}), std::invalid_argument);
+    }
+    EXPECT_NO_THROW(parse_arguments({"--background-min", "0", "--background-max", "0"}));
+    EXPECT_NO_THROW(parse_arguments({"--background-min", "0.5", "--background-max", "0.5"}));
+}
+
+TEST(BenchmarkTopologyTest, ConfiguresNetworkSeparatelyAndCopiesSampledScenarios)
+{
+    auto options = parse_arguments({"--machine-speed", "2", "--rack-speed", "1",
+        "--background-min", "0.5", "--background-max", "0.5"});
+    auto storage = benchmark::make_conditions(2, 1);
+    auto baseline = benchmark::make_network(storage, options);
+    auto sampled = baseline;
+    BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
+    sampled.sample_background_load(background);
+    auto paired = sampled; // Same sampled capacities, independent transfer progress.
+    for (auto *network : {&baseline, &sampled, &paired})
+        network->initiate_transfer({0, 0}, {1, 0}, 1000);
+    ASSERT_TRUE(baseline.next_event());
+    ASSERT_TRUE(sampled.next_event());
+    EXPECT_EQ(*sampled.next_event(), *paired.next_event());
+    EXPECT_EQ(sampled.next_event()->time_since_epoch(), 2 * baseline.next_event()->time_since_epoch());
+    EXPECT_THROW(benchmark::make_conditions(1, 0), std::invalid_argument);
+    EXPECT_THROW(benchmark::make_conditions(0, 1), std::invalid_argument);
+}
+
+TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStreams)
+{
+    const auto options = parse_arguments({});
+    auto storage = benchmark::make_conditions(4, 2, options.availability_seed);
+    auto reference = storage;
+    BackgroundLoad background(0, 0.5, options.background_seed), expected(0, 0.5, options.background_seed);
+    UniformMachineSelection selection(options.selection_seed);
+    const std::array<MachineLocation, 2> candidates{{{0, 0}, {1, 0}}};
+    for (size_t trial = 0; trial < 10; ++trial)
+    {
+        for (size_t i = 0; i <= trial; ++i) selection.select(candidates);
+        auto network = benchmark::make_network(storage, options);
+        auto paired = network;
+        network.sample_background_load(background);
+        paired.sample_background_load(expected);
+        network.initiate_transfer({0, 0}, {1, 0}, 1000);
+        paired.initiate_transfer({0, 0}, {1, 0}, 1000);
+        EXPECT_EQ(network.next_event(), paired.next_event());
+        storage.advance_availability(0.5, 0.1);
+        reference.advance_availability(0.5, 0.1);
+        for (const auto &[address, location] : storage.get_shard_locations())
+            EXPECT_EQ(storage.get_machine_status(location), reference.get_machine_status(location));
+    }
+}
+
+TEST(BenchmarkOptionsTest, ReportsNetworkUnitsAndBackgroundBounds)
+{
+    const auto options = parse_arguments({"--machine-speed", "2", "--rack-speed", "3", "--background-max", "0"});
+    std::ostringstream output;
+    benchmark::print_network_configuration(options, output);
+    EXPECT_NE(output.str().find("machine=2 kb/us, rack=3 kb/us"), std::string::npos);
+    EXPECT_NE(output.str().find("uniform[0, 0]"), std::string::npos);
 }

@@ -2,7 +2,7 @@
 #include <compare>
 #include <cmath>
 #include <cstdint>
-#include <cassert>
+#include <stdexcept>
 
 struct FlowId
 {
@@ -18,7 +18,8 @@ struct LinkCapacity
 
     void validate() const
     {
-        assert(std::isfinite(outgoing_capacity) && std::isfinite(incoming_capacity));
-        assert(outgoing_capacity > 0 && incoming_capacity > 0);
+        if (!std::isfinite(outgoing_capacity) || !std::isfinite(incoming_capacity) ||
+            outgoing_capacity <= 0 || incoming_capacity <= 0)
+            throw std::invalid_argument("Link capacities must be finite and positive");
     };
 };

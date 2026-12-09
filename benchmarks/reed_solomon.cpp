@@ -4,33 +4,17 @@
 #include <memory>
 #include <omp.h>
 
-#ifndef BENCHMARK_CAUCHY_STRIPS
-#define BENCHMARK_CAUCHY_STRIPS 8
-#endif
-
 namespace
 {
     using namespace benchmark;
-    static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
-
-    std::unique_ptr<ErasureCode> make_code(const Options &options)
-    {
-        if (options.code == "cauchy")
-        {
-            return std::make_unique<CauchyReedSolomonCode>(
-                options.data_count, options.parity_count, 8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
-        }
-        return std::make_unique<ReedSolomonCode>(options.data_count, options.parity_count, options.thread_count);
-    }
-
-    std::vector<std::vector<std::byte>> make_shards(const ErasureCode &code, size_t extent_size)
+    std::vector<std::vector<std::byte>> make_shards(const ErasureCode &code, size_t extent_size, uint64_t seed)
     {
         const size_t data_count = code.num_data_shards();
         const size_t bytes = padded_shard_bytes(extent_size, code.get_layout_info());
         std::vector<std::vector<std::byte>> buffers(
             machine_count(code), std::vector<std::byte>(bytes));
         size_t remaining = extent_size;
-        std::mt19937_64 generator(BENCHMARK_SEED);
+        std::mt19937_64 generator(seed);
         std::vector<std::span<const std::byte>> data;
         std::vector<std::span<std::byte>> parity;
         for (size_t id = 0; id < data_count; ++id)
@@ -92,21 +76,20 @@ namespace
         const auto implementation = make_code(options);
         const auto &code = *implementation;
         const size_t data_count = code.num_data_shards();
-        const auto buffers = make_shards(code, options.extent_size);
-        auto conditions = make_conditions(buffers.size());
-        const double p = failure_probability(buffers.size());
-        std::mt19937_64 target_generator(BENCHMARK_SEED);
-        Measurements measurements;
-        for (size_t trial = 0; trial < BENCHMARK_REPETITIONS; ++trial)
+        const auto buffers = make_shards(code, options.extent_size, options.data_seed);
+        auto conditions = make_conditions(buffers.size(), options.nodes_per_rack, options.availability_seed);
+        std::mt19937_64 target_generator(options.target_seed);
+        Measurements measurements(options.repetitions);
+        for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
             const ShardId target = choose_offline_target(
-                conditions, data_count, p, target_generator, measurements.time_steps);
+                conditions, data_count, options.node_failure, target_generator, measurements.time_steps, options.rack_failure);
             const auto helpers = select_helpers(conditions, buffers, data_count);
             measure_decode(code, helpers, target, buffers[target.id], measurements);
         }
         std::cout << "Decoding only: includes validation, helper selection inside decode, and scratch allocation;"
                      " excludes delivery, encoding, output zeroing, and verification.\n";
-        print_summary(options.code == "cauchy" ? "Cauchy Reed-Solomon decoding" : "Reed-Solomon decoding", code, measurements, options.extent_size);
+        print_summary(options.code == "cauchy" ? "Cauchy Reed-Solomon decoding" : "Reed-Solomon decoding", code, measurements, options);
     }
 }
 

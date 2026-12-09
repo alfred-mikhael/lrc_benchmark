@@ -492,6 +492,49 @@ configuration. Exercise parameter validation and rerun the full affected suite.
 Acceptance: no references remain to removed delay classes/APIs, and benchmark
 output accurately describes the network model being measured.
 
+Stage 7 implementation: both benchmark executables now build against the new
+storage and scheduler APIs. `benchmarks/main.cpp` constructs placement, network
+topology, background load, endpoint selection, and reusable workers separately.
+Each trial copies the topology and samples its background reservations before
+timing. The sampled scenario is moved into the timed read; verification happens
+afterward. The old serialization experiment has been removed. Reported repair
+times are wall-clock measurements, with explicit descriptions of included and
+excluded work.
+
+Runtime options expose link speeds, background bounds, topology grouping,
+repetitions, failure probabilities, and independent seeds for data, availability,
+target selection, endpoint selection, and background sampling. Compile-time
+defaults remain supported. End-to-end Cauchy runs are now available alongside
+Reed-Solomon and replica. A shared code factory avoids duplicating construction
+between the end-to-end and compute-only executables. Compute-only timing still
+covers only decoding. `readme.md` documents units, defaults, lifecycle rules,
+paired-scenario copying, and reproducibility limits.
+
+Validation performed:
+
+- `make benchmark` builds both executables; a separate build with
+  `CRS_REDUNDANCY=2` also builds both.
+- Default and redundant end-to-end builds each pass 12-trial smoke runs for
+  all three codes at background bounds `[0, 0]` and `[0, 0.5]`, verifying every
+  successful reconstruction. Both compute-only variants pass smoke runs.
+- Seven invalid runtime configurations are rejected, and a fully unavailable
+  cluster records expected failures instead of terminating the benchmark.
+- The full test binary builds. With the two pre-existing capacity-validation
+  tests excluded, 202 tests pass. The unfiltered run still aborts because
+  `LinkCapacity::validate()` asserts where those tests expect an exception;
+  that separate change awaits authorization outside this stage's file scope.
+- Benchmark configuration tests pass under AddressSanitizer and
+  UndefinedBehaviorSanitizer with leak checking disabled for this environment.
+- No removed delay API or timing-field references remain in `src`, `benchmarks`,
+  `tests`, or `readme.md`; historical migration notes above retain their context.
+
+The remaining validation limitation is the capacity assertion/exception mismatch,
+not an unmigrated caller. To reproduce the passing suite while that is pending:
+
+```sh
+make test TEST_ARGS='--gtest_filter=-NetworkConditionsTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities'
+```
+
 ## Staging, build, and completion rules
 
 - Follow the seven stages above. Add Makefile source/test registration in the
