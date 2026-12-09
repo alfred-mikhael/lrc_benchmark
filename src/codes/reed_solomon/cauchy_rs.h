@@ -56,7 +56,10 @@ public:
 
     // Output must be zeroed. With redundancy, batch raw helpers by rack and
     // decode the first k arrivals. Without redundancy, aggregate one weighted
-    // target contribution per rack. Workspace cannot be used concurrently.
+    // target contribution per rack. Direct requests compute at reconstruction;
+    // aggregated requests compute at a selected rack-local helper. Workspace
+    // allocations remain stable across submissions. Do not reuse or destroy the
+    // code until scheduler cleanup finishes, including after repair fails.
     [[nodiscard]] decode_status repair(
         ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,

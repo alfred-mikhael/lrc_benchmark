@@ -4,6 +4,9 @@
 #include <array>
 #include <bit>
 #include <set>
+#include <thread>
+#include <future>
+#include "src/delivery_scheduler.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include "src/codes/reed_solomon/utils.h"
 
@@ -87,7 +90,8 @@ protected:
     {
         const size_t helpers = std::min(static_cast<size_t>(std::popcount(available)), k + CRS_REDUNDANCY);
         auto queue = std::make_shared<ShardQueue>();
-        std::vector<std::vector<std::span<const uint8_t>>> pending;
+        std::vector<std::function<void()>> pending;
+        std::jthread worker;
         std::set<ShardId> requested;
         std::set<RackId> requested_racks;
         size_t input_count = 0;
@@ -103,16 +107,21 @@ protected:
                 inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes);
             }
             EXPECT_EQ(request.outputs.size(), CRS_REDUNDANCY > 0 ? inputs.size() : 1u);
+            EXPECT_EQ(request.mode, CRS_REDUNDANCY > 0 ? RepairMode::direct : RepairMode::aggregated);
             for (auto output : request.outputs)
                 EXPECT_TRUE(std::ranges::all_of(output, [](uint8_t v) { return v == 0; }));
-            request.compute(inputs, request.outputs);
-            pending.emplace_back(request.outputs.begin(), request.outputs.end());
+            pending.push_back([request, inputs, queue] {
+                request.compute(inputs, request.outputs);
+                queue->push({request.outputs.begin(), request.outputs.end()});
+            });
             input_count += inputs.size();
             if (input_count == helpers)
             {
                 if (reverse) std::reverse(pending.begin(), pending.end());
-                for (const auto &batch : pending) queue->push(batch);
-                queue->close();
+                worker = std::jthread([jobs = std::move(pending), queue] {
+                    for (const auto &job : jobs) job();
+                    queue->close();
+                });
             }
             return true;
         };
@@ -120,6 +129,7 @@ protected:
         const auto status = code->repair(ShardId{target}, queue, output, schedule,
             [racks](ShardId id) { return MachineLocation{RackId{id.id % racks}, MachineId{id.id / racks}}; },
             [available](ShardId id) { return available & (1u << id.id); });
+        if (worker.joinable()) worker.join(); // Finish unused redundant requests before workspace reuse.
         ASSERT_EQ(status, helpers < k ? decode_status::failure : decode_status::success);
         if (helpers < k) { EXPECT_TRUE(requested.empty()); return; }
         EXPECT_EQ(requested.size(), helpers);
@@ -175,6 +185,102 @@ TEST_P(RackRepairTest, RejectedRequestsAndEarlyQueueClosureFail)
     }
 }
 
+TEST_P(RackRepairTest, DeferredComputationsSurviveRepairExitAndWorkspaceGrowth)
+{
+    for (int exit : {0, 1, 2}) // Closed arrivals, rejected submission, throwing submission.
+    {
+        auto queue = std::make_shared<ShardQueue>();
+        queue->close();
+        std::vector<RepairRequest> accepted;
+        std::vector<std::byte> output(bytes);
+        auto schedule = [&](const RepairRequest &request) {
+            if (accepted.size() == 2 && exit == 1) return false;
+            if (accepted.size() == 2 && exit == 2) throw std::runtime_error("Submission failed");
+            accepted.push_back(request);
+            return true;
+        };
+        auto repair = [&] {
+            return code->repair({0}, queue, output, schedule,
+                [](ShardId id) { return MachineLocation{{id.id}, {0}}; },
+                [](ShardId id) { return id.id != 0; });
+        };
+        if (exit == 2) EXPECT_THROW(repair(), std::runtime_error);
+        else EXPECT_EQ(repair(), decode_status::failure);
+        ASSERT_GE(accepted.size(), 2u);
+        std::vector<shard> data, parity;
+        for (const auto &request : accepted)
+        {
+            std::vector<std::span<const uint8_t>> inputs;
+            for (auto id : request.shard_ids)
+                inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes);
+            // Runs after repair's factors, request list, and factories are gone.
+            request.compute(inputs, request.outputs);
+            if (request.mode == RepairMode::aggregated)
+                for (size_t i = 0; i < bytes; ++i) output[i] ^= std::byte(request.outputs.front()[i]);
+            else
+                for (size_t i = 0; i < request.outputs.size(); ++i)
+                {
+                    EXPECT_TRUE(std::ranges::equal(request.outputs[i], inputs[i]));
+                    const auto id = request.shard_ids[i];
+                    (id.id < k ? data : parity).push_back({id, std::as_bytes(request.outputs[i])});
+                }
+        }
+        if (exit == 0)
+        {
+            if constexpr (CRS_REDUNDANCY > 0)
+            {
+                ASSERT_EQ(code->decode({0}, data, parity, output), decode_status::success);
+            }
+            EXPECT_EQ(output, buffers[0]);
+        }
+    }
+}
+
+TEST_P(RackRepairTest, CancelsAfterCompletedComputationAndLaterSubmissionException)
+{
+    auto queue = std::make_shared<ShardQueue>();
+    DeliveryScheduler scheduler;
+    NetworkConditions network;
+    for (size_t id = 0; id < k + r; ++id)
+    {
+        network.add_rack({id}, {1e-9, 1e-9});
+        network.add_machine({{id}, {0}});
+    }
+    scheduler.start(queue, network);
+    std::promise<void> computed;
+    auto ready = computed.get_future();
+    size_t submitted = 0;
+    std::vector<std::byte> output(bytes);
+    auto schedule = [&](const RepairRequest &request) {
+        auto owned = request;
+        const bool first = submitted++ == 0;
+        const auto compute = owned.compute;
+        owned.compute = [&, compute, first](auto inputs, auto outputs) {
+            compute(inputs, outputs);
+            if (first) computed.set_value();
+        };
+        const auto id = request.shard_ids.front();
+        const std::vector<std::span<const uint8_t>> inputs{
+            {reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes}};
+        const MachineLocation source{{id.id}, {0}}, reconstruction{{1}, {0}};
+        scheduler.schedule_rack_request(owned, {source}, inputs, reconstruction,
+            owned.mode == RepairMode::aggregated ? std::optional{source} : std::nullopt);
+        if (first) ready.wait();
+        else throw std::runtime_error("Submission failed after partial work");
+        return true;
+    };
+    // The first local computation finishes; the second request has a slow input
+    // (direct mode) or output (aggregation mode) when submission throws.
+    EXPECT_THROW(code->repair({0}, queue, output, schedule,
+        [](ShardId id) { return MachineLocation{{id.id}, {0}}; },
+        [](ShardId id) { return id.id != 0; }), std::runtime_error);
+    scheduler.cancel_and_wait();
+    EXPECT_EQ(submitted, 2u);
+    while (queue->wait_pop()) {} // Previously published results remain readable.
+    scheduler.start(std::make_shared<ShardQueue>(), network);
+    scheduler.wait();
+}
+
 INSTANTIATE_TEST_SUITE_P(ReedSolomonVariants, RackRepairTest, ::testing::Bool());
 }
 
@@ -185,17 +291,22 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeAndOwnsOutput)
     auto queue = std::make_shared<ShardQueue>();
     std::array<std::byte, 2> output{}, direct{};
     const uint8_t *borrowed = nullptr;
+    std::jthread worker;
     ASSERT_EQ(code.repair(ShardId{0}, queue, output, [&](const RepairRequest &request) {
         EXPECT_EQ(request.rack_id, RackId{7});
+        EXPECT_EQ(request.mode, RepairMode::direct);
         EXPECT_EQ(request.shard_ids, (std::vector<ShardId>{ShardId{2}}));
         const std::array<std::span<const uint8_t>, 1> inputs{input};
-        request.compute(inputs, request.outputs);
         borrowed = request.outputs.front().data();
         EXPECT_NE(borrowed, input.data());
-        queue->push({request.outputs.begin(), request.outputs.end()});
+        worker = std::jthread([request, inputs, queue] {
+            request.compute(inputs, request.outputs);
+            queue->push({request.outputs.begin(), request.outputs.end()});
+        });
         return true;
     }, [](ShardId id) { return MachineLocation{RackId{7}, MachineId{id.id}}; },
        [](ShardId id) { return id == ShardId{2}; }), decode_status::success);
+    worker.join();
     const std::array<shard, 1> helpers{{{2, std::as_bytes(std::span(input))}}};
     ASSERT_EQ(code.decode(ShardId{0}, {}, helpers, direct), decode_status::success);
     EXPECT_EQ(output, direct);

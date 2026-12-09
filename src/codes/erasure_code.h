@@ -62,10 +62,11 @@ public:
 
     // Reconstructs target_shard into zero-initialized output. locate_shard exposes
     // placement for grouping helpers by rack. schedule_rack_request checks availability,
-    // computes synchronously, then schedules one completion for all outputs.
-    // False means at least one source is unavailable; nothing was computed or
-    // scheduled. Requests must meet RepairRequest's preconditions; computation
-    // and scheduling errors may throw.
+    // accepts a copy of the request, then computes after modeled input arrival.
+    // False means at least one source is unavailable and nothing was scheduled.
+    // True means accepted, not computed. Requests must meet RepairRequest's
+    // preconditions. Validation/submission errors may throw immediately; worker
+    // failures close arrivals and are reported by scheduler cleanup.
     // Each accepted request produces one arrival unless delivery fails or is
     // cancelled. Requests use valid shard IDs other than the target.
     // is_shard_available checks availability without scheduling. Placement and
@@ -76,9 +77,15 @@ public:
     // Success means output is reconstructed; output is unspecified on failure.
     // All decoding workers finish before return. The caller finalizes delivery
     // on return or exception. The code owns aggregation buffers as workspace;
-    // they must survive repair returning/throwing and remain unchanged until
-    // the enclosing read_shard finishes delivery cleanup. Completions borrow
+    // their allocations must survive repair returning/throwing until the
+    // enclosing read_shard finishes delivery cleanup. Only their computation
+    // callbacks may modify them before publication; afterward leave their bytes
+    // unchanged until delivery cleanup finishes. Completions borrow
     // const views of these buffers, which identify the corresponding results.
+    // Computation closures must own their coefficients and other local metadata
+    // by value. Do not capture repair stack variables by reference. Keep the code
+    // object and its workspace alive until cleanup completes, and do not begin
+    // another repair using that workspace before then.
     [[nodiscard]] virtual decode_status repair(
         ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,

@@ -404,6 +404,56 @@ after partial work. Run the relevant existing code and storage test suites.
 Acceptance: actual code implementations use the new interface, with no remaining
 dependency on synchronous request computation or storage retrieval delays.
 
+Stage 6 implementation: replica requests and redundant Reed-Solomon/Cauchy
+requests use `RepairMode::direct`. Weighted rack contributions use
+`RepairMode::aggregated`. Deferred computations own their factors and execution
+settings by value; the Cauchy computation no longer captures `this`. The encoding
+lookup used to calculate its factors remains synchronous. Existing heap-owned
+workspace allocations stay stable as the workspace vector grows and survive
+early repair exits until scheduler cleanup. Coding mathematics and helper
+selection are unchanged.
+
+Scheduling test doubles now copy requests and execute them on a worker after
+collecting submissions. Additional tests execute saved callbacks after repair
+has returned or thrown, cancel after partial computation and a later submission
+exception, and exercise real codes through Recoverable with machine/rack
+failures, multiple layouts, insufficient helpers, and repeated workspace use.
+
+The default aggregation build passes 113 tests covering the code, Recoverable,
+scheduler, and storage suites:
+
+```sh
+g++ -I. -std=c++23 -Wall -Wextra -O0 -g -mpclmul -mavx2 -fopenmp \
+    src/recoverable.cpp src/delivery_scheduler.cpp \
+    src/network_conditions/network_conditions.cpp \
+    src/network_conditions/background_load.cpp \
+    src/codes/lrc/replica_code.cpp \
+    src/codes/reed_solomon/reed_solomon.cpp src/codes/reed_solomon/cauchy_rs.cpp \
+    tests/test_lrc_decode.cpp tests/test_recoverable.cpp \
+    tests/test_reed_solomon.cpp tests/test_cauchy_reed_solomon.cpp \
+    tests/test_delivery_scheduler.cpp \
+    tests/test_storage_conditions/test_storage_conditions.cpp \
+    tests/test_storage_conditions/test_availability.cpp \
+    -pthread -lgtest_main -lgtest -o /tmp/lrc-stage6-tests
+/tmp/lrc-stage6-tests
+```
+
+A second build with `-DCRS_REDUNDANCY=2` and the two test sources
+`tests/test_lrc_decode.cpp tests/test_recoverable.cpp` passes 35 tests, covering
+the direct path and early completion with redundant submissions. Keep the same
+production source list and other compiler flags.
+
+The same 35 repair/integration tests also pass in the default aggregation mode
+with `-fsanitize=address,undefined -fno-omit-frame-pointer`. Run that binary with
+`ASAN_OPTIONS=detect_leaks=0` in this environment, as explained in stage 5. No
+address or undefined-behavior errors were reported. `git diff --check` and a
+warning-as-error syntax check of the updated scheduling tests also pass.
+
+Outstanding callers are now confined to stage 7: benchmark configuration and
+the benchmark configuration tests still use removed storage-delay APIs, the
+old read signature, and temporary timing fields. The separate pre-existing
+capacity-validation assertion/exception mismatch noted in stage 5 remains.
+
 ## Stage 7: Benchmarks, configuration, and documentation
 
 ### Changes

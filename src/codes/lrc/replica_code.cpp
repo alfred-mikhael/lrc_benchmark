@@ -80,7 +80,7 @@ decode_status ReplicaCode::repair(
     {
         if (ShardId{source} == target_shard || !is_shard_available(ShardId{source}))
             continue;
-        RepairRequest request{locate_shard(ShardId{source}).rack_id, {ShardId{source}},
+        RepairRequest request{RepairMode::direct, locate_shard(ShardId{source}).rack_id, {ShardId{source}},
             {{repair_buffer.get(), output.size()}},
             [](auto inputs, auto outputs) {
                 std::ranges::copy(inputs.front(), outputs.front().begin());

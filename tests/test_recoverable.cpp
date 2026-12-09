@@ -1,6 +1,9 @@
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
 #include "src/storage_conditions.h"
+#include "src/codes/lrc/replica_code.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
+#include "src/codes/reed_solomon/cauchy_rs.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -409,4 +412,107 @@ TEST_F(RecoverableTest, RejectedStartDoesNotCancelExistingSchedulerSession)
     scheduler.wait();
     EXPECT_TRUE(existing->wait_pop().has_value());
     EXPECT_FALSE(existing->wait_pop());
+}
+
+namespace
+{
+class RealCodeRecoveryTest : public ::testing::TestWithParam<int>
+{
+protected:
+    std::unique_ptr<ErasureCode> code;
+    std::unique_ptr<Recoverable> storage;
+    std::unique_ptr<StorageConditions> placement;
+    NetworkConditions scenario;
+    DeliveryScheduler scheduler;
+    UniformMachineSelection selection{123};
+    std::vector<std::vector<std::byte>> originals;
+
+    void initialize(size_t racks)
+    {
+        if (GetParam() == 0) code = std::make_unique<ReplicaCode>(1, 4);
+        else if (GetParam() == 1) code = std::make_unique<ReedSolomonCode>(4, 3, 2);
+        else code = std::make_unique<CauchyReedSolomonCode>(4, 3, 8, 3, 2);
+        const size_t extent_size = code->num_data_shards() * 792;
+        storage = std::make_unique<Recoverable>(extent_size, extent_size);
+        for (size_t i = 0; i < extent_size; ++i) storage->write(std::byte((i * 13 + 71) % 256), i);
+        storage->set_layout(code->get_layout_info());
+        storage->encode(*code);
+        placement = std::make_unique<StorageConditions>(std::vector<rack_info>{},
+            std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash>{});
+        scenario = NetworkConditions{};
+        for (size_t rack = 0; rack < racks; ++rack)
+        {
+            placement->add_rack({true, {rack}, {}});
+            scenario.add_rack({rack}, {0.1, 0.1});
+        }
+        const size_t total = code->num_data_shards() + code->num_global_shards();
+        for (size_t id = 0; id < total; ++id)
+        {
+            const MachineLocation location{{id % racks}, {id / racks}};
+            placement->add_machine(location, {true});
+            placement->add_shard({{0}, {id}}, location);
+            scenario.add_machine(location, {0.1, 0.1});
+        }
+        originals.clear();
+        for (size_t id = 0; id < total; ++id)
+        {
+            const auto stored = read(id);
+            originals.emplace_back(stored.begin(), stored.end());
+        }
+    }
+
+    std::span<const std::byte> read(size_t id)
+    {
+        return storage->read_shard({0}, {id}, *code, *placement, scheduler, scenario, selection);
+    }
+
+    void expect_repaired(size_t target)
+    {
+        const auto old_location = placement->get_shard_location({{0}, {target}});
+        const auto repaired = read(target);
+        EXPECT_TRUE(std::ranges::equal(repaired, originals[target]));
+        EXPECT_EQ(repaired.data(), storage->read_output().data());
+        EXPECT_EQ(placement->get_shard_location({{0}, {target}}), old_location);
+    }
+};
+
+TEST_P(RealCodeRecoveryTest, ReconstructsBytesAcrossMachineFailuresAndRackLayouts)
+{
+    for (size_t racks : {1u, 2u, 7u})
+    {
+        initialize(racks);
+        const size_t targets = GetParam() == 0 ? originals.size() : code->num_data_shards();
+        for (size_t target = 0; target < targets; ++target)
+        {
+            SCOPED_TRACE(::testing::Message() << "racks=" << racks << " target=" << target);
+            const auto failed = placement->get_shard_location({{0}, {target}});
+            const size_t other = (target + 1) % originals.size();
+            const auto second = placement->get_shard_location({{0}, {other}});
+            placement->change_machine_status(failed, false);
+            expect_repaired(target);
+            placement->change_machine_status(second, false);
+            expect_repaired(target);
+            placement->change_machine_status(second, true);
+            placement->change_machine_status(failed, true);
+            EXPECT_TRUE(std::ranges::equal(read(target), originals[target]));
+        }
+    }
+}
+
+TEST_P(RealCodeRecoveryTest, RackOutagesAndInsufficientHelpersLeaveSchedulerReusable)
+{
+    initialize(3);
+    placement->change_rack_status({0}, false);
+    expect_repaired(0);
+    placement->change_rack_status({1}, false);
+    if (GetParam() == 0) expect_repaired(0);
+    else EXPECT_THROW(read(0), std::runtime_error);
+    placement->change_rack_status({2}, false);
+    EXPECT_THROW(read(0), std::runtime_error);
+    for (size_t rack = 0; rack < 3; ++rack) placement->change_rack_status({rack}, true);
+    placement->change_machine_status(placement->get_shard_location({{0}, {0}}), false);
+    expect_repaired(0);
+}
+
+INSTANTIATE_TEST_SUITE_P(ReplicaAndReedSolomonVariants, RealCodeRecoveryTest, ::testing::Values(0, 1, 2));
 }

@@ -91,7 +91,7 @@ inline std::vector<RepairRequest> select_repair_requests(
             racks[locate_shard(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RepairRequest> requests;
     for (auto &[rack_id, sources] : racks)
-        requests.push_back({rack_id, std::move(sources), {}, {}});
+        requests.push_back({RepairMode::direct, rack_id, std::move(sources), {}, {}});
     std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
               {
         if (a.shard_ids.size() != b.shard_ids.size())
@@ -179,6 +179,7 @@ inline decode_status repair_from_shards(
     std::unordered_map<const uint8_t *, ShardId> shard_ids;
     for (auto &request : requests)
     {
+        request.mode = RepairMode::direct;
         for (const auto source : request.shard_ids)
         {
             repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
@@ -213,6 +214,7 @@ decode_status repair_from_racks(
     size_t offset = 0;
     for (auto &request : requests)
     {
+        request.mode = RepairMode::aggregated;
         repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
         request.outputs.emplace_back(repair_buffers.back().get(), output.size());
         std::vector<uint8_t> factors(coefficients.begin() + offset,
