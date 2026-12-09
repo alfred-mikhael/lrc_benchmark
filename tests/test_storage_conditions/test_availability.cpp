@@ -1,4 +1,4 @@
-#include "src/storage_conditions/no_congestion_storage_condition.h"
+#include "src/storage_conditions.h"
 #include <gtest/gtest.h>
 #include <limits>
 #include <algorithm>
@@ -10,7 +10,7 @@ std::vector<rack_info> topology()
     std::vector<rack_info> racks;
     for (size_t id : {7u, 42u, 99u})
     {
-        rack_info rack{true, id, 10, 2, 20, {}};
+        rack_info rack{true, id, {}};
         for (size_t node = 0; node < 16; ++node) rack.nodes.emplace(MachineId{node}, machine_info{node % 2 == 0});
         racks.push_back(std::move(rack));
     }
@@ -20,7 +20,7 @@ std::vector<rack_info> topology()
 
 TEST(StorageAvailabilityTest, ProbabilityEndpointsAndNodesInsideOfflineRacks)
 {
-    NoCongestionStorageCondition conditions(topology(), {{{0, 0}, {42, 3}}});
+    StorageConditions conditions(topology(), {{{0, 0}, {42, 3}}});
     for (double node_p : {0.0, 1.0})
         for (double rack_p : {0.0, 1.0})
         {
@@ -35,19 +35,18 @@ TEST(StorageAvailabilityTest, ProbabilityEndpointsAndNodesInsideOfflineRacks)
                     EXPECT_EQ(conditions.get_machine_status({rack, node}), node_p == 0);
             }
             EXPECT_EQ(conditions.get_shard_location({0, 0}), (MachineLocation{42, 3}));
-            EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{42}, 2000, 1000), 10.6);
         }
-    NoCongestionStorageCondition empty({}, {});
+    StorageConditions empty({}, {});
     EXPECT_NO_THROW(empty.advance_availability(1, 1));
 }
 
 TEST(StorageAvailabilityTest, SeedAndIdOrderReproduceBothLevels)
 {
     auto racks = topology();
-    NoCongestionStorageCondition defaults(racks, {});
+    StorageConditions defaults(racks, {});
     std::reverse(racks.begin(), racks.end());
-    NoCongestionStorageCondition same_seed(racks, {}, 42);
-    NoCongestionStorageCondition other_seed(racks, {}, 123);
+    StorageConditions same_seed(racks, {}, 42);
+    StorageConditions other_seed(racks, {}, 123);
     bool differs = false, saw_up = false, saw_down = false, saw_mixed_nodes = false;
     for (size_t step = 0; step < 30; ++step)
     {
@@ -80,8 +79,8 @@ TEST(StorageAvailabilityTest, SeedAndIdOrderReproduceBothLevels)
 
 TEST(StorageAvailabilityTest, InvalidProbabilityDoesNotChangeStateOrRandomSequence)
 {
-    NoCongestionStorageCondition conditions(topology(), {}, 123);
-    NoCongestionStorageCondition reference(topology(), {}, 123);
+    StorageConditions conditions(topology(), {}, 123);
+    StorageConditions reference(topology(), {}, 123);
     for (double p : {-0.1, 1.1, std::numeric_limits<double>::infinity(),
                      std::numeric_limits<double>::quiet_NaN()})
     {

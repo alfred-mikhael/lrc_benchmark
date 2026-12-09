@@ -184,7 +184,7 @@ deferred to stage 4.
 
 ### Changes
 
-Update `src/storage_conditions/storage_types.h` and `storage_conditions.h`:
+Update `src/storage_conditions.h` (consolidated storage types and conditions):
 
 - Retain identities, availability, shard locations, placement changes, and
   failure sampling.
@@ -206,6 +206,27 @@ validation, shard moves, and failure sampling with the simplified metadata.
 
 Acceptance: storage has no network-delay responsibility. Caller migration is
 completed in stages 5-7; see the staging/build note below.
+
+Stage 3 implementation: `StorageConditions` is concrete, rack metadata contains
+only identity/availability/nodes, and both delay subclasses have been removed.
+`get_racks()` and `get_shard_locations()` expose const views for network
+configuration and reconstruction selection. Nine storage tests and two shared
+identifier tests pass independently:
+
+```sh
+g++ -I. -std=c++23 -Wall -Wextra -O0 -g \
+    tests/test_storage_conditions/test_storage_conditions.cpp \
+    tests/test_storage_conditions/test_availability.cpp tests/test_identifiers.cpp \
+    -pthread -lgtest_main -lgtest -o /tmp/lrc-stage3-storage-tests
+/tmp/lrc-stage3-storage-tests
+```
+
+Outstanding callers: `src/recoverable.cpp` still calls `get_retrieval_delay`,
+and `tests/test_recoverable.cpp` still subclasses the removed no-congestion
+class (stage 5). `benchmarks/utils.h` still constructs the removed lognormal
+class and old rack metadata; benchmark targets and `tests/test_benchmark_utils.cpp`
+depend on it (stage 7). The full build is intentionally incomplete at this stage;
+no compatibility delay API is retained.
 
 ## Stage 4: RepairRequest and DeliveryScheduler
 

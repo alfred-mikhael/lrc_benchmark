@@ -1,5 +1,5 @@
 #include "src/identifiers.h"
-#include "src/storage_conditions/storage_conditions.h"
+#include "src/storage_conditions.h"
 #include <gtest/gtest.h>
 #include <map>
 #include <type_traits>

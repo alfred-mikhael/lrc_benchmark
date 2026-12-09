@@ -1,6 +1,6 @@
 #include "./recoverable.h"
 #include "./delivery_scheduler.h"
-#include "./storage_conditions/storage_conditions.h"
+#include "storage_conditions.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>

@@ -2,26 +2,50 @@
 #include <limits>
 #include <random>
 #include <unordered_set>
-#include "src/storage_conditions/no_congestion_storage_condition.h"
+#include <type_traits>
+#include "src/storage_conditions.h"
 
-TEST(NoCongestionStorageTest, RackLatencyIncludesBothLinks)
+static_assert(!std::is_abstract_v<StorageConditions>);
+static_assert(std::is_const_v<std::remove_reference_t<
+    decltype(std::declval<StorageConditions &>().get_racks())>>);
+static_assert(std::is_const_v<std::remove_reference_t<
+    decltype(std::declval<StorageConditions &>().get_shard_locations())>>);
+
+TEST(StorageConditionsTest, ReadOnlyViewsExposeTopologyAndPlacementChanges)
 {
-    NoCongestionStorageCondition conditions(
-        {{true, 7, 10.0, 2.0, 20.0, {{MachineId{9}, {true}}, {MachineId{15}, {true}}}},
-         {true, 42, 20.0, 4.0, 40.0, {{MachineId{9}, {true}}}}}, {});
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{7}, 0, 0), 10.0);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{7}, 8000, 4000), 12.4);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{42}, 8000, 4000), 21.2);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{7}, 4000, 0), 10.2);
-    EXPECT_DOUBLE_EQ(conditions.get_retrieval_delay(RackId{7}, 0, 4000), 12.0);
-    EXPECT_THROW(conditions.get_retrieval_delay(RackId{0}, 1000, 1000), std::out_of_range);
+    StorageConditions conditions({{true, 42, {{MachineId{9}, {true}}}},
+                                  {false, 7, {{MachineId{9}, {true}}}}},
+                                 {{{0, 1}, {42, 9}}, {{1, 1}, {7, 9}}});
+    const auto &racks = conditions.get_racks();
+    const auto &locations = conditions.get_shard_locations();
+    EXPECT_EQ(racks.begin()->first, RackId{7});
+    EXPECT_TRUE(racks.at(RackId{7}).nodes.at(MachineId{9}).alive);
+    EXPECT_FALSE(conditions.get_machine_status({7, 9}));
+    EXPECT_EQ(locations.at({0, 1}), (MachineLocation{42, 9}));
+    conditions.move_shard({0, 1}, {7, 9});
+    EXPECT_EQ(locations.at({0, 1}), (MachineLocation{7, 9}));
+    EXPECT_EQ(locations.at({1, 1}), (MachineLocation{7, 9}));
+    conditions.add_machine({42, 15}, {false});
+    EXPECT_FALSE(racks.at(RackId{42}).nodes.at(MachineId{15}).alive);
+    conditions.change_rack_status(RackId{7}, true);
+    EXPECT_TRUE(racks.at(RackId{7}).alive);
+    EXPECT_TRUE(conditions.get_machine_status({7, 9}));
 }
 
-TEST(NoCongestionStorageTest, ExplicitRackAndLocalNodeAddresses)
+TEST(StorageConditionsTest, ConstructorRejectsUnknownPlacementAndDuplicateRackIds)
 {
-    NoCongestionStorageCondition conditions({}, {});
-    EXPECT_EQ(conditions.add_rack({true, 7, 10, 2, 20, {}}), RackId{7});
-    conditions.add_rack({true, 42, 20, 4, 40, {}});
+    EXPECT_THROW((StorageConditions({}, {{{0, 0}, {7, 1}}})), std::out_of_range);
+    EXPECT_THROW((StorageConditions({{true, 7, {}}, {false, 7, {}}}, {})), std::invalid_argument);
+    StorageConditions empty({}, {});
+    EXPECT_TRUE(empty.get_racks().empty());
+    EXPECT_TRUE(empty.get_shard_locations().empty());
+}
+
+TEST(StorageConditionsTest, ExplicitRackAndLocalNodeAddresses)
+{
+    StorageConditions conditions({}, {});
+    EXPECT_EQ(conditions.add_rack({true, 7, {}}), RackId{7});
+    conditions.add_rack({true, 42, {}});
     const auto first = conditions.add_machine({7, 9}, {true});
     const auto second = conditions.add_machine({42, 9}, {false});
     EXPECT_EQ(first, (MachineLocation{7, 9}));
@@ -48,11 +72,11 @@ TEST(NoCongestionStorageTest, ExplicitRackAndLocalNodeAddresses)
     EXPECT_THROW(conditions.change_machine_status({7, 10}, true), std::out_of_range);
 }
 
-TEST(NoCongestionStorageTest, RackOutagePreservesIndividualNodeStates)
+TEST(StorageConditionsTest, RackOutagePreservesIndividualNodeStates)
 {
-    NoCongestionStorageCondition conditions(
-        {{true, 7, 0, 1, 10, {{MachineId{1}, {true}}, {MachineId{2}, {false}}}},
-         {true, 8, 0, 1, 10, {{MachineId{1}, {true}}}}}, {});
+    StorageConditions conditions(
+        {{true, 7, {{MachineId{1}, {true}}, {MachineId{2}, {false}}}},
+         {true, 8, {{MachineId{1}, {true}}}}}, {});
     conditions.change_rack_status(RackId{7}, false);
     EXPECT_FALSE(conditions.get_rack_status(RackId{7}));
     EXPECT_FALSE(conditions.get_machine_status({7, 1}));
@@ -65,27 +89,18 @@ TEST(NoCongestionStorageTest, RackOutagePreservesIndividualNodeStates)
     EXPECT_THROW(conditions.change_rack_status(RackId{99}, false), std::out_of_range);
 }
 
-TEST(NoCongestionStorageTest, RejectsInvalidTopology)
+TEST(StorageConditionsTest, RejectsInvalidTopology)
 {
-    NoCongestionStorageCondition conditions({}, {});
+    StorageConditions conditions({}, {});
     EXPECT_THROW(conditions.get_machine_status({0, 0}), std::out_of_range);
-    EXPECT_THROW(conditions.get_retrieval_delay(RackId{0}, 0, 0), std::out_of_range);
-    for (double value : {0.0, -1.0, std::numeric_limits<double>::infinity(),
-                         std::numeric_limits<double>::quiet_NaN()})
-    {
-        EXPECT_THROW(conditions.add_rack({true, 0, 0, value, 10, {}}), std::invalid_argument);
-        EXPECT_THROW(conditions.add_rack({true, 0, 0, 1, value, {}}), std::invalid_argument);
-    }
-    for (double value : {-1.0, std::numeric_limits<double>::infinity(),
-                         std::numeric_limits<double>::quiet_NaN()})
-        EXPECT_THROW(conditions.add_rack({true, 0, value, 1, 10, {}}), std::invalid_argument);
-    conditions.add_rack({true, 0, 0, 1, 10, {}});
-    EXPECT_THROW(conditions.add_rack({true, 0, 0, 1, 10, {}}), std::invalid_argument);
-    EXPECT_THROW((NoCongestionStorageCondition({{true, 7, 0, 1, 10, {{MachineId{1}, {true}}}}},
+    EXPECT_THROW(conditions.get_rack_status(RackId{0}), std::out_of_range);
+    conditions.add_rack({true, 0, {}});
+    EXPECT_THROW(conditions.add_rack({true, 0, {}}), std::invalid_argument);
+    EXPECT_THROW((StorageConditions({{true, 7, {{MachineId{1}, {true}}}}},
         {{{0, 0}, {7, 2}}})), std::out_of_range);
 }
 
-TEST(NoCongestionStorageTest, FewShardHashCollisions)
+TEST(StorageConditionsTest, FewShardHashCollisions)
 {
     constexpr size_t input_count = 100000;
     std::mt19937_64 generator(42);

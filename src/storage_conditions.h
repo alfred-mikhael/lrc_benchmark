@@ -1,5 +1,6 @@
 #pragma once
-#include "storage_types.h"
+#include "identifiers.h"
+#include <map>
 #include <cstddef>
 #include <cmath>
 #include <stdexcept>
@@ -10,6 +11,18 @@
 #include <cstdint>
 #include <random>
 
+struct machine_info
+{
+    bool alive;
+};
+
+struct rack_info
+{
+    bool alive;
+    RackId rack_id;
+    std::map<MachineId, machine_info> nodes;
+};
+
 class StorageConditions
 {
     std::map<RackId, rack_info> cluster_info;
@@ -17,22 +30,9 @@ class StorageConditions
     // Maps (extent number, shard number) to a rack and node.
     std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash> shard_locations;
 
-protected:
     const machine_info &get_machine_info(MachineLocation location) const
     {
         return cluster_info.at(location.rack_id).nodes.at(location.machine_id);
-    }
-
-    // Returns microseconds: rack latency + inter-rack output + intra-rack input.
-    // Both sizes are total bytes for the request; concurrent requests do not
-    // reserve or share bandwidth with one another yet.
-    double get_baseline_retrieval_delay(RackId rack_id, size_t input_data_size,
-                                        size_t output_data_size) const
-    {
-        const auto &rack = cluster_info.at(rack_id);
-        return rack.base_latency_us
-            + static_cast<double>(output_data_size) / 1000.0 / rack.link_speed
-            + static_cast<double>(input_data_size) / 1000.0 / rack.internal_link_speed;
     }
 
 public:
@@ -49,15 +49,9 @@ public:
             get_machine_info(location);
     }
 
-    virtual ~StorageConditions() = default;
     // IDs are explicit and stable. All mutations must not overlap reads/repairs.
     RackId add_rack(rack_info rack)
     {
-        if (!std::isfinite(rack.link_speed) || rack.link_speed <= 0.0
-            || !std::isfinite(rack.internal_link_speed) || rack.internal_link_speed <= 0.0)
-            throw std::invalid_argument("Rack link speeds must be finite and positive");
-        if (!std::isfinite(rack.base_latency_us) || rack.base_latency_us < 0.0)
-            throw std::invalid_argument("Rack latency must be finite and nonnegative");
         const auto id = rack.rack_id;
         if (!cluster_info.emplace(id, std::move(rack)).second)
             throw std::invalid_argument("Rack ID already exists");
@@ -127,7 +121,12 @@ public:
         const auto &machine = get_machine_info(location);
         return get_rack_status(location.rack_id) && machine.alive;
     }
-    // Returns microseconds; input and output sizes are measured in bytes.
-    virtual double get_retrieval_delay(RackId rack_id, size_t input_data_size,
-                                       size_t output_data_size) const = 0;
+    // Read-only views for network configuration and reconstruction selection.
+    // Availability remains queried through get_machine_status (rack masking).
+    // Do not retain iterators across mutations or access concurrently with them.
+    const std::map<RackId, rack_info> &get_racks() const { return cluster_info; }
+    const std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash> &get_shard_locations() const
+    {
+        return shard_locations;
+    }
 };
