@@ -43,11 +43,24 @@ namespace
     }
 }
 
-DeliveryScheduler::DeliveryScheduler()
-    : network_worker_([this](std::stop_token stop)
-                      { run(stop); }),
-      repair_worker_([this](std::stop_token stop)
-                     { run_repairs(stop); }) {}
+DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count)
+{
+    if (repair_worker_count == 0)
+        throw std::invalid_argument("Repair worker count must be positive");
+    repair_workers_.reserve(repair_worker_count);
+    try
+    {
+        network_worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+        for (size_t i = 0; i < repair_worker_count; ++i)
+            repair_workers_.emplace_back([this](std::stop_token stop) { run_repairs(stop); });
+    }
+    catch (...)
+    {
+        // Wake partially created workers before member destructors join them.
+        stop_workers();
+        throw;
+    }
+}
 
 DeliveryScheduler::~DeliveryScheduler()
 {
@@ -58,10 +71,16 @@ DeliveryScheduler::~DeliveryScheduler()
     catch (...)
     {
     } // cancel_and_wait has already cleaned up; destructors must not throw.
-    // Take the lock so neither worker can miss the stop request as it goes to sleep.
+    stop_workers();
+}
+
+void DeliveryScheduler::stop_workers()
+{
+    // Prevent a missed wakeup between checking the stop flag and entering wait.
     std::lock_guard guard(mutex_);
     network_worker_.request_stop();
-    repair_worker_.request_stop();
+    for (auto &worker : repair_workers_)
+        worker.request_stop();
     changed_.notify_all();
 }
 
@@ -284,15 +303,15 @@ void DeliveryScheduler::run(std::stop_token stop)
             if (cancelled_)
             {
                 discard_pending();
-                if (!repair_running_)
+                if (running_jobs_ == 0)
                     complete_session();
                 else
                     changed_.wait(guard, [this]
-                                  { return !repair_running_; });
+                                  { return running_jobs_ == 0; });
                 continue;
             }
             process_session();
-            if (state_ == State::draining && operations_.empty() && !repair_running_ && queued_jobs_ == 0)
+            if (state_ == State::draining && operations_.empty() && running_jobs_ == 0 && queued_jobs_ == 0)
             {
                 complete_session();
                 continue;
@@ -320,7 +339,7 @@ void DeliveryScheduler::run_repairs(std::stop_token stop)
             break;
         auto job = repairs_->wait_pop(); // queued_jobs_ is positive, so this cannot wait for data.
         --queued_jobs_;
-        repair_running_ = true;
+        ++running_jobs_;
         guard.unlock();
         std::exception_ptr error;
         try
@@ -344,7 +363,7 @@ void DeliveryScheduler::run_repairs(std::stop_token stop)
         guard.lock();
         if (error)
             record_failure(error);
-        repair_running_ = false;
+        --running_jobs_;
         changed_.notify_all();
     }
 }

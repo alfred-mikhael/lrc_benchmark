@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 // Transfers helper data, runs repair computations, and delivers their results
 // through a ShardQueue. Handles one read or repair at a time.
@@ -23,10 +24,13 @@
 class DeliveryScheduler
 {
 public:
-    // Starts two reusable threads: one schedules transfers, one runs computations.
-    // Construct before starting benchmark timers.
-    DeliveryScheduler();
-    // Stops pending work and waits for running computation; does not throw.
+    // Starts one network thread and the requested number of reusable repair
+    // workers. Count must be positive. Workers share a queue across all machines;
+    // this is a global concurrency limit, not a per-machine CPU model. With more
+    // than one worker, computation callbacks may run concurrently and must not
+    // mutate shared state without synchronization. Construct before timing.
+    explicit DeliveryScheduler(size_t repair_worker_count = 2);
+    // Stops pending work and waits for all running computations; does not throw.
     ~DeliveryScheduler();
     DeliveryScheduler(const DeliveryScheduler &) = delete;
     DeliveryScheduler &operator=(const DeliveryScheduler &) = delete;
@@ -61,15 +65,28 @@ public:
     // cleans up outstanding work before rethrowing the first error.
     void wait();
     // Stops the current read or repair. Discards pending transfers and queued
-    // computations. If a computation is running, waits for it and its completion
+    // computations. Waits for every running computation and its completion
     // callback to finish. Closes the arrival queue; results already in it remain
     // readable. Allows another read to start and rethrows any execution error.
     void cancel_and_wait();
 
 private:
     using Clock = NetworkConditions::Clock;
-    enum class State { idle, accepting, draining, completed };
-    enum class Phase { inputs, computation, computed, output, delivered };
+    enum class State
+    {
+        idle,
+        accepting,
+        draining,
+        completed
+    };
+    enum class Phase
+    {
+        inputs,
+        computation,
+        computed,
+        output,
+        delivered
+    };
     struct Operation
     {
         size_t id;
@@ -88,6 +105,7 @@ private:
     };
 
     void run(std::stop_token stop);
+    void stop_workers();
     void run_repairs(std::stop_token stop);
     void process_session();
     void start_inputs(const std::shared_ptr<Operation> &operation);
@@ -114,9 +132,9 @@ private:
     std::map<FlowId, Transfer> transfers_;
     size_t next_operation_id_ = 0; // Labels jobs for debugging.
     size_t queued_jobs_ = 0;
-    bool repair_running_ = false;
+    size_t running_jobs_ = 0;
 
     // Keep threads last so their destructors join them before state is destroyed.
     std::jthread network_worker_;
-    std::jthread repair_worker_;
+    std::vector<std::jthread> repair_workers_;
 };
