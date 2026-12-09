@@ -2,13 +2,10 @@
 #include "./delivery_scheduler.h"
 #include "storage_conditions.h"
 #include <algorithm>
-#include <chrono>
-#include <cmath>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
-#include <cassert>
 
 namespace
 {
@@ -70,19 +67,6 @@ namespace
             destination += amount;
             count -= amount;
         }
-    }
-
-    using Clock = std::chrono::steady_clock;
-
-    Clock::duration retrieval_delay(const StorageConditions &conditions, RackId rack_id,
-                                    size_t input_bytes, size_t output_bytes)
-    {
-        const double microseconds = conditions.get_retrieval_delay(rack_id, input_bytes, output_bytes);
-        const auto maximum = std::chrono::duration<double, std::micro>(Clock::duration::max()).count();
-        if (!std::isfinite(microseconds) || microseconds < 0 || microseconds >= maximum)
-            throw std::invalid_argument("Retrieval delay must be finite, nonnegative and representable");
-        return std::chrono::duration_cast<Clock::duration>(
-            std::chrono::duration<double, std::micro>(microseconds));
     }
 
 }
@@ -183,92 +167,81 @@ std::span<const std::byte> Recoverable::read_available_shard(
     return {item.parity_shards.at(shard_number.id - layout->num_data_shards).get(), bytes};
 }
 
+MachineLocation Recoverable::find_reconstruction_node(
+    ExtentId extent_number, ShardId shard_number,
+    const StorageConditions &conditions, MachineSelectionPolicy &selection) const
+{
+    read_available_shard(extent_number, shard_number);
+    std::vector<MachineLocation> candidates;
+    for (size_t id = 0; id < layout->num_data_shards + layout->num_parity_shards; ++id)
+    {
+        const auto location = conditions.get_shard_location({extent_number, ShardId{id}});
+        if (conditions.get_machine_status(location)) candidates.push_back(location);
+    }
+    const auto target = conditions.get_shard_location({extent_number, shard_number});
+    if (conditions.get_machine_status(target)) return target;
+    return select_machine(std::move(candidates), selection);
+}
+
 bool Recoverable::schedule_repair_request(
     ExtentId extent_number, const RepairRequest &request,
-    const StorageConditions &conditions, DeliveryScheduler &scheduler) const
+    const StorageConditions &conditions, DeliveryScheduler &scheduler,
+    MachineLocation reconstruction, MachineSelectionPolicy &selection) const
 {
-    assert(!request.shard_ids.empty() && !request.outputs.empty() && request.compute);
     std::vector<std::span<const uint8_t>> inputs;
+    std::vector<MachineLocation> sources;
     bool available = true;
-    size_t input_bytes = 0;
-    size_t output_bytes = 0;
     for (const auto source : request.shard_ids)
     {
         const auto data = read_available_shard(extent_number, source);
         const auto location = conditions.get_shard_location({extent_number, source});
-        assert(location.rack_id == request.rack_id);
+        if (location.rack_id != request.rack_id)
+            throw std::invalid_argument("Helper source is outside the request rack");
         available = conditions.get_machine_status(location) && available;
         inputs.emplace_back(reinterpret_cast<const uint8_t *>(data.data()), data.size());
-        input_bytes += data.size();
+        sources.push_back(location);
     }
-    for (const auto buffer : request.outputs)
-        output_bytes += buffer.size();
     if (!available)
         return false;
-    const auto delay = retrieval_delay(conditions, request.rack_id, input_bytes, output_bytes);
-    std::vector<std::span<const uint8_t>> outputs(request.outputs.begin(), request.outputs.end());
-    const auto compute_start = trace_repair_requests ? Clock::now() : Clock::time_point{};
-    request.compute(inputs, request.outputs);
-    const auto start = Clock::now();
-    scheduler.schedule_at(std::move(outputs), start + delay);
-    if (trace_repair_requests)
-        request_timings.push_back({
-            std::chrono::duration<double, std::milli>(start - compute_start).count(),
-            std::chrono::duration<double, std::milli>(delay).count(),
-            std::chrono::duration<double, std::milli>(start - repair_started).count(),
-            request.outputs.size()});
+    std::optional<MachineLocation> aggregation;
+    if (request.mode == RepairMode::aggregated)
+        aggregation = select_machine(sources, selection);
+    scheduler.schedule_rack_request(request, std::move(sources), std::move(inputs),
+                                    reconstruction, aggregation);
     return true;
 }
 
 std::span<const std::byte> Recoverable::read_shard(
     ExtentId extent_number, ShardId shard_number,
     const ErasureCode &code, const StorageConditions &conditions,
-    DeliveryScheduler &scheduler)
+    DeliveryScheduler &scheduler, NetworkConditions network,
+    MachineSelectionPolicy &selection)
 {
     const auto stored = read_available_shard(extent_number, shard_number);
+    const auto reconstruction = find_reconstruction_node(extent_number, shard_number, conditions, selection);
+    if (conditions.get_machine_status(conditions.get_shard_location({extent_number, shard_number})))
+        return stored;
     auto arrivals = std::make_shared<ShardQueue>();
     // A rejected start must not cancel an existing session. Once started,
     // always finalize delivery before destroying the local queue.
-    scheduler.start(arrivals);
+    scheduler.start(arrivals, std::move(network));
     try
     {
         const LocateShard locate_shard = [&](ShardId source)
             { return conditions.get_shard_location({extent_number, source}); };
         const ScheduleRackRequest schedule_rack_request = [&](const RepairRequest &request)
             { return schedule_repair_request(extent_number, request,
-                                              conditions, scheduler); };
+                                              conditions, scheduler, reconstruction, selection); };
         const auto is_shard_available = [&](ShardId source)
             { return conditions.get_machine_status(locate_shard(source)); };
-        std::span<const std::byte> result;
-        const auto location = locate_shard(shard_number);
-        if (!conditions.get_machine_status(location))
-        {
-            if (trace_repair_requests)
-            {
-                request_timings.clear();
-                request_timings.reserve(layout->num_data_shards + layout->num_parity_shards);
-                repair_started = Clock::now();
-            }
-            std::fill_n(output.get(), stored.size(), std::byte{0});
-            const auto status = code.repair(shard_number, arrivals,
-                                            {output.get(), stored.size()}, schedule_rack_request,
-                                            locate_shard, is_shard_available);
-            scheduler.cancel_and_wait();
-            if (status != decode_status::success)
-                throw std::runtime_error("Shard repair failed");
-            result = read_output();
-        }
-        else
-        {
-            scheduler.schedule({}, retrieval_delay(conditions, location.rack_id, stored.size(), stored.size()));
-            scheduler.finish_scheduling();
-            const auto received = arrivals->wait_pop();
-            scheduler.cancel_and_wait();
-            if (!received)
-                throw std::runtime_error("Shard delivery failed");
-            result = stored;
-        }
-        return result;
+        std::fill_n(output.get(), stored.size(), std::byte{0});
+        const auto status = code.repair(shard_number, arrivals,
+                                        {output.get(), stored.size()}, schedule_rack_request,
+                                        locate_shard, is_shard_available);
+        if (status != decode_status::success)
+            throw std::runtime_error("Shard repair failed");
+        scheduler.cancel_and_wait();
+        return read_output();
     }
     catch (...)
     {

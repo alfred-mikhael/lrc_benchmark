@@ -318,6 +318,59 @@ input/output transfer paths, callback failures, and buffer-safe cleanup.
 Acceptance: Recoverable uses the new lifecycle and selection interface. Real code
 implementations and their end-to-end tests are migrated in stage 6.
 
+Stage 5 implementation: `read_shard` now takes a `NetworkConditions` scenario
+and a `MachineSelectionPolicy` after the scheduler argument. Healthy reads
+validate placement and return stored bytes without starting a network session.
+Failed reads select a reconstruction endpoint, submit asynchronous requests,
+and finalize the scheduler before returning or rethrowing the original error.
+Input span lengths supply transfer byte counts to the scheduler; Recoverable
+does not calculate delays or execute computations itself.
+
+`src/machine_selection.h` provides a replaceable policy and a seeded
+`UniformMachineSelection` that owns its RNG. Candidate lists are sorted and
+deduplicated, and policy results are checked for eligibility. Both reconstruction
+and aggregation selection use this policy. The old `RequestTiming`,
+`request_timings`, and `trace_repair_requests` experiment has been removed;
+benchmark callers migrate in stage 7.
+
+The stage's controlled-code tests are independent of the real erasure-code
+implementations. Build the migrated suites with:
+
+```sh
+g++ -I. -std=c++23 -Wall -Wextra -O0 -g \
+    src/recoverable.cpp src/delivery_scheduler.cpp \
+    src/network_conditions/network_conditions.cpp \
+    src/network_conditions/background_load.cpp \
+    tests/test_recoverable.cpp tests/test_delivery_scheduler.cpp \
+    tests/test_repair_queue.cpp tests/test_shard_queue.cpp \
+    tests/test_network_conditions.cpp tests/test_background_load.cpp \
+    tests/test_identifiers.cpp \
+    tests/test_storage_conditions/test_storage_conditions.cpp \
+    tests/test_storage_conditions/test_availability.cpp \
+    -pthread -lgtest_main -lgtest -o /tmp/lrc-stage5-tests
+/tmp/lrc-stage5-tests
+```
+
+Validation: all 17 Recoverable/selection tests pass, including an AddressSanitizer
+and UndefinedBehaviorSanitizer run. Leak checking was disabled for that run
+because LeakSanitizer cannot operate under this environment's tracing setup.
+The combined binary passes 84 tests with these two existing tests excluded:
+
+```sh
+/tmp/lrc-stage5-tests --gtest_filter=-NetworkConditionsTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities
+```
+
+Those tests expect invalid capacities to throw, but `LinkCapacity::validate()`
+currently uses assertions. The unfiltered run aborts at the network test's first
+invalid capacity. This pre-existing validation mismatch is outside stage 5;
+neither the network implementation nor those tests was changed here.
+
+Outstanding callers: real code implementations and their tests still need the
+explicit request mode and asynchronous capture audit (stage 6). Benchmark code
+still uses the old `read_shard` signature, removed timing fields, and removed
+storage delay classes (stage 7). The full build remains intentionally incomplete
+at this migration boundary.
+
 ## Stage 6: Code implementations and their tests
 
 ### Changes

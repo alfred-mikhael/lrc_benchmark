@@ -4,8 +4,9 @@
 #include <vector>
 #include <span>
 #include <optional>
-#include <chrono>
 #include "src/codes/erasure_code.h"
+#include "machine_selection.h"
+#include "network_conditions/network_conditions.h"
 
 class StorageConditions;
 class DeliveryScheduler;
@@ -24,31 +25,19 @@ private:
     std::optional<layout_info> layout;
     std::vector<struct extent> extents;
     std::unique_ptr<std::byte[]> output;
-    std::chrono::steady_clock::time_point repair_started;
 
     // Returns a borrowed view into extent storage without initiating repair or
     // scheduling delivery. Requires an installed layout, valid indices, and
-    // availability already established by the caller. Delivery delays are
-    // handled separately so helper-shard retrievals can overlap.
+    // availability already established by the caller.
     std::span<const std::byte> read_available_shard(
         ExtentId extent_number, ShardId shard_number) const;
 
     bool schedule_repair_request(
         ExtentId extent_number, const RepairRequest &request,
-        const StorageConditions &conditions, DeliveryScheduler &scheduler) const;
+        const StorageConditions &conditions, DeliveryScheduler &scheduler,
+        MachineLocation reconstruction, MachineSelectionPolicy &selection) const;
 
 public:
-    // TEMPORARY: paired timing experiment; does not change scheduling.
-    struct RequestTiming
-    {
-        double computation_ms;
-        double transfer_ms;
-        double finished_ms;
-        size_t outputs;
-    };
-    bool trace_repair_requests = false;
-    mutable std::vector<RequestTiming> request_timings;
-
     Recoverable(const std::filesystem::path &path, size_t extent_size);
     Recoverable(size_t data_size, size_t extent_size);
 
@@ -73,11 +62,10 @@ public:
     // Reads a stored shard if its rack and machine are alive; otherwise lets the
     // code request rack-local aggregation and repair into output. Requests check
     // all sources before computation and never recursively repair helpers.
-    // Computation is synchronous; coefficients belong to its closure. Accepted
-    // output buffers are owned by the code and must remain valid and unchanged
-    // through delivery finalization, even when repair returns early or throws.
-    // Delay is calculated once per rack request using total input/output bytes.
-    // Simulated transfer starts after synchronous computation finishes.
+    // Computation runs asynchronously after input arrival. The code owns output
+    // buffers and keeps their allocations stable until this call finishes, even
+    // when repair returns early or throws. Only the computation may modify them
+    // before delivery; decoding consumes the delivered results.
     // Indices are zero-based: data first, then parity at num_data_shards.
     // Requires valid indices and locations, a layout compatible with code, and
     // valid parity for repairs. Conditions remain unchanged throughout the call.
@@ -87,10 +75,24 @@ public:
     // Calls sharing output or code workspace must not repair concurrently.
     // Requires an idle scheduler, used exclusively for this call. Delivery is
     // finalized before return or exception, so the scheduler can be reused.
+    // Network is a configured, idle scenario copied for this repair. Healthy
+    // reads return immediately without starting the scheduler or using network.
+    // Selection owns its RNG independently of network and availability sampling.
+    // Both reconstruction and aggregation use the supplied policy. Aggregation
+    // candidates are the request's distinct healthy helper machines.
     std::span<const std::byte> read_shard(
         ExtentId extent_number, ShardId shard_number,
         const ErasureCode &code, const StorageConditions &conditions,
-        DeliveryScheduler &scheduler);
+        DeliveryScheduler &scheduler, NetworkConditions network,
+        MachineSelectionPolicy &selection);
+
+    // Validates the target indices and placement of every shard in the extent.
+    // Healthy targets use their own machine without invoking the policy. Failed
+    // targets select among distinct healthy machines holding extent shards.
+    // Throws runtime_error if none exist; does not change placement or storage.
+    MachineLocation find_reconstruction_node(
+        ExtentId extent_number, ShardId shard_number,
+        const StorageConditions &conditions, MachineSelectionPolicy &selection) const;
     // Borrows the reusable output buffer; contents are meaningful after a
     // successful repair and may be overwritten by the next repair.
     std::span<const std::byte> read_output() const;
