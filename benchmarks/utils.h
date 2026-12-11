@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef BENCHMARK_REPETITIONS
-#define BENCHMARK_REPETITIONS 1000
+#define BENCHMARK_REPETITIONS 500
 #endif
 #ifndef BENCHMARK_DATA_SHARDS
 #define BENCHMARK_DATA_SHARDS 12
@@ -25,7 +25,7 @@
 #define BENCHMARK_MACHINE_SPEED 1.0
 #endif
 #ifndef BENCHMARK_RACK_SPEED
-#define BENCHMARK_RACK_SPEED 1.0
+#define BENCHMARK_RACK_SPEED 2.0
 #endif
 #ifndef BENCHMARK_BACKGROUND_MIN
 #define BENCHMARK_BACKGROUND_MIN 0.0
@@ -131,9 +131,7 @@ namespace benchmark
     inline void parse_simulation_option(Options &options, std::string_view flag, std::string_view value)
     {
         for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, double *>>{
-                 {"--machine-speed", &options.machine_speed}, {"--rack-speed", &options.rack_speed},
-                 {"--background-min", &options.background_min}, {"--background-max", &options.background_max},
-                 {"--node-failure", &options.node_failure}, {"--rack-failure", &options.rack_failure}})
+                 {"--machine-speed", &options.machine_speed}, {"--rack-speed", &options.rack_speed}, {"--background-min", &options.background_min}, {"--background-max", &options.background_max}, {"--node-failure", &options.node_failure}, {"--rack-failure", &options.rack_failure}})
             if (flag == name)
             {
                 *field = parse_number<double>(value);
@@ -142,13 +140,18 @@ namespace benchmark
                 return;
             }
         for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, uint64_t *>>{
-                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed},
-                 {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed},
-                 {"--data-seed", &options.data_seed}})
-            if (flag == name) { *field = parse_number<uint64_t>(value); return; }
-        if (flag == "--repetitions") options.repetitions = parse_positive_integer(value);
-        else if (flag == "--nodes-per-rack") options.nodes_per_rack = parse_positive_integer(value);
-        else throw std::invalid_argument("Unknown benchmark option");
+                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed}, {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed}, {"--data-seed", &options.data_seed}})
+            if (flag == name)
+            {
+                *field = parse_number<uint64_t>(value);
+                return;
+            }
+        if (flag == "--repetitions")
+            options.repetitions = parse_positive_integer(value);
+        else if (flag == "--nodes-per-rack")
+            options.nodes_per_rack = parse_positive_integer(value);
+        else
+            throw std::invalid_argument("Unknown benchmark option");
     }
 
     inline void validate_simulation_options(Options &options)
@@ -239,7 +242,7 @@ namespace benchmark
             return std::make_unique<ReplicaCode>(options.thread_count, options.parity_count + 1);
         if (options.code == "cauchy")
             return std::make_unique<CauchyReedSolomonCode>(options.data_count, options.parity_count,
-                8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
+                                                           8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
         return std::make_unique<ReedSolomonCode>(options.data_count, options.parity_count, options.thread_count);
     }
 
@@ -314,7 +317,7 @@ namespace benchmark
     }
 
     inline StorageConditions make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK,
-                                              uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED)
+                                             uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED)
     {
         if (machines == 0 || nodes_per_rack == 0)
             throw std::invalid_argument("Machine count and nodes per rack must be positive");
@@ -344,9 +347,9 @@ namespace benchmark
     }
 
     inline ShardId choose_offline_target(StorageConditions &conditions,
-                                        size_t data_count, double p,
-                                        std::mt19937_64 &generator, size_t &time_steps,
-                                        double rack_failure_probability = BENCHMARK_RACK_FAILURE_PROBABILITY)
+                                         size_t data_count, double p,
+                                         std::mt19937_64 &generator, size_t &time_steps,
+                                         double rack_failure_probability = BENCHMARK_RACK_FAILURE_PROBABILITY)
     {
         for (size_t attempt = 0; attempt < 10000; ++attempt)
         {

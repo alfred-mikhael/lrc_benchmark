@@ -50,9 +50,11 @@ DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count)
     repair_workers_.reserve(repair_worker_count);
     try
     {
-        network_worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+        network_worker_ = std::jthread([this](std::stop_token stop)
+                                       { run(stop); });
         for (size_t i = 0; i < repair_worker_count; ++i)
-            repair_workers_.emplace_back([this](std::stop_token stop) { run_repairs(stop); });
+            repair_workers_.emplace_back([this](std::stop_token stop)
+                                         { run_repairs(stop); });
     }
     catch (...)
     {
