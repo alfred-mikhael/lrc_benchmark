@@ -1,4 +1,5 @@
 #include "delivery_scheduler.h"
+#include "logging.h"
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -102,6 +103,8 @@ void DeliveryScheduler::start(std::shared_ptr<ShardQueue> arrivals, NetworkCondi
     cancelled_ = false;
     error_ = nullptr;
     state_ = State::accepting;
+    EC_LOG("DEBUG", "event=session_start scheduler=" << this << " network=" << &*network_
+        << " queue=" << arrivals_.get() << " workers=" << repair_workers_.size());
     changed_.notify_all();
 }
 
@@ -116,6 +119,20 @@ void DeliveryScheduler::schedule_rack_request(RepairRequest request,
         throw std::logic_error("Session is not accepting submissions");
     auto operation = std::make_shared<Operation>(Operation{next_operation_id_++,
                                                            std::move(request), std::move(sources), std::move(inputs), reconstruction, aggregation});
+
+    EC_LOG("DEBUG", "event=request operation=" << operation->id
+        << " mode=" << static_cast<int>(operation->request.mode)
+        << " rack=" << operation->request.rack_id.id
+        << " reconstruction=" << reconstruction.rack_id.id << ':' << reconstruction.machine_id.id
+        << " outputs=" << operation->request.outputs.size());
+    if (aggregation)
+        EC_LOG("DEBUG", "event=aggregation operation=" << operation->id << " machine="
+            << aggregation->rack_id.id << ':' << aggregation->machine_id.id);
+    for (size_t i = 0; i < operation->inputs.size(); ++i)
+        EC_LOG("DEBUG", "event=helper operation=" << operation->id << " index=" << i
+            << " shard=" << operation->request.shard_ids[i].id << " machine="
+            << operation->sources[i].rack_id.id << ':' << operation->sources[i].machine_id.id
+            << " bytes=" << operation->inputs[i].size());
     submissions_.push_back(std::move(operation));
     changed_.notify_all();
 }
@@ -123,6 +140,8 @@ void DeliveryScheduler::schedule_rack_request(RepairRequest request,
 void DeliveryScheduler::finish_scheduling()
 {
     std::lock_guard guard(mutex_);
+
+    EC_LOG("DEBUG", "event=scheduling_finished scheduler=" << this);
     if (state_ == State::idle)
         throw std::logic_error("No active session");
     if (state_ == State::accepting)
@@ -157,6 +176,8 @@ void DeliveryScheduler::cancel_and_wait()
         if (state_ == State::idle)
             return;
         cancelled_ = true;
+
+        EC_LOG("DEBUG", "event=cancel scheduler=" << this);
         changed_.notify_all();
     }
     wait();
@@ -164,6 +185,8 @@ void DeliveryScheduler::cancel_and_wait()
 
 void DeliveryScheduler::record_failure(std::exception_ptr failure)
 {
+    EC_LOG("ERROR", "event=scheduler_failure scheduler=" << this
+        << " error=" << ec::logging::exception_message(failure));
     if (!error_)
         error_ = failure;
     cancelled_ = true;
@@ -181,6 +204,7 @@ void DeliveryScheduler::start_inputs(const std::shared_ptr<Operation> &operation
     {
         auto flow = network_->initiate_transfer(operation->sources[i], destination, operation->inputs[i].size());
         transfers_.emplace(flow, Transfer{operation, false});
+        EC_LOG("DEBUG", "event=input_transfer operation=" << operation->id << " flow=" << flow.value << " index=" << i);
     }
     if (operation->inputs_pending == 0)
         queue_computation(operation);
@@ -194,6 +218,7 @@ void DeliveryScheduler::queue_computation(const std::shared_ptr<Operation> &oper
         return;
     }
     operation->phase = Phase::computation;
+    EC_LOG("DEBUG", "event=computation_queued operation=" << operation->id);
     RepairJob job{operation->id, operation->inputs, operation->request.outputs, operation->request.compute,
                   [this, operation](std::exception_ptr error)
                   {
@@ -216,6 +241,8 @@ void DeliveryScheduler::drain_transfers()
     for (auto id : network_->get_completed_flows())
     {
         auto transfer = transfers_.at(id);
+        EC_LOG("DEBUG", "event=transfer_received flow=" << id.value
+            << " operation=" << transfer.operation->id << " output=" << transfer.output);
         transfers_.erase(id);
         if (transfer.output)
             publish(transfer.operation);
@@ -237,6 +264,7 @@ void DeliveryScheduler::finish_computation(const std::shared_ptr<Operation> &ope
     auto flow = network_->initiate_transfer(*operation->aggregation, operation->reconstruction,
                                             output_size(operation->request));
     transfers_.emplace(flow, Transfer{operation, true});
+    EC_LOG("DEBUG", "event=output_transfer operation=" << operation->id << " flow=" << flow.value);
 }
 
 void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
@@ -247,6 +275,11 @@ void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
     else
         for (auto output : operation->request.outputs)
             outputs.push_back(output);
+    EC_LOG("DEBUG", "event=publish operation=" << operation->id << " queue=" << arrivals_.get()
+        << " buffers=" << outputs.size());
+    for (size_t i = 0; i < outputs.size(); ++i)
+        EC_LOG("DEBUG", "event=published_buffer operation=" << operation->id << " index=" << i
+            << " buffer=" << static_cast<const void *>(outputs[i].data()) << " bytes=" << outputs[i].size());
     arrivals_->push(std::move(outputs));
     operation->phase = Phase::delivered;
 }
@@ -270,6 +303,8 @@ void DeliveryScheduler::process_session()
 
 void DeliveryScheduler::discard_pending()
 {
+    EC_LOG("DEBUG", "event=discard_pending submissions=" << submissions_.size()
+        << " transfers=" << transfers_.size() << " queued=" << queued_jobs_ << " running=" << running_jobs_);
     submissions_.clear();
     transfers_.clear();
     operations_.clear();
@@ -285,6 +320,7 @@ void DeliveryScheduler::discard_pending()
 
 void DeliveryScheduler::complete_session()
 {
+    EC_LOG("DEBUG", "event=session_complete scheduler=" << this << " cancelled=" << cancelled_ << " failed=" << bool(error_));
     repairs_->close();
     arrivals_->close();
     state_ = State::completed;
@@ -300,6 +336,7 @@ void DeliveryScheduler::run(std::stop_token stop)
                       { return stop.stop_requested() || state_ == State::accepting || state_ == State::draining; });
         if (stop.stop_requested())
             break;
+
         try
         {
             if (cancelled_)
@@ -342,16 +379,20 @@ void DeliveryScheduler::run_repairs(std::stop_token stop)
         auto job = repairs_->wait_pop(); // queued_jobs_ is positive, so this cannot wait for data.
         --queued_jobs_;
         ++running_jobs_;
+
         guard.unlock();
         std::exception_ptr error;
         try
         {
+            EC_LOG("DEBUG", "event=computation_start operation=" << job->operation_id);
             job->compute(job->inputs, job->outputs);
         }
         catch (...)
         {
             error = std::current_exception();
         }
+        EC_LOG("DEBUG", "event=computation_finished operation=" << job->operation_id
+            << " error=" << ec::logging::exception_message(error));
         try
         {
             job->on_complete(error);
@@ -361,6 +402,7 @@ void DeliveryScheduler::run_repairs(std::stop_token stop)
             if (!error)
                 error = std::current_exception();
         }
+        EC_LOG("DEBUG", "event=computation_end operation=" << job->operation_id << " failed=" << bool(error));
         job.reset(); // Destroy callback captures before allowing wait/cancel_and_wait to return.
         guard.lock();
         if (error)

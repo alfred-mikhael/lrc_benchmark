@@ -1,5 +1,6 @@
 #include "network_conditions.h"
 #include "background_load.h"
+#include "src/logging.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -40,6 +41,8 @@ void NetworkConditions::add_rack(RackId rack_id, LinkCapacity link)
     if (racks_.contains(rack_id))
         throw std::invalid_argument("Duplicate rack");
     racks_.emplace(rack_id, add_link(link));
+    EC_LOG("DEBUG", "event=rack_added network=" << this << " rack=" << rack_id.id
+        << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
 }
 
 void NetworkConditions::add_machine(MachineLocation location, LinkCapacity link)
@@ -50,6 +53,8 @@ void NetworkConditions::add_machine(MachineLocation location, LinkCapacity link)
     if (machines_.contains(location))
         throw std::invalid_argument("Duplicate machine");
     machines_.emplace(location, add_link(link));
+    EC_LOG("DEBUG", "event=machine_added network=" << this << " machine=" << location.rack_id.id << ':' << location.machine_id.id
+        << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
 }
 
 std::vector<NetworkConditions::LinkDirection> NetworkConditions::route(MachineLocation src, MachineLocation dest)
@@ -81,6 +86,22 @@ FlowId NetworkConditions::initiate_transfer(MachineLocation src, MachineLocation
     if (next_flow_id_ == std::numeric_limits<uint64_t>::max())
         throw std::overflow_error("Flow IDs exhausted");
     const FlowId id{next_flow_id_++};
+    EC_LOG("DEBUG", "event=transfer_start network=" << this << " flow=" << id.value
+        << " sim_ticks=" << now_.time_since_epoch().count() << " clock_period=" << Clock::period::num << '/' << Clock::period::den
+        << " source=" << src.rack_id.id << ':' << src.machine_id.id
+        << " destination=" << dest.rack_id.id << ':' << dest.machine_id.id << " bytes=" << byte_size
+        << " immediate=" << (src == dest || byte_size == 0));
+#ifndef NDEBUG
+    // Capture the effective scenario on each submission, including copied or
+    // resampled networks whose configuration logs belong to another object.
+    for (const auto &[rack, link] : racks_)
+        EC_LOG("DEBUG", "event=rack_capacity network=" << this << " flow=" << id.value << " rack=" << rack.id
+            << " outgoing_kb_us=" << link.available_capacity.outgoing_capacity << " incoming_kb_us=" << link.available_capacity.incoming_capacity);
+    for (const auto &[machine, link] : machines_)
+        EC_LOG("DEBUG", "event=machine_capacity network=" << this << " flow=" << id.value
+            << " machine=" << machine.rack_id.id << ':' << machine.machine_id.id
+            << " outgoing_kb_us=" << link.available_capacity.outgoing_capacity << " incoming_kb_us=" << link.available_capacity.incoming_capacity);
+#endif
     configuration_locked_ = true;
     if (src == dest || byte_size == 0)
         completed_.push_back(id);
@@ -110,6 +131,8 @@ void NetworkConditions::sample_background_load(BackgroundLoad &bg_load)
         auto &link = *links[i];
         link.available_capacity.outgoing_capacity = link.capacity.outgoing_capacity * (1 - reservations[i].outgoing);
         link.available_capacity.incoming_capacity = link.capacity.incoming_capacity * (1 - reservations[i].incoming);
+        EC_LOG("DEBUG", "event=background_sample network=" << this << " link_index=" << i
+            << " outgoing_fraction=" << reservations[i].outgoing << " incoming_fraction=" << reservations[i].incoming);
     }
     configuration_locked_ = true;
 }
@@ -187,6 +210,11 @@ void NetworkConditions::allocate_rates()
     // long double; the map key here is the pointer to the destination field.
     for (auto &[usage, allocation] : allocations)
         *usage = static_cast<double>(allocation.usage);
+#ifndef NDEBUG
+    for (const auto &flow : flows_)
+        EC_LOG("DEBUG", "event=flow_rate network=" << this << " flow=" << flow.id.value
+            << " remaining_bytes=" << flow.remaining_bytes << " rate_kb_us=" << flow.rate);
+#endif
 }
 
 long double NetworkConditions::next_completion_delay() const
@@ -224,6 +252,7 @@ void NetworkConditions::complete_next_flows(long double delay_us)
         if (tied(flow.remaining_bytes / bytes_per_microsecond(flow.rate), delay_us))
         {
             completed_.push_back(flow.id);
+            EC_LOG("DEBUG", "event=flow_complete network=" << this << " flow=" << flow.id.value << " step_delay_us=" << delay_us);
             return true;
         }
         flow.remaining_bytes = std::max(0.L, flow.remaining_bytes - bytes_per_microsecond(flow.rate) * delay_us);
@@ -235,6 +264,8 @@ void NetworkConditions::advance_to(TimePoint time)
 {
     if (time < now_)
         throw std::invalid_argument("Network time must be monotonic");
+    EC_LOG("DEBUG", "event=advance network=" << this << " from_ticks=" << now_.time_since_epoch().count()
+        << " to_ticks=" << time.time_since_epoch().count());
     long double elapsed_us = Microseconds(time - now_).count();
     while (!flows_.empty())
     {

@@ -1,3 +1,4 @@
+#include "src/logging.h"
 #include "replica_code.h"
 #include <algorithm>
 #include <cassert>
@@ -45,6 +46,13 @@ decode_status ReplicaCode::decode(
     ShardId target_shard, std::span<const shard> received_data,
     std::span<const shard> received_parity, std::span<std::byte> output) const
 {
+    EC_LOG("DEBUG", "event=decode_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
+#ifndef NDEBUG
+    for (const auto &input : received_data)
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.data.size());
+    for (const auto &input : received_parity)
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.data.size());
+#endif
     if (target_shard.id >= num_replicas || received_data.size() + received_parity.size() == 0)
         return decode_status::failure;
     std::vector<bool> seen(num_replicas, false);
@@ -73,6 +81,7 @@ decode_status ReplicaCode::repair(
     LocateShard locate_shard,
     std::function<bool(ShardId)> is_shard_available) const
 {
+    EC_LOG("DEBUG", "event=repair_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
     if (target_shard.id >= num_replicas)
         return decode_status::failure;
     repair_buffer = std::make_unique<uint8_t[]>(output.size());
@@ -90,6 +99,8 @@ decode_status ReplicaCode::repair(
         const auto received = arrivals->wait_pop();
         if (!received)
             return decode_status::failure;
+        EC_LOG("DEBUG", "event=consume_replica queue=" << arrivals.get() << " shard=" << source
+            << " buffer=" << static_cast<const void *>(received->front().data()) << " bytes=" << received->front().size());
         const auto bytes = std::as_bytes(received->front());
         std::ranges::copy(bytes, output.begin());
         return decode_status::success;

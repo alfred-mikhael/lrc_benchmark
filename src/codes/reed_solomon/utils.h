@@ -1,4 +1,5 @@
 #pragma once
+#include "src/logging.h"
 #include <vector>
 #include <span>
 #include <algorithm>
@@ -67,6 +68,8 @@ inline decode_status receive_shards(
         for (const auto buffer : *batch)
         {
             const shard source{shard_ids.at(buffer.data()), std::as_bytes(buffer)};
+            EC_LOG("DEBUG", "event=consume_shard queue=" << &arrivals << " shard=" << source.shard_id.id
+                << " buffer=" << static_cast<const void *>(buffer.data()) << " bytes=" << buffer.size());
             if (source.shard_id.id >= num_data_shards)
                 received_parity.push_back(source);
             else
@@ -230,6 +233,8 @@ decode_status repair_from_racks(
         const auto batch = arrivals.wait_pop();
         if (!batch)
             return decode_status::failure;
+        EC_LOG("DEBUG", "event=consume_aggregate queue=" << &arrivals << " index=" << received
+            << " buffer=" << static_cast<const void *>(batch->front().data()) << " bytes=" << batch->front().size());
         xor_avx2(destination, batch->front());
     }
     return decode_status::success;

@@ -1,6 +1,7 @@
 #include "./recoverable.h"
 #include "./delivery_scheduler.h"
 #include "storage_conditions.h"
+#include "logging.h"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -198,6 +199,9 @@ bool Recoverable::schedule_repair_request(
         if (location.rack_id != request.rack_id)
             throw std::invalid_argument("Helper source is outside the request rack");
         available = conditions.get_machine_status(location) && available;
+        EC_LOG("DEBUG", "event=helper_checked extent=" << extent_number.id << " shard=" << source.id
+            << " machine=" << location.rack_id.id << ':' << location.machine_id.id
+            << " available=" << conditions.get_machine_status(location));
         inputs.emplace_back(reinterpret_cast<const uint8_t *>(data.data()), data.size());
         sources.push_back(location);
     }
@@ -217,10 +221,18 @@ std::span<const std::byte> Recoverable::read_shard(
     DeliveryScheduler &scheduler, NetworkConditions network,
     MachineSelectionPolicy &selection)
 {
+    EC_LOG("DEBUG", "event=read_start recoverable=" << this << " scheduler=" << &scheduler
+        << " extent=" << extent_number.id << " target=" << shard_number.id);
     const auto stored = read_available_shard(extent_number, shard_number);
     const auto reconstruction = find_reconstruction_node(extent_number, shard_number, conditions, selection);
     if (conditions.get_machine_status(conditions.get_shard_location({extent_number, shard_number})))
+    {
+        EC_LOG("DEBUG", "event=healthy_read bytes=" << stored.size());
         return stored;
+    }
+    EC_LOG("DEBUG", "event=repair_start reconstruction=" << reconstruction.rack_id.id << ':' << reconstruction.machine_id.id
+        << " bytes=" << stored.size() << " data_shards=" << layout->num_data_shards
+        << " parity_shards=" << layout->num_parity_shards << " pad_to=" << layout->pad_to);
     auto arrivals = std::make_shared<ShardQueue>();
     // A rejected start must not cancel an existing session. Once started,
     // always finalize delivery before destroying the local queue.
@@ -233,7 +245,13 @@ std::span<const std::byte> Recoverable::read_shard(
             { return schedule_repair_request(extent_number, request,
                                               conditions, scheduler, reconstruction, selection); };
         const auto is_shard_available = [&](ShardId source)
-            { return conditions.get_machine_status(locate_shard(source)); };
+            {
+                const auto location = locate_shard(source);
+                const bool available = conditions.get_machine_status(location);
+                EC_LOG("DEBUG", "event=availability shard=" << source.id << " machine="
+                    << location.rack_id.id << ':' << location.machine_id.id << " available=" << available);
+                return available;
+            };
         std::fill_n(output.get(), stored.size(), std::byte{0});
         const auto status = code.repair(shard_number, arrivals,
                                         {output.get(), stored.size()}, schedule_rack_request,
@@ -241,10 +259,13 @@ std::span<const std::byte> Recoverable::read_shard(
         if (status != decode_status::success)
             throw std::runtime_error("Shard repair failed");
         scheduler.cancel_and_wait();
+        EC_LOG("DEBUG", "event=repair_success extent=" << extent_number.id << " target=" << shard_number.id);
         return read_output();
     }
     catch (...)
     {
+        EC_LOG("ERROR", "event=repair_exception extent=" << extent_number.id << " target=" << shard_number.id
+            << " error=" << ec::logging::exception_message(std::current_exception()));
         try
         {
             scheduler.cancel_and_wait();

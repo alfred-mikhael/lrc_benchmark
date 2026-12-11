@@ -1,3 +1,4 @@
+#include "src/logging.h"
 #include "cauchy_rs.h"
 #include "utils.h"
 #include "src/algebra/bitwise.h"
@@ -214,6 +215,13 @@ decode_status CauchyReedSolomonCode::decode(
     std::span<const shard> received_parity,
     std::span<std::byte> output) const
 {
+    EC_LOG("DEBUG", "event=decode_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
+#ifndef NDEBUG
+    for (const auto &input : received_data)
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.data.size());
+    for (const auto &input : received_parity)
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.data.size());
+#endif
     if (validate_decode_inputs(target_shard, received_data, received_parity,
                                output.size(), get_layout_info()) == decode_status::failure)
         return decode_status::failure;
@@ -269,6 +277,7 @@ decode_status CauchyReedSolomonCode::repair(
     LocateShard locate_shard,
     std::function<bool(ShardId)> is_shard_available) const
 {
+    EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
     auto requests = select_repair_requests(target_shard, size_t{k} + r,
         size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
     if (validate_repair_inputs(target_shard, output.size(), get_layout_info(), requests) == decode_status::failure)
