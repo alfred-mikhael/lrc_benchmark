@@ -173,12 +173,47 @@ public:
         return {data.get() + row * column_count, column_count};
     }
 
+    /// Reduce the first pivot_columns columns in place to identity, with zero
+    /// rows below it. Apply the same row operations to all remaining columns,
+    /// allowing callers to carry an augmented right-hand side or identity matrix.
+    /// Returns false if a pivot is missing; this matrix is then partially reduced.
+    /// Requires pivot_columns <= num_rows() and pivot_columns <= num_cols().
+    [[nodiscard]] bool row_reduce(size_t pivot_columns)
+    {
+        assert(pivot_columns <= row_count);
+        assert(pivot_columns <= column_count);
+        for (size_t col = 0; col < pivot_columns; ++col)
+        {
+            size_t pivot = col;
+            while (pivot < row_count && (*this)(pivot, col) == 0)
+                ++pivot;
+            if (pivot == row_count)
+                return false;
+            for (size_t j = 0; j < column_count; ++j)
+                std::swap((*this)(col, j), (*this)(pivot, j));
+            const auto scale = GF256::inv((*this)(col, col));
+            for (size_t j = 0; j < column_count; ++j)
+                (*this)(col, j) = GF256::mult((*this)(col, j), scale);
+            for (size_t row = 0; row < row_count; ++row)
+            {
+                if (row == col)
+                    continue;
+                const auto factor = (*this)(row, col);
+                if (factor == 0)
+                    continue;
+                for (size_t j = 0; j < column_count; ++j)
+                    (*this)(row, j) ^= GF256::mult(factor, (*this)(col, j));
+            }
+        }
+        return true;
+    }
+
     // assumes that the matrix is invertible.
     MatrixGF256 inv() const
     {
         assert(row_count == column_count);
-        // copy data into `work`
-        MatrixGF256 work(column_count);
+        // Reduce [this | identity] to [identity | inverse].
+        MatrixGF256 work(row_count, 2 * column_count);
         for (size_t i = 0; i < column_count; i++)
         {
             for (size_t j = 0; j < row_count; j++)
@@ -186,48 +221,16 @@ public:
                 work(i, j) = (*this)(i, j);
             }
         }
-        auto ret = MatrixGF256(row_count);
-        // init `ret` to identity
         for (size_t i = 0; i < row_count; i++)
         {
-            ret(i, i) = 1;
+            work(i, column_count + i) = 1;
         }
-
-        for (size_t col = 0; col < row_count; col++)
-        {
-            // find pivot
-            size_t pivot_row = col;
-            while (work(pivot_row, col) == 0)
-            {
-                pivot_row++;
-                assert(pivot_row < num_rows());
-            }
-            // swap rows
-            for (size_t i = 0; i < column_count; i++)
-            {
-                std::swap(work(pivot_row, i), work(col, i));
-                std::swap(ret(pivot_row, i), ret(col, i));
-            }
-            // normalize pivot
-            auto factor = GF256::inv(work(col, col));
-            for (size_t i = 0; i < column_count; i++)
-            {
-                work(col, i) = GF256::mult(work(col, i), factor);
-                ret(col, i) = GF256::mult(ret(col, i), factor);
-            }
-            // use pivot to eliminate the column in every row
-            for (size_t row = 0; row < row_count; row++)
-            {
-                factor = work(row, col);
-                if (row == col || factor == 0)
-                    continue;
-                for (size_t i = 0; i < column_count; i++)
-                {
-                    work(row, i) ^= GF256::mult(factor, work(col, i));
-                    ret(row, i) ^= GF256::mult(factor, ret(col, i));
-                }
-            }
-        }
+        [[maybe_unused]] const bool reduced = work.row_reduce(column_count);
+        assert(reduced && "Expected pivot_row < num_rows() for an invertible matrix");
+        MatrixGF256 ret(row_count);
+        for (size_t i = 0; i < row_count; ++i)
+            for (size_t j = 0; j < column_count; ++j)
+                ret(i, j) = work(i, column_count + j);
         return ret;
     }
 };
