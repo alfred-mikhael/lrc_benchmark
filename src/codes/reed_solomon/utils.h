@@ -86,7 +86,7 @@ inline decode_status receive_shards(
 // Output views and computation are filled by the code after selection.
 inline std::vector<RepairRequest> select_repair_requests(
     ShardId target_shard, size_t total_shards, size_t helper_count,
-    const LocateShard &locate_shard, const std::function<bool(ShardId)> &is_shard_available)
+    const ShardLocator &locate_shard, const std::function<bool(ShardId)> &is_shard_available)
 {
     std::map<RackId, std::vector<ShardId>> racks;
     for (size_t source = 0; source < total_shards; ++source)
@@ -177,7 +177,7 @@ std::vector<uint8_t> reconstruction_coefficients(
 inline decode_status repair_from_shards(
     const ErasureCode &code, std::vector<std::unique_ptr<uint8_t[]>> &repair_buffers,
     ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-    std::span<std::byte> output, const ScheduleRackRequest &schedule)
+    std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
     std::unordered_map<const uint8_t *, ShardId> shard_ids;
     for (auto &request : requests)
@@ -211,7 +211,7 @@ decode_status repair_from_racks(
     const Encoding &encoding,
     const std::function<RepairComputation(std::vector<uint8_t>)> &make_computation,
     ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
-    std::span<std::byte> output, const ScheduleRackRequest &schedule)
+    std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
     const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
     size_t offset = 0;

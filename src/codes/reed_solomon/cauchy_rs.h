@@ -64,7 +64,7 @@ public:
         ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,
         std::span<std::byte> output,
-        ScheduleRackRequest schedule_rack_request,
-        LocateShard locate_shard,
+        RackRequestScheduler schedule_rack_request,
+        ShardLocator locate_shard,
         std::function<bool(ShardId)> is_shard_available) const override;
 };

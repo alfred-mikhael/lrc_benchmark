@@ -20,7 +20,7 @@ class ControlledCode : public ErasureCode
 public:
     mutable std::vector<std::unique_ptr<uint8_t[]>> buffers;
     std::function<decode_status(std::shared_ptr<ShardQueue>, std::span<std::byte>,
-                               ScheduleRackRequest)> on_repair;
+                               RackRequestScheduler)> on_repair;
 
     size_t num_data_shards() const noexcept override { return 1; }
     size_t num_local_shards() const noexcept override { return 3; }
@@ -34,8 +34,8 @@ public:
     decode_status decode(ShardId, std::span<const shard>, std::span<const shard>,
                          std::span<std::byte>) const override { return decode_status::failure; }
     decode_status repair(ShardId, std::shared_ptr<ShardQueue> arrivals,
-                         std::span<std::byte> output, ScheduleRackRequest schedule,
-                         LocateShard, std::function<bool(ShardId)>) const override
+                         std::span<std::byte> output, RackRequestScheduler schedule,
+                         ShardLocator, std::function<bool(ShardId)>) const override
     {
         return on_repair(arrivals, output, schedule);
     }

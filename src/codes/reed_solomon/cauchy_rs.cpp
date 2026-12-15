@@ -273,8 +273,8 @@ decode_status CauchyReedSolomonCode::repair(
     ShardId target_shard,
     std::shared_ptr<ShardQueue> arrivals,
     span<std::byte> output,
-    ScheduleRackRequest schedule_rack_request,
-    LocateShard locate_shard,
+    RackRequestScheduler schedule_rack_request,
+    ShardLocator locate_shard,
     std::function<bool(ShardId)> is_shard_available) const
 {
     EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());

@@ -45,5 +45,5 @@ struct RepairRequest
 // scheduled. True means accepted, not finished: the scheduler copies the request
 // and later performs its computation. wait()/cancel_and_wait() report execution
 // errors after cleanup; validation or submission errors may throw immediately.
-using ScheduleRackRequest = std::function<bool(const RepairRequest &)>;
-using LocateShard = std::function<MachineLocation(ShardId)>;
+using RackRequestScheduler = std::function<bool(const RepairRequest &)>;
+using ShardLocator = std::function<MachineLocation(ShardId)>;

@@ -239,9 +239,9 @@ std::span<const std::byte> Recoverable::read_shard(
     scheduler.start(arrivals, std::move(network));
     try
     {
-        const LocateShard locate_shard = [&](ShardId source)
+        const ShardLocator locate_shard = [&](ShardId source)
             { return conditions.get_shard_location({extent_number, source}); };
-        const ScheduleRackRequest schedule_rack_request = [&](const RepairRequest &request)
+        const RackRequestScheduler schedule_rack_request = [&](const RepairRequest &request)
             { return schedule_repair_request(extent_number, request,
                                               conditions, scheduler, reconstruction, selection); };
         const auto is_shard_available = [&](ShardId source)
