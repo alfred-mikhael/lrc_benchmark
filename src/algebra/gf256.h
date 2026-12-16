@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,8 @@
 
 class GF256
 {
+    static constexpr size_t DEFAULT_BLOCK_SIZE = 16 * 1024;
+
     // GF(256): polynomial 0x11D, primitive element 0x02.
     inline static const __m256i fma_mask = _mm256_set1_epi8(0x0F);
     // Repeat the 255-element cycle to avoid modulo in multiplication and division.
@@ -879,6 +882,48 @@ public:
         lo = _mm256_xor_si256(lo, hi);
         a = _mm256_xor_si256(a, lo);
     }
+
+    // Accumulates the GF256 weighted sum into out; initialize out to zero for
+    // just the sum. Each input must match out.size(), with one coefficient per
+    // input. num_threads and block_size (in bytes) must both be positive.
+    static inline constexpr void fma_avx2(std::span<uint8_t> out,
+                                          std::span<const std::span<const uint8_t>> in,
+                                          std::span<const uint8_t> coeff, uint16_t num_threads = 1,
+                                          size_t block_size = DEFAULT_BLOCK_SIZE)
+    {
+        assert(in.size() == coeff.size());
+        assert(num_threads > 0);
+        assert(block_size > 0);
+        assert(([&]
+                {
+            for (const auto input : in)
+                if (input.size() != out.size())
+                    return false;
+            return true; }()));
+        const size_t num_blocks = out.size() / block_size + (out.size() % block_size != 0);
+#pragma omp parallel for num_threads(num_threads)
+        for (size_t block = 0; block < num_blocks; ++block)
+        {
+            const size_t begin = block * block_size;
+            const size_t end = begin + std::min(block_size, out.size() - begin);
+            for (size_t j = 0; j < in.size(); ++j)
+            {
+                const auto lo = lo_nib(coeff[j]);
+                const auto hi = hi_nib(coeff[j]);
+                size_t i = begin;
+                for (; end - i >= 32; i += 32)
+                {
+                    auto value = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(out.data() + i));
+                    const auto input = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in[j].data() + i));
+                    fma_avx2(value, input, lo, hi);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out.data() + i), value);
+                }
+                for (; i < end; ++i)
+                    out[i] ^= mult(in[j][i], coeff[j]);
+            }
+        }
+    }
+
     static inline constexpr uint8_t reduce16(uint16_t poly)
     {
         for (int bit = 15; bit >= 8; --bit)

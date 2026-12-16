@@ -132,6 +132,67 @@ TEST(GF256Test, InverseOfOneIsOne)
     EXPECT_EQ(GF256::inv(1), 1);
 }
 
+TEST(GF256Test, WeightedSumAccumulatesUnalignedOutputAndMatchesPolynomialReference)
+{
+    std::array<uint8_t, 260> first{}, second{}, output{};
+    for (size_t i = 0; i < first.size(); ++i)
+    {
+        first[i] = static_cast<uint8_t>(i);
+        second[i] = static_cast<uint8_t>(i * 71 + 19);
+    }
+    for (size_t length : {0, 1, 31, 32, 33, 63, 64, 65, 257})
+        for (unsigned factor = 0; factor < 256; ++factor)
+        {
+            output.fill(0xa5);
+            const std::array<std::span<const uint8_t>, 3> inputs{
+                std::span(first).subspan(1, length), std::span(second).subspan(1, length),
+                std::span(first).subspan(1, length)};
+            const std::array<uint8_t, 3> coefficients{static_cast<uint8_t>(factor), 1, 0};
+            GF256::fma_avx2(std::span(output).subspan(1, length), inputs, coefficients);
+            for (size_t i = 0; i < length; ++i)
+                ASSERT_EQ(output[i + 1], 0xa5 ^ polynomial_product(first[i + 1], factor) ^ second[i + 1]);
+            EXPECT_EQ(output.front(), 0xa5);
+            EXPECT_EQ(output[length + 1], 0xa5);
+        }
+}
+
+TEST(GF256Test, WeightedSumWithNoInputsOrZeroCoefficientsPreservesOutput)
+{
+    std::array<uint8_t, 65> input{}, output{};
+    input.fill(99);
+    const std::array<std::span<const uint8_t>, 1> inputs{input};
+    const std::array<uint8_t, 1> coefficients{0};
+    output.fill(42);
+    GF256::fma_avx2(output, inputs, coefficients);
+    for (auto value : output) EXPECT_EQ(value, 42);
+    output.fill(42);
+    GF256::fma_avx2(output, {}, {});
+    for (auto value : output) EXPECT_EQ(value, 42);
+}
+
+TEST(GF256Test, WeightedSumWithTwoThreadsMatchesPolynomialReference)
+{
+    std::array<uint8_t, 32771> input{}, output{};
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<uint8_t>(i);
+    const std::array<std::span<const uint8_t>, 1> inputs{input};
+    const std::array<uint8_t, 1> coefficients{73};
+    GF256::fma_avx2(output, inputs, coefficients, 2);
+    for (size_t i = 0; i < output.size(); ++i)
+        ASSERT_EQ(output[i], polynomial_product(input[i], 73));
+}
+
+#ifndef NDEBUG
+TEST(GF256Test, WeightedSumRejectsMismatchedDimensions)
+{
+    std::array<uint8_t, 2> input{}, output{};
+    const std::array<std::span<const uint8_t>, 1> inputs{input};
+    const std::array<uint8_t, 1> coefficients{1};
+    EXPECT_DEATH(GF256::fma_avx2(output, inputs, {}), "Assertion");
+    EXPECT_DEATH(GF256::fma_avx2(std::span(output).first(1), inputs, coefficients), "Assertion");
+}
+#endif
+
 #ifndef NDEBUG
 TEST(GF256Test, InverseOfZeroAsserts)
 {

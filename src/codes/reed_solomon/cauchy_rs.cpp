@@ -103,39 +103,7 @@ namespace
         }
     }
 
-    void compute_residuals(span<shard const> data, span<shard const> parity,
-                           MatrixGF2 const &enc, span<span<uint8_t>> residuals,
-                           uint8_t num_data_shards, size_t num_strips, uint8_t w, uint16_t num_threads)
-    {
-        assert(parity.size() == residuals.size());
-        assert(!residuals.empty());
-        const size_t shard_size = residuals[0].size();
-        const size_t strip_size = shard_size / num_strips;
-        std::vector<size_t> input_shards;
-        input_shards.reserve(data.size());
-        for (auto const &source : data)
-            input_shards.push_back(source.shard_id.id);
-#pragma omp parallel for num_threads(num_threads)
-        for (size_t s = 0; s < num_strips; ++s)
-        {
-            const size_t strip_start = s * strip_size;
-            std::vector<span<uint8_t const>> inputs;
-            inputs.reserve(data.size());
-            for (auto const &source : data)
-            {
-                const auto input = reinterpret_cast<uint8_t const *>(source.bytes.data());
-                inputs.emplace_back(input + strip_start, strip_size);
-            }
-            for (size_t p = 0; p < parity.size(); ++p)
-            {
-                auto output = residuals[p].subspan(strip_start, strip_size);
-                const auto parity_bytes = reinterpret_cast<uint8_t const *>(parity[p].bytes.data());
-                std::copy_n(parity_bytes + strip_start, strip_size, output.begin());
-                const size_t parity_index = parity[p].shard_id.id - num_data_shards;
-                accumulate_strip(output, inputs, enc, parity_index, input_shards, w);
-            }
-        }
-    }
+
 }
 
 CauchyReedSolomonCode::CauchyReedSolomonCode(
@@ -186,26 +154,28 @@ void CauchyReedSolomonCode::encode(
     assert(data_shards[0].size() % (size_t{w} * num_strips) == 0);
     const size_t shard_size = data_shards[0].size();
     const size_t strip_size = shard_size / num_strips;
-    // initialize input_shards
-    std::vector<size_t> input_shards(k);
-    for (size_t i = 0; i < k; i++)
-        input_shards[i] = i;
+    const size_t packet_size = strip_size / w;
 #pragma omp parallel for num_threads(num_threads)
     for (size_t s = 0; s < num_strips; ++s)
     {
         const size_t strip_start = s * strip_size;
-        std::vector<span<uint8_t const>> inputs;
-        inputs.reserve(k);
-        for (auto source : data_shards)
-        {
-            const auto input = reinterpret_cast<uint8_t const *>(source.data());
-            inputs.emplace_back(input + strip_start, strip_size);
-        }
+        std::vector<span<const uint8_t>> inputs;
+        inputs.reserve(size_t{k} * w);
+        for (const auto source : data_shards)
+            for (size_t col = 0; col < w; ++col)
+                inputs.push_back(to_uint8_span(source).subspan(strip_start + col * packet_size, packet_size));
+        std::vector<uint8_t> coefficients(inputs.size());
         for (size_t p = 0; p < r; ++p)
-        {
-            const auto output = reinterpret_cast<uint8_t *>(parity_shards[p].data());
-            accumulate_strip({output + strip_start, strip_size}, inputs, enc, p, input_shards, w);
-        }
+            for (size_t row = 0; row < w; ++row)
+            {
+                // Binary weights select packets from the existing bit-matrix
+                // layout; applying field coefficients to whole strips differs.
+                for (size_t source = 0; source < k; ++source)
+                    for (size_t col = 0; col < w; ++col)
+                        coefficients[source * w + col] = (enc(w * p + row, source) >> col) & 1u;
+                auto output = to_uint8_span(parity_shards[p]).subspan(strip_start + row * packet_size, packet_size);
+                GF256::fma_avx2(output, inputs, coefficients);
+            }
     }
 }
 
@@ -227,45 +197,23 @@ decode_status CauchyReedSolomonCode::decode(
         return decode_status::failure;
     if (output.empty())
         return decode_status::success;
-    size_t shard_size = output.size();
-    size_t strip_size = shard_size / num_strips;
     // Prefer available data, then select only the parity equations needed.
     received_parity = received_parity.first(k - received_data.size());
-    const auto missing_data = get_missing_shard_ids(received_data, k);
-
-    // compute residuals
-    std::vector<std::vector<uint8_t>> residual_buffers(received_parity.size());
-    auto residuals = init_residuals(residual_buffers, output.size());
-    compute_residuals(received_data, received_parity, enc, residuals, k, num_strips, w, num_threads);
-    MatrixGF256 to_inv{received_parity.size()};
-    for (size_t row = 0; row < missing_data.size(); row++)
-    {
-        for (size_t col = 0; col < missing_data.size(); col++)
+    std::vector<ShardId> helpers;
+    std::vector<span<const uint8_t>> inputs;
+    helpers.reserve(k);
+    inputs.reserve(k);
+    for (const auto sources : {received_data, received_parity})
+        for (const auto &source : sources)
         {
-            to_inv(row, col) = GF256::inv(received_parity[row].shard_id.id ^ missing_data[col].id);
+            helpers.push_back(source.shard_id);
+            inputs.push_back(to_uint8_span(source.bytes));
         }
-    }
-    auto dec = to_inv.inv();
-    const size_t target_row = std::find(missing_data.begin(), missing_data.end(), target_shard) - missing_data.begin();
-    MatrixGF2 target_masks(w, received_parity.size());
-    for (size_t col = 0; col < received_parity.size(); ++col)
-        expand_gf2w_cpack(dec(target_row, col), w, target_masks, {0, col});
-
-    // Decoding mask columns correspond to residual positions, not shard IDs.
-    std::vector<size_t> input_shards(residuals.size());
-    for (size_t i = 0; i < residuals.size(); i++)
-        input_shards[i] = i;
-    auto out_ptr = reinterpret_cast<uint8_t *>(output.data());
-#pragma omp parallel for num_threads(num_threads)
-    for (size_t s = 0; s < num_strips; ++s)
-    {
-        const size_t strip_start = s * strip_size;
-        std::vector<span<uint8_t const>> inputs;
-        inputs.reserve(residuals.size());
-        for (auto residual : residuals)
-            inputs.push_back(residual.subspan(strip_start, strip_size));
-        accumulate_strip({out_ptr + strip_start, strip_size}, inputs, target_masks, 0, input_shards, w);
-    }
+    const auto encoding = [this](size_t parity, size_t data) {
+        return GF256::inv((k + parity) ^ data);
+    };
+    const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, encoding);
+    aggregate_rack(inputs, to_uint8_span(output), coefficients, w, num_strips, num_threads);
     return decode_status::success;
 }
 

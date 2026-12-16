@@ -7,6 +7,7 @@
 #include <set>
 #include <utility>
 #include "src/codes/erasure_code.h"
+#include "src/codes/utils.h"
 #include "src/shard_queue.h"
 #include "src/algebra/matrix.h"
 #include "src/algebra/bitwise.h"
@@ -38,20 +39,6 @@ inline decode_status validate_decode_inputs(
         seen[s.shard_id.id] = true;
     }
     return decode_status::success;
-}
-
-// The caller owns the buffers and must keep their storage valid while using the spans.
-inline std::vector<std::span<uint8_t>> init_residuals(
-    std::vector<std::vector<uint8_t>> &buffers, size_t shard_size)
-{
-    std::vector<std::span<uint8_t>> residuals;
-    residuals.reserve(buffers.size());
-    for (auto &buffer : buffers)
-    {
-        buffer.resize(shard_size);
-        residuals.emplace_back(buffer);
-    }
-    return residuals;
 }
 
 inline decode_status receive_shards(
@@ -116,42 +103,26 @@ inline std::vector<RepairRequest> select_repair_requests(
     return requests;
 }
 
-inline std::vector<ShardId> get_missing_shard_ids(std::span<shard const> received_data, size_t num_data_shards)
-{
-    std::vector<bool> received(num_data_shards, false);
-    for (auto const &s : received_data)
-        received[s.shard_id.id] = true;
-
-    std::vector<ShardId> missing;
-    for (size_t id = 0; id < num_data_shards; ++id)
-    {
-        if (!received[id])
-            missing.push_back(ShardId{id});
-    }
-    return missing;
-}
-
+// Compute weights that reconstruct target directly from exactly k distinct
+// helpers, excluding target. encoding(parity_index, data_id) returns the field
+// coefficient for that data shard; parity_index is the shard ID minus k.
+// Returned weights preserve helper order and combine residual formation with
+// reconstruction, so no shard-sized residual buffers are needed.
 template <typename Encoding>
-std::vector<uint8_t> reconstruction_coefficients(
-    ShardId target, size_t k, const std::vector<RepairRequest> &requests,
+std::vector<uint8_t> compute_fused_coefficients(
+    ShardId target, size_t k, std::span<const ShardId> helpers,
     const Encoding &encoding)
 {
-    std::vector<ShardId> helpers;
     std::vector<ShardId> parity;
-    std::vector<bool> available_data(k, false);
-    for (const auto &request : requests)
-        for (const auto source : request.shard_ids)
-        {
-            helpers.push_back(source);
-            if (source.id < k)
-                available_data[source.id] = true;
-            else
-                parity.push_back(source);
-        }
-    std::vector<ShardId> missing_data;
-    for (size_t source = 0; source < k; ++source)
-        if (!available_data[source])
-            missing_data.push_back(ShardId{source});
+    std::vector<ShardId> available_data;
+    for (const auto source : helpers)
+    {
+        if (source.id < k)
+            available_data.push_back(source);
+        else
+            parity.push_back(source);
+    }
+    const auto missing_data = get_missing_ids(available_data, k);
 
     // A contains only the selected parity equations for missing data.
     MatrixGF256 missing_matrix(missing_data.size());
@@ -175,6 +146,17 @@ std::vector<uint8_t> reconstruction_coefficients(
                 coefficients[i] ^= GF256::mult(weights[p], encoding(parity[p].id - k, helpers[i].id));
     }
     return coefficients;
+}
+
+template <typename Encoding>
+std::vector<uint8_t> reconstruction_coefficients(
+    ShardId target, size_t k, const std::vector<RepairRequest> &requests,
+    const Encoding &encoding)
+{
+    std::vector<ShardId> helpers;
+    for (const auto &request : requests)
+        helpers.insert(helpers.end(), request.shard_ids.begin(), request.shard_ids.end());
+    return compute_fused_coefficients(target, k, helpers, encoding);
 }
 
 inline decode_status repair_from_shards(
@@ -204,12 +186,13 @@ decode_status repair_from_racks(
     std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
     const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
+    repair_buffers = allocate_shard_buffer(requests.size(), output.size());
     size_t offset = 0;
+    size_t buffer_index = 0;
     for (auto &request : requests)
     {
         request.mode = RepairMode::aggregated;
-        repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
-        request.outputs.emplace_back(repair_buffers.back().get(), output.size());
+        request.outputs.emplace_back(repair_buffers[buffer_index++].get(), output.size());
         std::vector<uint8_t> factors(coefficients.begin() + offset,
                                      coefficients.begin() + offset + request.shard_ids.size());
         offset += request.shard_ids.size();
@@ -217,15 +200,18 @@ decode_status repair_from_racks(
         if (!schedule(request))
             return decode_status::failure;
     }
-    const std::span<uint8_t> destination{reinterpret_cast<uint8_t *>(output.data()), output.size()};
+    const auto batches = receive_n(arrivals, requests.size());
+    if (!batches)
+        return decode_status::failure;
+    const auto destination = to_uint8_span(output);
     std::set<RequestId> seen_requests;
     for (size_t received = 0; received < requests.size(); ++received)
     {
-        const auto batch = arrivals.wait_pop();
-        if (!batch || !seen_requests.insert(batch->id).second ||
-            std::none_of(requests.begin(), requests.end(), [&](const auto &request) { return request.id == batch->id; }))
+        const auto &batch = (*batches)[received];
+        if (!seen_requests.insert(batch.id).second ||
+            std::none_of(requests.begin(), requests.end(), [&](const auto &request) { return request.id == batch.id; }))
             return decode_status::failure;
-        const auto *aggregate = std::get_if<AggregateResponse>(&batch->payload);
+        const auto *aggregate = std::get_if<AggregateResponse>(&batch.payload);
         if (!aggregate || aggregate->data.size() != 1 || aggregate->data.front().size() != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_aggregate queue=" << &arrivals << " index=" << received
