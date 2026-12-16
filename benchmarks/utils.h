@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef BENCHMARK_REPETITIONS
-#define BENCHMARK_REPETITIONS 500
+#define BENCHMARK_REPETITIONS 5000
 #endif
 #ifndef BENCHMARK_DATA_SHARDS
 #define BENCHMARK_DATA_SHARDS 12
@@ -56,6 +56,7 @@
 #include "src/codes/lrc/replica_code.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
+#include "src/codes/lrc/azure_lrc.h"
 #include "src/storage_conditions.h"
 #include "src/network_conditions/network_conditions.h"
 #include "src/network_conditions/background_load.h"
@@ -172,7 +173,7 @@ namespace benchmark
     inline Options parse_options(int argc, char **argv, bool allow_code_selection)
     {
         const char *usage = allow_code_selection
-                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica] [simulation options; see readme.md]"
+                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [simulation options; see readme.md]"
                                 : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
         Options options;
         bool code_selected = false;
@@ -206,7 +207,7 @@ namespace benchmark
             }
             else if (!allow_code_selection && argument == "--cauchy")
                 options.code = "cauchy";
-            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "cauchy" || argument == "replica"))
+            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "cauchy" || argument == "replica" || argument == "azure"))
             {
                 options.code = argument;
                 code_selected = true;
@@ -243,6 +244,8 @@ namespace benchmark
         if (options.code == "cauchy")
             return std::make_unique<CauchyReedSolomonCode>(options.data_count, options.parity_count,
                                                            8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
+        if (options.code == "azure")
+            return std::make_unique<AzureLRC>(options.thread_count);
         return std::make_unique<ReedSolomonCode>(options.data_count, options.parity_count, options.thread_count);
     }
 
