@@ -4,7 +4,7 @@
 #include <span>
 #include <algorithm>
 #include <map>
-#include <unordered_map>
+#include <set>
 #include <utility>
 #include "src/codes/erasure_code.h"
 #include "src/shard_queue.h"
@@ -27,13 +27,13 @@ inline decode_status validate_decode_inputs(
     std::vector<bool> seen(k + layout.num_parity_shards, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id.id >= k || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != shard_size)
+        if (s.shard_id.id >= k || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != shard_size)
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id.id < k || s.shard_id.id >= seen.size() || seen[s.shard_id.id] || s.data.size() != shard_size)
+        if (s.shard_id.id < k || s.shard_id.id >= seen.size() || seen[s.shard_id.id] || s.bytes.size() != shard_size)
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
@@ -55,21 +55,24 @@ inline std::vector<std::span<uint8_t>> init_residuals(
 }
 
 inline decode_status receive_shards(
-    ShardQueue &arrivals, const std::unordered_map<const uint8_t *, ShardId> &shard_ids,
+    ShardQueue &arrivals,
     size_t num_data_shards,
     std::vector<shard> &received_data, std::vector<shard> &received_parity)
 {
     size_t received = 0;
+    std::set<RequestId> seen_requests;
     while (received < num_data_shards)
     {
         auto batch = arrivals.wait_pop();
-        if (!batch)
+        if (!batch || !seen_requests.insert(batch->id).second)
             return decode_status::failure;
-        for (const auto buffer : *batch)
+        const auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
+        if (!direct || direct->data.empty())
+            return decode_status::failure;
+        for (const auto &source : direct->data)
         {
-            const shard source{shard_ids.at(buffer.data()), std::as_bytes(buffer)};
             EC_LOG("DEBUG", "event=consume_shard queue=" << &arrivals << " shard=" << source.shard_id.id
-                << " buffer=" << static_cast<const void *>(buffer.data()) << " bytes=" << buffer.size());
+                << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.bytes.size());
             if (source.shard_id.id >= num_data_shards)
                 received_parity.push_back(source);
             else
@@ -94,7 +97,7 @@ inline std::vector<RepairRequest> select_repair_requests(
             racks[locate_shard(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RepairRequest> requests;
     for (auto &[rack_id, sources] : racks)
-        requests.push_back({RepairMode::direct, rack_id, std::move(sources), {}, {}});
+        requests.push_back({RepairMode::direct, rack_id, std::move(sources), {}, {}, RequestId{requests.size()}});
     std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
               {
         if (a.shard_ids.size() != b.shard_ids.size())
@@ -175,32 +178,19 @@ std::vector<uint8_t> reconstruction_coefficients(
 }
 
 inline decode_status repair_from_shards(
-    const ErasureCode &code, std::vector<std::unique_ptr<uint8_t[]>> &repair_buffers,
+    const ErasureCode &code,
     ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
-    std::unordered_map<const uint8_t *, ShardId> shard_ids;
     for (auto &request : requests)
     {
         request.mode = RepairMode::direct;
-        for (const auto source : request.shard_ids)
-        {
-            repair_buffers.push_back(std::make_unique<uint8_t[]>(output.size()));
-            auto *buffer = repair_buffers.back().get();
-            request.outputs.emplace_back(buffer, output.size());
-            shard_ids.emplace(buffer, source);
-        }
-        request.compute = [](auto inputs, auto outputs)
-        {
-            for (size_t i = 0; i < inputs.size(); ++i)
-                std::copy(inputs[i].begin(), inputs[i].end(), outputs[i].begin());
-        };
         if (!schedule(request))
             return decode_status::failure;
     }
     std::vector<shard> received_data;
     std::vector<shard> received_parity;
-    if (receive_shards(arrivals, shard_ids, code.num_data_shards(), received_data, received_parity) == decode_status::failure)
+    if (receive_shards(arrivals, code.num_data_shards(), received_data, received_parity) == decode_status::failure)
         return decode_status::failure;
     return code.decode(target_shard, received_data, received_parity, output);
 }
@@ -228,14 +218,20 @@ decode_status repair_from_racks(
             return decode_status::failure;
     }
     const std::span<uint8_t> destination{reinterpret_cast<uint8_t *>(output.data()), output.size()};
+    std::set<RequestId> seen_requests;
     for (size_t received = 0; received < requests.size(); ++received)
     {
         const auto batch = arrivals.wait_pop();
-        if (!batch)
+        if (!batch || !seen_requests.insert(batch->id).second ||
+            std::none_of(requests.begin(), requests.end(), [&](const auto &request) { return request.id == batch->id; }))
+            return decode_status::failure;
+        const auto *aggregate = std::get_if<AggregateResponse>(&batch->payload);
+        if (!aggregate || aggregate->data.size() != 1 || aggregate->data.front().size() != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_aggregate queue=" << &arrivals << " index=" << received
-            << " buffer=" << static_cast<const void *>(batch->front().data()) << " bytes=" << batch->front().size());
-        xor_avx2(destination, batch->front());
+            << " buffer=" << static_cast<const void *>(aggregate->data.front().data())
+            << " bytes=" << aggregate->data.front().size());
+        xor_avx2(destination, aggregate->data.front());
     }
     return decode_status::success;
 }

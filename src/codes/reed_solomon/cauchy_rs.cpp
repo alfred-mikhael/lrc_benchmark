@@ -123,13 +123,13 @@ namespace
             inputs.reserve(data.size());
             for (auto const &source : data)
             {
-                const auto input = reinterpret_cast<uint8_t const *>(source.data.data());
+                const auto input = reinterpret_cast<uint8_t const *>(source.bytes.data());
                 inputs.emplace_back(input + strip_start, strip_size);
             }
             for (size_t p = 0; p < parity.size(); ++p)
             {
                 auto output = residuals[p].subspan(strip_start, strip_size);
-                const auto parity_bytes = reinterpret_cast<uint8_t const *>(parity[p].data.data());
+                const auto parity_bytes = reinterpret_cast<uint8_t const *>(parity[p].bytes.data());
                 std::copy_n(parity_bytes + strip_start, strip_size, output.begin());
                 const size_t parity_index = parity[p].shard_id.id - num_data_shards;
                 accumulate_strip(output, inputs, enc, parity_index, input_shards, w);
@@ -218,9 +218,9 @@ decode_status CauchyReedSolomonCode::decode(
     EC_LOG("DEBUG", "event=decode_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
 #ifndef NDEBUG
     for (const auto &input : received_data)
-        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
     for (const auto &input : received_parity)
-        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
 #endif
     if (validate_decode_inputs(target_shard, received_data, received_parity,
                                output.size(), get_layout_info()) == decode_status::failure)
@@ -286,7 +286,7 @@ decode_status CauchyReedSolomonCode::repair(
         return decode_status::success;
     repair_buffers.clear();
     if constexpr (CRS_REDUNDANCY > 0)
-        return repair_from_shards(*this, repair_buffers, target_shard,
+        return repair_from_shards(*this, target_shard,
             std::move(requests), *arrivals, output, schedule_rack_request);
 
     const auto encoding = [this](size_t parity, size_t data) {

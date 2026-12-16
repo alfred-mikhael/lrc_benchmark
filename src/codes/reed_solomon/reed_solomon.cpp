@@ -60,14 +60,14 @@ namespace
             for (size_t i = 0; i < parity.size(); i++)
             {
                 auto p = parity[i];
-                std::copy(p.data.begin() + begin, p.data.begin() + end,
+                std::copy(p.bytes.begin() + begin, p.bytes.begin() + end,
                           std::as_writable_bytes(residuals[i]).begin() + begin);
                 for (auto ds : data)
                 {
                     auto factor = enc(p.shard_id.id - num_data_shards, ds.shard_id.id);
                     // avoid repeated loads inside hot loop
                     auto const rdest = residuals[i].data();
-                    auto const ddest = ds.data.data();
+                    auto const ddest = ds.bytes.data();
                     auto const lo = GF256::lo_nib(factor);
                     auto const hi = GF256::hi_nib(factor);
                     size_t k = begin;
@@ -85,7 +85,7 @@ namespace
                     const auto &products = GF256::multiplication_table(factor);
                     for (; k < end; k++)
                     {
-                        residuals[i][k] ^= products[std::to_integer<uint8_t>(ds.data[k])];
+                        residuals[i][k] ^= products[std::to_integer<uint8_t>(ds.bytes[k])];
                     }
                 }
             }
@@ -163,7 +163,7 @@ decode_status ReedSolomonCode::repair(
         return decode_status::success;
     repair_buffers.clear();
     if constexpr (CRS_REDUNDANCY > 0)
-        return repair_from_shards(*this, repair_buffers, target_shard,
+        return repair_from_shards(*this, target_shard,
             std::move(requests), *arrivals, output, schedule_rack_request);
 
     const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> RepairComputation {
@@ -182,9 +182,9 @@ decode_status ReedSolomonCode::decode(
     EC_LOG("DEBUG", "event=decode_begin code=ReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
 #ifndef NDEBUG
     for (const auto &input : received_data)
-        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
     for (const auto &input : received_parity)
-        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
 #endif
     if (validate_decode_inputs(target_shard, received_data, received_parity,
                                output.size(), get_layout_info()) == decode_status::failure)

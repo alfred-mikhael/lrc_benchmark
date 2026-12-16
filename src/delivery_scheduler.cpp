@@ -280,7 +280,7 @@ void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
     for (size_t i = 0; i < outputs.size(); ++i)
         EC_LOG("DEBUG", "event=published_buffer operation=" << operation->id << " index=" << i
             << " buffer=" << static_cast<const void *>(outputs[i].data()) << " bytes=" << outputs[i].size());
-    arrivals_->push(std::move(outputs));
+    arrivals_->push(make_repair_response(operation->request, operation->inputs));
     operation->phase = Phase::delivered;
 }
 

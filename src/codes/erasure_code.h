@@ -81,7 +81,7 @@ public:
     // enclosing read_shard finishes delivery cleanup. Only their computation
     // callbacks may modify them before publication; afterward leave their bytes
     // unchanged until delivery cleanup finishes. Completions borrow
-    // const views of these buffers, which identify the corresponding results.
+    // const views of these buffers, with the request ID identifying each result.
     // Computation closures must own their coefficients and other local metadata
     // by value. Do not capture repair stack variables by reference. Keep the code
     // object and its workspace alive until cleanup completes, and do not begin

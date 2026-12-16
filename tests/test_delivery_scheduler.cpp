@@ -1,3 +1,4 @@
+#include "repair_response_utils.h"
 #include "src/delivery_scheduler.h"
 #include <array>
 #include <atomic>
@@ -92,11 +93,35 @@ TEST(DeliverySchedulerTest, DirectTransferPublishesBorrowedInputsAfterArrival)
     auto result = arrivals->wait_pop();
     EXPECT_GE(Clock::now() - before, 10ms);
     ASSERT_TRUE(result);
-    ASSERT_EQ(result->size(), 1u);
-    EXPECT_EQ(result->front().data(), input.data());
-    EXPECT_EQ(result->front()[0], 42);
+    ASSERT_EQ(response_data(*result).size(), 1u);
+    EXPECT_EQ(response_data(*result).front().data(), input.data());
+    EXPECT_EQ(response_data(*result).front()[0], 42);
     EXPECT_FALSE(arrivals->wait_pop());
     scheduler.wait();
+}
+
+TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying)
+{
+    std::array<uint8_t, 2> first{12, 34}, second{56, 78};
+    auto arrivals = std::make_shared<ShardQueue>();
+    DeliveryScheduler scheduler;
+    scheduler.start(arrivals, network());
+    auto request = direct();
+    request.id = RequestId{73};
+    request.shard_ids = {ShardId{9}, ShardId{4}};
+    scheduler.schedule_rack_request(request, {a, b}, {first, second}, c);
+    scheduler.wait();
+    const auto result = arrivals->wait_pop();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->id, request.id);
+    ASSERT_TRUE(std::holds_alternative<DirectShardResponse>(result->payload));
+    const auto &data = std::get<DirectShardResponse>(result->payload).data;
+    ASSERT_EQ(data.size(), 2u);
+    EXPECT_EQ(data[0].shard_id, ShardId{9});
+    EXPECT_EQ(data[1].shard_id, ShardId{4});
+    EXPECT_EQ(data[0].data(), std::as_bytes(std::span(first)).data());
+    EXPECT_EQ(data[1].data(), std::as_bytes(std::span(second)).data());
+    EXPECT_EQ(data[1].bytes[1], std::byte{78});
 }
 
 TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
@@ -110,7 +135,7 @@ TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
     scheduler.wait();
     auto ready = arrivals->wait_pop();
     ASSERT_TRUE(ready);
-    EXPECT_TRUE(ready->empty());
+    EXPECT_TRUE(response_data(*ready).empty());
     EXPECT_FALSE(arrivals->wait_pop());
 }
 
@@ -138,7 +163,7 @@ TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterC
     ASSERT_TRUE(result);
     EXPECT_GE(computed - before, 10ms);
     EXPECT_GE(Clock::now() - computed, 10ms);
-    EXPECT_EQ(result->front()[0], 3);
+    EXPECT_EQ(response_data(*result).front()[0], 3);
     EXPECT_EQ(calls.load(), 1);
     EXPECT_FALSE(arrivals->wait_pop());
     scheduler.wait();
@@ -163,9 +188,9 @@ TEST(DeliverySchedulerTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
     scheduler.wait();
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
-    ASSERT_EQ(result->size(), 2u);
-    EXPECT_EQ((*result)[0][0], 5);
-    EXPECT_EQ((*result)[1][0], 6);
+    ASSERT_EQ(response_data(*result).size(), 2u);
+    EXPECT_EQ(response_data(*result)[0][0], 5);
+    EXPECT_EQ(response_data(*result)[1][0], 6);
     EXPECT_EQ(calls, 1);
     EXPECT_FALSE(arrivals->wait_pop());
 }
@@ -178,12 +203,15 @@ TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
     scheduler.start(arrivals, network());
     auto request = direct();
     request.outputs = {output};
+    request.id = RequestId{42};
     request.compute = [](auto inputs, auto outputs) { outputs[0][0] = inputs[0][0] + 1; };
     scheduler.schedule_rack_request(request, {a}, {input}, c);
     scheduler.wait();
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->front().data(), output.data());
+    EXPECT_EQ(result->id, request.id);
+    EXPECT_TRUE(std::holds_alternative<AggregateResponse>(result->payload));
+    EXPECT_EQ(response_data(*result).front().data(), output.data());
     EXPECT_EQ(output[0], 7);
 }
 
@@ -209,10 +237,10 @@ TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
     gate.open(); // Release before any assertion or future destruction.
     auto first = delivery.get();
     ASSERT_TRUE(first);
-    EXPECT_EQ(first->front().data(), input.data());
+    EXPECT_EQ(response_data(*first).front().data(), input.data());
     auto second = arrivals->wait_pop();
     ASSERT_TRUE(second);
-    EXPECT_EQ(second->front()[0], 9);
+    EXPECT_EQ(response_data(*second).front()[0], 9);
     scheduler.wait();
     EXPECT_FALSE(arrivals->wait_pop());
 }
@@ -363,7 +391,7 @@ TEST(DeliverySchedulerTest, OwnsAcceptedMetadataAndReleasesCapturesBeforeWaitRet
     EXPECT_TRUE(weak.expired());
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->front()[0], 19);
+    EXPECT_EQ(response_data(*result).front()[0], 19);
 }
 
 TEST(DeliverySchedulerTest, RejectsZeroRepairWorkers)
@@ -407,11 +435,11 @@ TEST(DeliverySchedulerTest, WorkerPoolRunsConcurrentlyAndWaitsForLastJob)
     finished.get();
     ASSERT_TRUE(first_result);
     ASSERT_TRUE(third_result);
-    EXPECT_EQ(first_result->front()[0], 11);
-    EXPECT_EQ(third_result->front()[0], 33);
+    EXPECT_EQ(response_data(*first_result).front()[0], 11);
+    EXPECT_EQ(response_data(*third_result).front()[0], 33);
     auto last = arrivals->wait_pop();
     ASSERT_TRUE(last);
-    EXPECT_EQ(last->front()[0], 22);
+    EXPECT_EQ(response_data(*last).front()[0], 22);
     EXPECT_FALSE(arrivals->wait_pop());
     EXPECT_EQ(third_calls.load(), 1);
 }

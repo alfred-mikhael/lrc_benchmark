@@ -30,6 +30,12 @@ struct ShardId
     auto operator<=>(const ShardId &) const = default;
 };
 
+struct RequestId
+{
+    size_t id;
+    auto operator<=>(const RequestId &) const = default;
+};
+
 // Shard IDs are local to an extent; machine IDs are local to a rack.
 struct ShardAddress
 {

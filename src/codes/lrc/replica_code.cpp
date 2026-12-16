@@ -49,27 +49,27 @@ decode_status ReplicaCode::decode(
     EC_LOG("DEBUG", "event=decode_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
 #ifndef NDEBUG
     for (const auto &input : received_data)
-        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
     for (const auto &input : received_parity)
-        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.data.size());
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
 #endif
     if (target_shard.id >= num_replicas || received_data.size() + received_parity.size() == 0)
         return decode_status::failure;
     std::vector<bool> seen(num_replicas, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id.id != 0 || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != output.size())
+        if (s.shard_id.id != 0 || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != output.size())
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id.id == 0 || s.shard_id.id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id.id] || s.data.size() != output.size())
+        if (s.shard_id.id == 0 || s.shard_id.id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != output.size())
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     const auto &source = received_data.empty() ? received_parity.front() : received_data.front();
-    std::ranges::copy(source.data, output.begin());
+    std::ranges::copy(source.bytes, output.begin());
     return decode_status::success;
 }
 
@@ -84,25 +84,25 @@ decode_status ReplicaCode::repair(
     EC_LOG("DEBUG", "event=repair_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
     if (target_shard.id >= num_replicas)
         return decode_status::failure;
-    repair_buffer = std::make_unique<uint8_t[]>(output.size());
     for (size_t source = 0; source < num_replicas; ++source)
     {
         if (ShardId{source} == target_shard || !is_shard_available(ShardId{source}))
             continue;
-        RepairRequest request{RepairMode::direct, locate_shard(ShardId{source}).rack_id, {ShardId{source}},
-            {{repair_buffer.get(), output.size()}},
-            [](auto inputs, auto outputs) {
-                std::ranges::copy(inputs.front(), outputs.front().begin());
-            }};
+        auto request = RepairRequest::direct(locate_shard(ShardId{source}).rack_id, ShardId{source});
+        request.id = RequestId{source};
         if (!schedule_rack_request(request))
             continue;
         const auto received = arrivals->wait_pop();
-        if (!received)
+        if (!received || received->id != request.id)
+            return decode_status::failure;
+        const auto *batch = std::get_if<DirectShardResponse>(&received->payload);
+        if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != ShardId{source} ||
+            batch->data.front().bytes.size() != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_replica queue=" << arrivals.get() << " shard=" << source
-            << " buffer=" << static_cast<const void *>(received->front().data()) << " bytes=" << received->front().size());
-        const auto bytes = std::as_bytes(received->front());
-        std::ranges::copy(bytes, output.begin());
+            << " buffer=" << static_cast<const void *>(batch->data.front().data())
+            << " bytes=" << batch->data.front().bytes.size());
+        std::ranges::copy(batch->data.front().bytes, output.begin());
         return decode_status::success;
     }
     return decode_status::failure;

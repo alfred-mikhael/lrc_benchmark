@@ -1,3 +1,4 @@
+#include "repair_response_utils.h"
 #include "src/shard_queue.h"
 #include <thread>
 #include <array>
@@ -25,30 +26,30 @@ TEST(ShardQueueTest, RejectsPushAfterRepeatedClosure)
 TEST(ShardQueueTest, WaitPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({std::span(values).subspan(0, 1)});
-    queue.push({std::span(values).subspan(1, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(0, 1)}}});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(1, 1)}}});
     queue.close();
     auto first = queue.wait_pop();
     ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(first->front().front(), 1u);
+    EXPECT_EQ(response_data(*first).front().front(), 1u);
     auto second = queue.wait_pop();
     ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(second->front().front(), 2u);
+    EXPECT_EQ(response_data(*second).front().front(), 2u);
     EXPECT_FALSE(queue.wait_pop().has_value());
 }
 
 TEST(ShardQueueTest, TryPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({std::span(values).subspan(0, 1)});
-    queue.push({std::span(values).subspan(1, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(0, 1)}}});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(1, 1)}}});
     queue.close();
     auto first = queue.try_pop();
     ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(first->front().front(), 1u);
+    EXPECT_EQ(response_data(*first).front().front(), 1u);
     auto second = queue.try_pop();
     ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(second->front().front(), 2u);
+    EXPECT_EQ(response_data(*second).front().front(), 2u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
@@ -62,40 +63,40 @@ TEST(ShardQueueTest, WaitPopCalledBeforePush)
         return queue.wait_pop(); });
     // Synchronizes consumer startup, not the exact entry into cv.wait().
     started.wait();
-    queue.push({std::span(values).subspan(2, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(2, 1)}}});
     auto result = consumer.get();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->front().front(), 3u);
+    EXPECT_EQ(response_data(*result).front().front(), 3u);
 }
 
 TEST(ShardQueueTest, TryPopCalledBeforePush)
 {
     ShardQueue queue;
     EXPECT_FALSE(queue.try_pop().has_value());
-    queue.push({std::span(values).subspan(2, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(2, 1)}}});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->front().front(), 3u);
+    EXPECT_EQ(response_data(*result).front().front(), 3u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
 TEST(ShardQueueTest, TryPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({std::span(values).subspan(3, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(3, 1)}}});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->front().front(), 4u);
+    EXPECT_EQ(response_data(*result).front().front(), 4u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
 TEST(ShardQueueTest, WaitPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({std::span(values).subspan(4, 1)});
+    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(4, 1)}}});
     auto result = queue.wait_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->front().front(), 5u);
+    EXPECT_EQ(response_data(*result).front().front(), 5u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
@@ -127,19 +128,19 @@ TEST(ShardQueueTest, PublishesCompletedBuffersAndDistinguishesReadinessFromClosu
     std::jthread producer([&] {
         first = {12, 34};
         second = {56, 78};
-        queue.push({first, second});
+        queue.push({RequestId{8}, AggregateResponse{{first, second}}});
         queue.push({});
         queue.close();
     });
     const auto batch = queue.wait_pop();
     ASSERT_TRUE(batch);
-    ASSERT_EQ(batch->size(), 2u);
-    EXPECT_EQ((*batch)[0].data(), first.data());
-    EXPECT_EQ((*batch)[1].data(), second.data());
-    EXPECT_EQ((*batch)[0][0], 12u);
-    EXPECT_EQ((*batch)[1][1], 78u);
+    ASSERT_EQ(response_data(*batch).size(), 2u);
+    EXPECT_EQ(response_data(*batch)[0].data(), first.data());
+    EXPECT_EQ(response_data(*batch)[1].data(), second.data());
+    EXPECT_EQ(response_data(*batch)[0][0], 12u);
+    EXPECT_EQ(response_data(*batch)[1][1], 78u);
     const auto ready = queue.wait_pop();
     ASSERT_TRUE(ready);
-    EXPECT_TRUE(ready->empty());
+    EXPECT_TRUE(response_data(*ready).empty());
     EXPECT_FALSE(queue.wait_pop());
 }

@@ -5,8 +5,6 @@ class ReplicaCode : public ErasureCode
 {
 private:
     size_t num_replicas;
-    // Persists through delivery cleanup after repair returns or throws.
-    mutable std::unique_ptr<uint8_t[]> repair_buffer;
 
 public:
     ReplicaCode(uint16_t num_threads, size_t num_replicas);

@@ -69,7 +69,7 @@ namespace
         invalid_data[0].shard_id = ShardId{k};
         EXPECT_EQ(code.decode(ShardId{0}, invalid_data, parity, output), decode_status::failure);
         invalid_data = data;
-        invalid_data[0].data = invalid_data[0].data.first(shard_size - 1);
+        invalid_data[0].bytes = invalid_data[0].bytes.first(shard_size - 1);
         EXPECT_EQ(code.decode(ShardId{0}, invalid_data, parity, output), decode_status::failure);
         for (size_t id : {size_t{1}, k + r})
         {

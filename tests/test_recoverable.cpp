@@ -1,3 +1,4 @@
+#include "repair_response_utils.h"
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
 #include "src/storage_conditions.h"
@@ -111,7 +112,7 @@ protected:
     {
         auto batch = arrivals->wait_pop();
         if (!batch) return decode_status::failure;
-        std::ranges::copy(std::as_bytes(batch->front()), output.begin());
+        std::ranges::copy(std::as_bytes(response_data(*batch).front()), output.begin());
         return decode_status::success;
     }
 };
@@ -373,14 +374,14 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
         };
         if (!schedule(request)) return decode_status::failure;
         const auto batch = arrivals->wait_pop();
-        if (!batch || batch->size() != 2) return decode_status::failure;
-        for (size_t i = 0; i < batch->size(); ++i)
+        if (!batch || response_data(*batch).size() != 2) return decode_status::failure;
+        for (size_t i = 0; i < response_data(*batch).size(); ++i)
         {
-            EXPECT_EQ((*batch)[i].data(), request.outputs[i].data());
-            expect_contents(std::as_bytes((*batch)[i]));
+            EXPECT_EQ(response_data(*batch)[i].data(), request.outputs[i].data());
+            expect_contents(std::as_bytes(response_data(*batch)[i]));
         }
         EXPECT_FALSE(arrivals->try_pop());
-        std::ranges::copy(std::as_bytes(batch->front()), output.begin());
+        std::ranges::copy(std::as_bytes(response_data(*batch).front()), output.begin());
         return decode_status::success;
     };
     expect_contents(read(network()));

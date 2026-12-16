@@ -111,7 +111,7 @@ namespace
         invalid[0].shard_id = ShardId{k};
         EXPECT_EQ(code.decode(ShardId{0}, invalid, parity, output), decode_status::failure);
         invalid = data;
-        invalid[0].data = invalid[0].data.first(shard_size - 1);
+        invalid[0].bytes = invalid[0].bytes.first(shard_size - 1);
         EXPECT_EQ(code.decode(ShardId{0}, invalid, parity, output), decode_status::failure);
         for (size_t id : {size_t{1}, k + r})
         {
@@ -123,8 +123,8 @@ namespace
         auto short_data = data;
         auto short_parity = parity;
         for (auto &s : short_data)
-            s.data = s.data.first(shard_size - 1);
-        short_parity[0].data = short_parity[0].data.first(shard_size - 1);
+            s.bytes = s.bytes.first(shard_size - 1);
+        short_parity[0].bytes = short_parity[0].bytes.first(shard_size - 1);
         EXPECT_EQ(code.decode(ShardId{0}, short_data, short_parity, std::span(output).first(shard_size - 1)), decode_status::failure);
     }
 

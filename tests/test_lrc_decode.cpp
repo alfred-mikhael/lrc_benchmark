@@ -106,13 +106,13 @@ protected:
                 EXPECT_TRUE(requested.insert(id).second);
                 inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes);
             }
-            EXPECT_EQ(request.outputs.size(), CRS_REDUNDANCY > 0 ? inputs.size() : 1u);
+            EXPECT_EQ(request.outputs.size(), CRS_REDUNDANCY > 0 ? 0u : 1u);
             EXPECT_EQ(request.mode, CRS_REDUNDANCY > 0 ? RepairMode::direct : RepairMode::aggregated);
             for (auto output : request.outputs)
                 EXPECT_TRUE(std::ranges::all_of(output, [](uint8_t v) { return v == 0; }));
             pending.push_back([request, inputs, queue] {
-                request.compute(inputs, request.outputs);
-                queue->push({request.outputs.begin(), request.outputs.end()});
+                if (request.compute) request.compute(inputs, request.outputs);
+                queue->push(make_repair_response(request, inputs));
             });
             input_count += inputs.size();
             if (input_count == helpers)
@@ -214,15 +214,15 @@ TEST_P(RackRepairTest, DeferredComputationsSurviveRepairExitAndWorkspaceGrowth)
             for (auto id : request.shard_ids)
                 inputs.emplace_back(reinterpret_cast<const uint8_t *>(buffers[id.id].data()), bytes);
             // Runs after repair's factors, request list, and factories are gone.
-            request.compute(inputs, request.outputs);
+            if (request.compute) request.compute(inputs, request.outputs);
             if (request.mode == RepairMode::aggregated)
                 for (size_t i = 0; i < bytes; ++i) output[i] ^= std::byte(request.outputs.front()[i]);
             else
-                for (size_t i = 0; i < request.outputs.size(); ++i)
+                for (size_t i = 0; i < inputs.size(); ++i)
                 {
-                    EXPECT_TRUE(std::ranges::equal(request.outputs[i], inputs[i]));
+                    EXPECT_TRUE(request.outputs.empty());
                     const auto id = request.shard_ids[i];
-                    (id.id < k ? data : parity).push_back({id, std::as_bytes(request.outputs[i])});
+                    (id.id < k ? data : parity).push_back({id, std::as_bytes(inputs[i])});
                 }
         }
         if (exit == 0)
@@ -256,7 +256,7 @@ TEST_P(RackRepairTest, CancelsAfterCompletedComputationAndLaterSubmissionExcepti
         const bool first = submitted++ == 0;
         const auto compute = owned.compute;
         owned.compute = [&, compute, first](auto inputs, auto outputs) {
-            compute(inputs, outputs);
+            if (compute) compute(inputs, outputs);
             if (first) computed.set_value();
         };
         const auto id = request.shard_ids.front();
@@ -284,7 +284,7 @@ TEST_P(RackRepairTest, CancelsAfterCompletedComputationAndLaterSubmissionExcepti
 INSTANTIATE_TEST_SUITE_P(ReedSolomonVariants, RackRepairTest, ::testing::Bool());
 }
 
-TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeAndOwnsOutput)
+TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeWithoutCopyBuffers)
 {
     ReplicaCode code(0, 3);
     const std::array<uint8_t, 2> input{42, 255};
@@ -297,11 +297,13 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeAndOwnsOutput)
         EXPECT_EQ(request.mode, RepairMode::direct);
         EXPECT_EQ(request.shard_ids, (std::vector<ShardId>{ShardId{2}}));
         const std::array<std::span<const uint8_t>, 1> inputs{input};
-        borrowed = request.outputs.front().data();
-        EXPECT_NE(borrowed, input.data());
+        EXPECT_TRUE(request.outputs.empty());
+        EXPECT_FALSE(request.compute);
+        borrowed = inputs.front().data();
+        EXPECT_EQ(borrowed, input.data());
         worker = std::jthread([request, inputs, queue] {
-            request.compute(inputs, request.outputs);
-            queue->push({request.outputs.begin(), request.outputs.end()});
+            if (request.compute) request.compute(inputs, request.outputs);
+            queue->push(make_repair_response(request, inputs));
         });
         return true;
     }, [](ShardId id) { return MachineLocation{RackId{7}, MachineId{id.id}}; },

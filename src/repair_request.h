@@ -13,7 +13,11 @@ using RepairComputation = std::function<void(
 
 // Direct requests compute at reconstruction. Aggregated requests compute on a
 // helper in the source rack, then send their outputs to reconstruction.
-enum class RepairMode { direct, aggregated };
+enum class RepairMode
+{
+    direct,
+    aggregated
+};
 
 struct RepairRequest
 {
@@ -36,8 +40,23 @@ struct RepairRequest
     // resizing their storage. Exceptions are reported by the scheduler.
     //
     // Aggregation requires a computation. A direct request may omit it to deliver
-    // its input views unchanged; in that case, outputs must be empty.
+    // its input views unchanged as DirectShardResponse; outputs must then be empty.
+    // Any request with a computation publishes AggregateResponse, since computed
+    // outputs need not correspond to individual source shards.
     RepairComputation compute;
+
+    // Assigned by the caller; unique among requests within one repair operation.
+    // The completion echoes this ID regardless of response payload or order.
+    RequestId id{};
+
+    static RepairRequest direct(RackId rack_id, ShardId shard_id)
+    {
+        RepairRequest req;
+        req.mode = RepairMode::direct;
+        req.shard_ids = {shard_id};
+        req.rack_id = rack_id;
+        return req;
+    }
 };
 
 // Used by a code implementation to submit a request during repair. Do not call
