@@ -8,31 +8,7 @@
 #include <vector>
 #include <immintrin.h>
 
-static constexpr size_t BLOCK_SIZE = 16 * 1024;
-
 using std::span;
-namespace
-{
-    // Compute this rack's weighted sum in independent output blocks.
-    void aggregate_rack(span<const span<const uint8_t>> inputs, span<uint8_t> output,
-                        span<const uint8_t> coefficients, uint16_t num_threads)
-    {
-        const size_t blocks = (output.size() + BLOCK_SIZE - 1) / BLOCK_SIZE;
-#pragma omp parallel for num_threads(num_threads)
-        for (size_t block = 0; block < blocks; ++block)
-        {
-            const size_t begin = block * BLOCK_SIZE;
-            const size_t end = std::min(output.size(), begin + BLOCK_SIZE);
-            std::vector<span<const uint8_t>> block_inputs;
-            block_inputs.reserve(inputs.size());
-            for (const auto input : inputs)
-                block_inputs.push_back(input.subspan(begin, end - begin));
-            GF256::fma_avx2(output.subspan(begin, end - begin), block_inputs, coefficients);
-        }
-    }
-
-
-};
 
 void ReedSolomonCode::init_enc_matrix()
 {
@@ -99,7 +75,7 @@ decode_status ReedSolomonCode::repair(
 
     const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> RepairComputation {
         return [factors = std::move(factors), threads](auto inputs, auto outputs) {
-            aggregate_rack(inputs, outputs.front(), factors, threads);
+            GF256::fma_avx2(outputs.front(), inputs, factors, threads);
         };
     };
     return repair_from_racks(k, repair_buffers, enc, make_computation,

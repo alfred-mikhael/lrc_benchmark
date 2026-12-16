@@ -1,4 +1,3 @@
-#include "repair_response_utils.h"
 #include "src/delivery_scheduler.h"
 #include "src/recoverable.h"
 #include "src/storage_conditions.h"
@@ -112,7 +111,7 @@ protected:
     {
         auto batch = arrivals->wait_pop();
         if (!batch) return decode_status::failure;
-        std::ranges::copy(std::as_bytes(response_data(*batch).front()), output.begin());
+        std::ranges::copy(std::as_bytes(std::get<AggregateResponse>(batch->payload).data.front()), output.begin());
         return decode_status::success;
     }
 };
@@ -264,7 +263,12 @@ TEST_F(RecoverableTest, DirectRequestCanDeliverUnmodifiedInput)
     conditions.change_machine_status({{7}, {0}}, false);
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
         if (!schedule(RepairRequest{RepairMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
-        return receive(arrivals, output);
+        const auto batch = arrivals->wait_pop();
+        if (!batch) return decode_status::failure;
+        const auto &helpers = std::get<DirectShardResponse>(batch->payload).data;
+        if (helpers.size() != 1) return decode_status::failure;
+        std::ranges::copy(helpers.front().bytes, output.begin());
+        return decode_status::success;
     };
     expect_contents(read(network()));
 }
@@ -374,14 +378,14 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
         };
         if (!schedule(request)) return decode_status::failure;
         const auto batch = arrivals->wait_pop();
-        if (!batch || response_data(*batch).size() != 2) return decode_status::failure;
-        for (size_t i = 0; i < response_data(*batch).size(); ++i)
+        if (!batch || std::get<AggregateResponse>(batch->payload).data.size() != 2) return decode_status::failure;
+        for (size_t i = 0; i < std::get<AggregateResponse>(batch->payload).data.size(); ++i)
         {
-            EXPECT_EQ(response_data(*batch)[i].data(), request.outputs[i].data());
-            expect_contents(std::as_bytes(response_data(*batch)[i]));
+            EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[i].data(), request.outputs[i].data());
+            expect_contents(std::as_bytes(std::get<AggregateResponse>(batch->payload).data[i]));
         }
         EXPECT_FALSE(arrivals->try_pop());
-        std::ranges::copy(std::as_bytes(response_data(*batch).front()), output.begin());
+        std::ranges::copy(std::as_bytes(std::get<AggregateResponse>(batch->payload).data.front()), output.begin());
         return decode_status::success;
     };
     expect_contents(read(network()));

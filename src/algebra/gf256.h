@@ -9,7 +9,7 @@
 
 class GF256
 {
-    static constexpr size_t DEFAULT_BLOCK_SIZE = 16 * 1024;
+    static constexpr size_t DEFAULT_BLOCK_SIZE = 4 * 1024;
 
     // GF(256): polynomial 0x11D, primitive element 0x02.
     inline static const __m256i fma_mask = _mm256_set1_epi8(0x0F);
@@ -798,7 +798,7 @@ public:
     // just one 256-byte row. Generated at compile time, shared across callers.
     static const std::array<uint8_t, 256> &multiplication_table(uint8_t factor)
     {
-        alignas(64) static constexpr auto tables = []
+        alignas(32) static constexpr auto tables = []
         {
             std::array<std::array<uint8_t, 256>, 256> result{};
             for (std::size_t a = 0; a < result.size(); ++a)
@@ -911,6 +911,17 @@ public:
                 const auto lo = lo_nib(coeff[j]);
                 const auto hi = hi_nib(coeff[j]);
                 size_t i = begin;
+                for (; end - i >= 64; i += 64)
+                {
+                    auto first = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(out.data() + i));
+                    auto second = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(out.data() + i + 32));
+                    const auto input_first = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in[j].data() + i));
+                    const auto input_second = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in[j].data() + i + 32));
+                    fma_avx2(first, input_first, lo, hi);
+                    fma_avx2(second, input_second, lo, hi);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out.data() + i), first);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out.data() + i + 32), second);
+                }
                 for (; end - i >= 32; i += 32)
                 {
                     auto value = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(out.data() + i));
