@@ -413,6 +413,6 @@ namespace benchmark
             << "Network: machine=" << options.machine_speed << " kb/us, rack=" << options.rack_speed
             << " kb/us in each direction; background blocked fraction=uniform["
             << options.background_min << ", " << options.background_max << "]\n"
-            << "One repair worker; fixed background scenario per trial; local transfers are immediate.\n";
+            << "Background load stays fixed during each trial. Local transfers are immediate.\n";
     }
 }

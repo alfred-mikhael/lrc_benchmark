@@ -20,9 +20,12 @@ namespace
     void measure_repair(Recoverable &storage, const ErasureCode &code,
                         const StorageConditions &conditions, DeliveryScheduler &scheduler,
                         NetworkConditions scenario, MachineSelectionPolicy &selection,
-                        ShardId target, std::span<const std::byte> expected, Measurements &measurements)
+                        ShardId target, std::span<const std::byte> expected,
+                        Measurements &wall_clock, Measurements &simulated)
     {
-        // Scenario copying/sampling and worker startup are outside this timer.
+        const auto simulated_ms = [&scheduler] {
+            return std::chrono::duration<double, std::milli>(scheduler.now().time_since_epoch()).count();
+        };
         std::span<const std::byte> result;
         const auto start = Clock::now();
         try
@@ -34,10 +37,12 @@ namespace
             const double duration = elapsed_ms(start);
             const std::string_view reason = error.what();
             if (reason != "Shard repair failed" && reason != "No eligible machine") throw;
-            measurements.failure.push_back(duration);
+            wall_clock.failure.push_back(duration);
+            simulated.failure.push_back(simulated_ms());
             return;
         }
-        measurements.success.push_back(elapsed_ms(start));
+        wall_clock.success.push_back(elapsed_ms(start));
+        simulated.success.push_back(simulated_ms());
         verify_output(result, expected);
     }
 
@@ -52,25 +57,27 @@ namespace
         initialize_data(storage, code, options);
         std::vector<std::span<const std::byte>> originals;
         for (size_t id = 0; id < code.num_data_shards(); ++id)
-            originals.push_back(storage.read_shard({0}, {id}, code, conditions, scheduler, {}, selection));
+            originals.push_back(storage.read_shard({0}, {id}, code, conditions, scheduler, topology, selection));
 
         std::mt19937_64 target_generator(options.target_seed);
-        Measurements measurements(options.repetitions);
+        Measurements wall_clock(options.repetitions), simulated(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
             const auto target = choose_offline_target(conditions, code.num_data_shards(), options.node_failure,
-                target_generator, measurements.time_steps, options.rack_failure);
+                target_generator, wall_clock.time_steps, options.rack_failure);
             auto scenario = topology;
             scenario.sample_background_load(background);
             measure_repair(storage, code, conditions, scheduler, std::move(scenario), selection,
-                           target, originals[target.id], measurements);
+                           target, originals[target.id], wall_clock, simulated);
         }
-        std::cout << "End-to-end repair (" << options.code << "): wall-clock time including endpoint selection,"
-                     " output clearing, transfers, computation, decoding, and scheduler cleanup.\n"
-                     "Encoding, failure/background sampling, scenario copying, worker startup, and verification excluded.\n"
+        std::cout << "End-to-end repair (" << options.code << "): wall-clock time includes endpoint selection,"
+                     " output clearing, event processing, computation, decoding, and scheduler cleanup.\n"
+                     "Encoding, failure/background sampling, scenario copying, and verification excluded.\n"
                   << "CRS_REDUNDANCY=" << CRS_REDUNDANCY << ", Cauchy strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
         print_network_configuration(options);
-        print_summary("End-to-end", code, measurements, options);
+        print_summary("Wall-clock runtime", code, wall_clock, options);
+        print_statistics("Simulated success latency", simulated.success);
+        print_statistics("Simulated failure latency", simulated.failure);
     }
 }
 
