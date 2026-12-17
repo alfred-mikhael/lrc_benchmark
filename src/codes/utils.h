@@ -28,7 +28,7 @@ inline std::span<const uint8_t> to_uint8_span(std::span<const std::byte> bytes)
 // On early closure, responses already consumed are not restored. If the queue
 // stays open without enough arrivals, this blocks. Extra responses remain queued.
 // Reserve metadata storage before consuming anything; allocation errors propagate.
-// Returned views still borrow their original buffers and do not extend their life.
+// Returned responses retain shared buffers. Bare spans still need an external owner.
 inline std::optional<std::vector<RepairResponse>> receive_n(ShardQueue &arrivals, size_t n)
 {
     std::vector<RepairResponse> responses;
@@ -65,11 +65,11 @@ inline std::vector<ShardId> get_missing_ids(std::span<const ShardId> present, si
 // owns the arrays; construct views with {buffer.get(), shard_size} as needed.
 // Zero n returns no buffers; zero shard_size returns n empty allocations.
 // Allocation errors propagate, releasing any buffers already allocated.
-inline std::vector<std::unique_ptr<uint8_t[]>> allocate_shard_buffer(size_t n, size_t shard_size)
+inline std::vector<std::shared_ptr<uint8_t[]>> allocate_shard_buffer(size_t n, size_t shard_size)
 {
-    std::vector<std::unique_ptr<uint8_t[]>> buffers;
+    std::vector<std::shared_ptr<uint8_t[]>> buffers;
     buffers.reserve(n);
     for (size_t i = 0; i < n; ++i)
-        buffers.push_back(std::make_unique<uint8_t[]>(shard_size));
+        buffers.push_back(std::make_shared<uint8_t[]>(shard_size));
     return buffers;
 }

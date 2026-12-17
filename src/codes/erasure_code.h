@@ -76,16 +76,9 @@ public:
     // waiting for end-of-input. Return failure if insufficient helpers exist.
     // Success means output is reconstructed; output is unspecified on failure.
     // All decoding workers finish before return. The caller finalizes delivery
-    // on return or exception. The code owns aggregation buffers as workspace;
-    // their allocations must survive repair returning/throwing until the
-    // enclosing read_shard finishes delivery cleanup. Only their computation
-    // callbacks may modify them before publication; afterward leave their bytes
-    // unchanged until delivery cleanup finishes. Completions borrow
-    // const views of these buffers, with the request ID identifying each result.
-    // Computation closures must own their coefficients and other local metadata
-    // by value. Do not capture repair stack variables by reference. Keep the code
-    // object and its workspace alive until cleanup completes, and do not begin
-    // another repair using that workspace before then.
+    // on return or exception. Each request shares its aggregation buffers with
+    // the operation and its response. Only the computation may write them before
+    // publication. Capture coefficients and any shared dependencies by value.
     [[nodiscard]] virtual decode_status repair(
         ShardId target_shard,
         std::shared_ptr<ShardQueue> arrivals,

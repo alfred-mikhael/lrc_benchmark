@@ -4,27 +4,39 @@
 #include <span>
 #include <variant>
 
-typedef struct shard
+struct shard
 {
     ShardId shard_id;
-    // Borrowed data: publication does not transfer ownership. Keep storage alive
-    // and unchanged until the consumer has finished processing it.
+    // Decoder views extracted from responses retain their backing storage.
     std::span<const std::byte> bytes;
+    std::shared_ptr<const uint8_t[]> owner{};
 
     const std::byte *data() const noexcept { return bytes.data(); }
-} shard;
+};
+
+struct DeliveredShard
+{
+    ShardId shard_id;
+    std::shared_ptr<const uint8_t[]> data;
+};
 
 struct DirectShardResponse
 {
-    // Same order as the request's shard_ids. Views borrow the source storage.
-    std::vector<shard> data;
+    std::vector<DeliveredShard> data;
+    size_t shard_size = 0;
+
+    // The decoder can retain this view after releasing the response.
+    shard view(size_t index) const
+    {
+        const auto &source = data.at(index);
+        return {source.shard_id, std::as_bytes(std::span(source.data.get(), shard_size)), source.data};
+    }
 };
 
 struct AggregateResponse
 {
-    // Computed outputs, including computations performed at reconstruction.
-    // These views borrow the request's output storage and have no shard identity.
-    std::vector<std::span<const uint8_t>> data;
+    std::vector<std::shared_ptr<const uint8_t[]>> data;
+    size_t shard_size = 0;
 };
 
 struct RepairResponse
@@ -33,17 +45,15 @@ struct RepairResponse
     std::variant<DirectShardResponse, AggregateResponse> payload;
 };
 
-// Build a completion after the request's computation and transfers finish.
-// Copies metadata only. All referenced bytes must remain alive and unchanged
-// until the consumer has finished processing the response.
-inline RepairResponse make_repair_response(
-    const RepairRequest &request, std::span<const std::span<const uint8_t>> inputs)
+// Share only the allocations delivered to the decoder.
+inline RepairResponse make_repair_response(const RepairRequest &request)
 {
     if (request.compute)
-        return {request.id, AggregateResponse{{request.outputs.begin(), request.outputs.end()}}};
+        return {request.id, AggregateResponse{{request.outputs.begin(), request.outputs.end()}, request.shard_size}};
     DirectShardResponse response;
-    for (size_t i = 0; i < inputs.size(); ++i)
-        response.data.push_back({request.shard_ids.at(i), std::as_bytes(inputs[i])});
+    response.shard_size = request.shard_size;
+    for (size_t i = 0; i < request.inputs.size(); ++i)
+        response.data.push_back({request.shard_ids.at(i), request.inputs[i]});
     return {request.id, std::move(response)};
 }
 

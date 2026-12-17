@@ -10,7 +10,9 @@ class AzureRepairTest : public ::testing::Test
 {
 protected:
     AzureLRC code{1};
-    std::array<std::array<uint8_t, 33>, 16> buffers{};
+    using Buffers = std::array<std::array<uint8_t, 33>, 16>;
+    std::shared_ptr<Buffers> storage = std::make_shared<Buffers>();
+    Buffers &buffers = *storage;
 
     void SetUp() override
     {
@@ -35,7 +37,7 @@ protected:
         std::vector<RepairResponse> pending;
         std::set<RequestId> ids;
         std::array<std::byte, 33> output{};
-        auto schedule = [&](const RepairRequest &request) {
+        auto schedule = [&](RepairRequest request) {
             EXPECT_TRUE(request.outputs.empty());
             EXPECT_FALSE(request.compute);
             EXPECT_TRUE(ids.insert(request.id).second);
@@ -43,10 +45,11 @@ protected:
             const auto source = request.shard_ids.front();
             EXPECT_NE(source, ShardId{target});
             EXPECT_EQ(request.rack_id, locate(source).rack_id);
-            const std::array<std::span<const uint8_t>, 1> inputs{buffers[source.id]};
-            auto response = make_repair_response(request, inputs);
+            request.inputs.emplace_back(storage, buffers[source.id].data());
+            request.shard_size = buffers[source.id].size();
+            auto response = make_repair_response(request);
             const auto &helper = std::get<DirectShardResponse>(response.payload).data.front();
-            EXPECT_EQ(helper.data(), std::as_bytes(std::span(buffers[source.id])).data());
+            EXPECT_EQ(helper.data.get(), buffers[source.id].data());
             pending.push_back(std::move(response));
             if (pending.size() == expected)
                 for (auto it = pending.rbegin(); it != pending.rend(); ++it)
@@ -78,10 +81,11 @@ TEST_F(AzureRepairTest, RejectsMismatchedIdsKindsAndDuplicateArrivals)
     {
         auto queue = std::make_shared<ShardQueue>();
         std::array<std::byte, 33> output{};
-        auto schedule = [&](const RepairRequest &request) {
+        auto schedule = [&](RepairRequest request) {
             const auto source = request.shard_ids.front();
-            const std::array<std::span<const uint8_t>, 1> inputs{buffers[source.id]};
-            auto response = make_repair_response(request, inputs);
+            request.inputs.emplace_back(storage, buffers[source.id].data());
+            request.shard_size = buffers[source.id].size();
+            auto response = make_repair_response(request);
             if (invalid == 0) response.id = RequestId{99};
             if (invalid == 1) response.payload = AggregateResponse{};
             if (invalid == 2) std::get<DirectShardResponse>(response.payload).data.front().shard_id = ShardId{0};

@@ -68,7 +68,6 @@ decode_status ReedSolomonCode::repair(
         return decode_status::failure;
     if (output.empty())
         return decode_status::success;
-    repair_buffers.clear();
     if constexpr (CRS_REDUNDANCY > 0)
         return repair_from_shards(*this, target_shard,
             std::move(requests), *arrivals, output, schedule_rack_request);
@@ -78,7 +77,7 @@ decode_status ReedSolomonCode::repair(
             GF256::fma_avx2(outputs.front(), inputs, factors, threads);
         };
     };
-    return repair_from_racks(k, repair_buffers, enc, make_computation,
+    return repair_from_racks(k, enc, make_computation,
         target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
 }
 

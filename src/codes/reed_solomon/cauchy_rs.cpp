@@ -232,7 +232,6 @@ decode_status CauchyReedSolomonCode::repair(
         return decode_status::failure;
     if (output.empty())
         return decode_status::success;
-    repair_buffers.clear();
     if constexpr (CRS_REDUNDANCY > 0)
         return repair_from_shards(*this, target_shard,
             std::move(requests), *arrivals, output, schedule_rack_request);
@@ -245,6 +244,6 @@ decode_status CauchyReedSolomonCode::repair(
             aggregate_rack(inputs, outputs.front(), factors, width, strips, threads);
         };
     };
-    return repair_from_racks(k, repair_buffers, encoding, make_computation,
+    return repair_from_racks(k, encoding, make_computation,
         target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
 }

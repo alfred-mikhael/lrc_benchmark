@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -26,13 +27,9 @@ struct RepairRequest
     // Helper shards in rack_id, in the order compute() expects its inputs.
     // Do not repeat a shard or include the shard being reconstructed.
     std::vector<ShardId> shard_ids;
-    // Buffers for compute() to fill. The code owns their memory; each view must
-    // be nonempty and must not overlap another output, including those of other
-    // outstanding requests. Keep the buffers alive through scheduler cleanup,
-    // even if repair fails. After computation, leave their contents unchanged
-    // until delivery and decoding finish. The decoder may read them only after
-    // receiving their completion from ShardQueue.
-    std::vector<std::span<uint8_t>> outputs;
+    // Each output owns at least shard_size writable bytes. Outputs must not
+    // overlap pending buffers. Only compute may write them before publication.
+    std::vector<std::shared_ptr<uint8_t[]>> outputs;
     // Called by the repair worker once all inputs arrive. Cancellation can skip
     // computations that have not started. Copy needed metadata into the callback;
     // keep any referenced objects alive until scheduler cleanup finishes.
@@ -48,6 +45,22 @@ struct RepairRequest
     // Assigned by the caller; unique among requests within one repair operation.
     // The completion echoes this ID regardless of response payload or order.
     RequestId id{};
+
+    // Resolved before scheduler submission, in shard_ids order. Every pointer
+    // must keep at least shard_size bytes alive, including for aliased slices.
+    std::vector<std::shared_ptr<const uint8_t[]>> inputs{};
+    size_t shard_size = 0;
+
+    // Temporary views for computation. Keep this request alive while using them.
+    template <typename T>
+    auto views(const std::vector<std::shared_ptr<T[]>> &buffers) const
+    {
+        std::vector<std::span<T>> result;
+        result.reserve(buffers.size());
+        for (const auto &buffer : buffers)
+            result.emplace_back(buffer.get(), shard_size);
+        return result;
+    }
 
     static RepairRequest direct(RackId rack_id, ShardId shard_id)
     {

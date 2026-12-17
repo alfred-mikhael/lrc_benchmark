@@ -290,14 +290,14 @@ decode_status AzureLRC::repair(
             return decode_status::failure;
         }
         const auto *batch = std::get_if<DirectShardResponse>(&response.payload);
-        if (!batch || batch->data.size() != 1)
+        if (!batch || batch->data.size() != 1 || !batch->data.front().data || batch->shard_size != output.size())
         {
             EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_payload request=" << response.id.id);
             return decode_status::failure;
         }
-        const auto &helper = batch->data.front();
-        if (helper.shard_id != available[response.id.id] || helper.bytes.size() != output.size())
+        const auto helper = batch->view(0);
+        if (helper.shard_id != available[response.id.id])
         {
             EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_helper request=" << response.id.id << " shard=" << helper.shard_id.id

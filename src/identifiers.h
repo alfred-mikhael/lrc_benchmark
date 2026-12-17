@@ -36,6 +36,14 @@ struct RequestId
     auto operator<=>(const RequestId &) const = default;
 };
 
+// Assigned by a scheduler, independently of caller-supplied RequestId values.
+// Values must not be reused for another operation when that scheduler is reused.
+struct OperationId
+{
+    size_t id;
+    auto operator<=>(const OperationId &) const = default;
+};
+
 // Shard IDs are local to an extent; machine IDs are local to a rack.
 struct ShardAddress
 {

@@ -26,12 +26,12 @@ namespace
         return padding_units * layout.pad_to;
     }
 
-    std::vector<std::unique_ptr<std::byte[]>> allocate_shards(size_t count, size_t bytes)
+    std::vector<std::shared_ptr<std::byte[]>> allocate_shards(size_t count, size_t bytes)
     {
-        std::vector<std::unique_ptr<std::byte[]>> shards;
+        std::vector<std::shared_ptr<std::byte[]>> shards;
         shards.reserve(count);
         for (size_t i = 0; i < count; ++i)
-            shards.push_back(std::make_unique<std::byte[]>(bytes));
+            shards.push_back(std::make_shared<std::byte[]>(bytes));
         return shards;
     }
 
@@ -158,14 +158,13 @@ void Recoverable::write(std::byte byte, size_t offset)
     extents.at(offset / extent_size).data_shards.at(local / bytes)[local % bytes] = byte;
 }
 
-std::span<const std::byte> Recoverable::read_available_shard(
+std::shared_ptr<const std::byte[]> Recoverable::read_available_shard(
     ExtentId extent_number, ShardId shard_number) const
 {
-    const auto bytes = shard_bytes(extent_size, layout.value());
     const auto &item = extents.at(extent_number.id);
-    if (shard_number.id < layout->num_data_shards)
-        return {item.data_shards.at(shard_number.id).get(), bytes};
-    return {item.parity_shards.at(shard_number.id - layout->num_data_shards).get(), bytes};
+    if (shard_number.id < layout.value().num_data_shards)
+        return item.data_shards.at(shard_number.id);
+    return item.parity_shards.at(shard_number.id - layout->num_data_shards);
 }
 
 MachineLocation Recoverable::find_reconstruction_node(
@@ -185,11 +184,14 @@ MachineLocation Recoverable::find_reconstruction_node(
 }
 
 bool Recoverable::schedule_repair_request(
-    ExtentId extent_number, const RepairRequest &request,
+    ExtentId extent_number, RepairRequest request,
     const StorageConditions &conditions, DeliveryScheduler &scheduler,
     MachineLocation reconstruction, MachineSelectionPolicy &selection) const
 {
-    std::vector<std::span<const uint8_t>> inputs;
+    const auto bytes = shard_bytes(extent_size, layout.value());
+    if ((!request.outputs.empty() || request.shard_size) && request.shard_size != bytes)
+        throw std::invalid_argument("Repair shard size differs from storage");
+    request.shard_size = bytes;
     std::vector<MachineLocation> sources;
     bool available = true;
     for (const auto source : request.shard_ids)
@@ -202,7 +204,7 @@ bool Recoverable::schedule_repair_request(
         EC_LOG("DEBUG", "event=helper_checked extent=" << extent_number.id << " shard=" << source.id
             << " machine=" << location.rack_id.id << ':' << location.machine_id.id
             << " available=" << conditions.get_machine_status(location));
-        inputs.emplace_back(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+        request.inputs.emplace_back(data, reinterpret_cast<const uint8_t *>(data.get()));
         sources.push_back(location);
     }
     if (!available)
@@ -210,7 +212,7 @@ bool Recoverable::schedule_repair_request(
     std::optional<MachineLocation> aggregation;
     if (request.mode == RepairMode::aggregated)
         aggregation = select_machine(sources, selection);
-    scheduler.schedule_rack_request(request, std::move(sources), std::move(inputs),
+    scheduler.schedule_rack_request(std::move(request), std::move(sources),
                                     reconstruction, aggregation);
     return true;
 }
@@ -223,7 +225,8 @@ std::span<const std::byte> Recoverable::read_shard(
 {
     EC_LOG("DEBUG", "event=read_start recoverable=" << this << " scheduler=" << &scheduler
         << " extent=" << extent_number.id << " target=" << shard_number.id);
-    const auto stored = read_available_shard(extent_number, shard_number);
+    const auto storage = read_available_shard(extent_number, shard_number);
+    const std::span<const std::byte> stored(storage.get(), shard_bytes(extent_size, *layout));
     const auto reconstruction = find_reconstruction_node(extent_number, shard_number, conditions, selection);
     if (conditions.get_machine_status(conditions.get_shard_location({extent_number, shard_number})))
     {

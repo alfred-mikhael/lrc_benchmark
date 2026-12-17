@@ -56,8 +56,11 @@ inline decode_status receive_shards(
         const auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
         if (!direct || direct->data.empty())
             return decode_status::failure;
-        for (const auto &source : direct->data)
+        for (size_t i = 0; i < direct->data.size(); ++i)
         {
+            if (!direct->data[i].data)
+                return decode_status::failure;
+            const auto source = direct->view(i);
             EC_LOG("DEBUG", "event=consume_shard queue=" << &arrivals << " shard=" << source.shard_id.id
                 << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.bytes.size());
             if (source.shard_id.id >= num_data_shards)
@@ -179,20 +182,19 @@ inline decode_status repair_from_shards(
 
 template <typename Encoding>
 decode_status repair_from_racks(
-    size_t k, std::vector<std::unique_ptr<uint8_t[]>> &repair_buffers,
+    size_t k,
     const Encoding &encoding,
     const std::function<RepairComputation(std::vector<uint8_t>)> &make_computation,
     ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
     const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
-    repair_buffers = allocate_shard_buffer(requests.size(), output.size());
     size_t offset = 0;
-    size_t buffer_index = 0;
     for (auto &request : requests)
     {
         request.mode = RepairMode::aggregated;
-        request.outputs.emplace_back(repair_buffers[buffer_index++].get(), output.size());
+        request.shard_size = output.size();
+        request.outputs.push_back(std::make_shared<uint8_t[]>(request.shard_size));
         std::vector<uint8_t> factors(coefficients.begin() + offset,
                                      coefficients.begin() + offset + request.shard_ids.size());
         offset += request.shard_ids.size();
@@ -212,12 +214,12 @@ decode_status repair_from_racks(
             std::none_of(requests.begin(), requests.end(), [&](const auto &request) { return request.id == batch.id; }))
             return decode_status::failure;
         const auto *aggregate = std::get_if<AggregateResponse>(&batch.payload);
-        if (!aggregate || aggregate->data.size() != 1 || aggregate->data.front().size() != output.size())
+        if (!aggregate || aggregate->data.size() != 1 || !aggregate->data.front() || aggregate->shard_size != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_aggregate queue=" << &arrivals << " index=" << received
-            << " buffer=" << static_cast<const void *>(aggregate->data.front().data())
-            << " bytes=" << aggregate->data.front().size());
-        xor_avx2(destination, aggregate->data.front());
+            << " buffer=" << static_cast<const void *>(aggregate->data.front().get())
+            << " bytes=" << aggregate->shard_size);
+        xor_avx2(destination, std::span(aggregate->data.front().get(), aggregate->shard_size));
     }
     return decode_status::success;
 }

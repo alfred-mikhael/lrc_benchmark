@@ -97,12 +97,12 @@ decode_status ReplicaCode::repair(
             return decode_status::failure;
         const auto *batch = std::get_if<DirectShardResponse>(&received->payload);
         if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != ShardId{source} ||
-            batch->data.front().bytes.size() != output.size())
+            !batch->data.front().data || batch->shard_size != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_replica queue=" << arrivals.get() << " shard=" << source
-            << " buffer=" << static_cast<const void *>(batch->data.front().data())
-            << " bytes=" << batch->data.front().bytes.size());
-        std::ranges::copy(batch->data.front().bytes, output.begin());
+            << " buffer=" << static_cast<const void *>(batch->data.front().data.get())
+            << " bytes=" << batch->shard_size);
+        std::ranges::copy(batch->view(0).bytes, output.begin());
         return decode_status::success;
     }
     return decode_status::failure;

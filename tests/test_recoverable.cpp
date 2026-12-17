@@ -18,7 +18,7 @@ using namespace std::chrono_literals;
 class ControlledCode : public ErasureCode
 {
 public:
-    mutable std::vector<std::unique_ptr<uint8_t[]>> buffers;
+    mutable std::vector<std::shared_ptr<uint8_t[]>> buffers;
     std::function<decode_status(std::shared_ptr<ShardQueue>, std::span<std::byte>,
                                RackRequestScheduler)> on_repair;
 
@@ -42,8 +42,9 @@ public:
     RepairRequest request(RepairMode mode, RackId rack, std::vector<ShardId> ids) const
     {
         RepairRequest result{mode, rack, std::move(ids), {}, {}};
-        buffers.push_back(std::make_unique<uint8_t[]>(8));
-        result.outputs.emplace_back(buffers.back().get(), 8);
+        buffers.push_back(std::make_shared<uint8_t[]>(8));
+        result.shard_size = 8;
+        result.outputs.push_back(buffers.back());
         result.compute = [](auto inputs, auto outputs) {
             std::ranges::copy(inputs.front(), outputs.front().begin());
         };
@@ -111,7 +112,7 @@ protected:
     {
         auto batch = arrivals->wait_pop();
         if (!batch) return decode_status::failure;
-        std::ranges::copy(std::as_bytes(std::get<AggregateResponse>(batch->payload).data.front()), output.begin());
+        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), output.begin());
         return decode_status::success;
     }
 };
@@ -265,9 +266,9 @@ TEST_F(RecoverableTest, DirectRequestCanDeliverUnmodifiedInput)
         if (!schedule(RepairRequest{RepairMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
         const auto batch = arrivals->wait_pop();
         if (!batch) return decode_status::failure;
-        const auto &helpers = std::get<DirectShardResponse>(batch->payload).data;
-        if (helpers.size() != 1) return decode_status::failure;
-        std::ranges::copy(helpers.front().bytes, output.begin());
+        const auto &helpers = std::get<DirectShardResponse>(batch->payload);
+        if (helpers.data.size() != 1) return decode_status::failure;
+        std::ranges::copy(helpers.view(0).bytes, output.begin());
         return decode_status::success;
     };
     expect_contents(read(network()));
@@ -381,11 +382,11 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
         if (!batch || std::get<AggregateResponse>(batch->payload).data.size() != 2) return decode_status::failure;
         for (size_t i = 0; i < std::get<AggregateResponse>(batch->payload).data.size(); ++i)
         {
-            EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[i].data(), request.outputs[i].data());
-            expect_contents(std::as_bytes(std::get<AggregateResponse>(batch->payload).data[i]));
+            EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[i].get(), request.outputs[i].get());
+            expect_contents(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data[i].get(), 8)));
         }
         EXPECT_FALSE(arrivals->try_pop());
-        std::ranges::copy(std::as_bytes(std::get<AggregateResponse>(batch->payload).data.front()), output.begin());
+        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), output.begin());
         return decode_status::success;
     };
     expect_contents(read(network()));
@@ -413,7 +414,7 @@ TEST_F(RecoverableTest, RejectedStartDoesNotCancelExistingSchedulerSession)
     auto existing = std::make_shared<ShardQueue>();
     scheduler.start(existing, network());
     EXPECT_THROW(read(network()), std::logic_error);
-    scheduler.schedule_rack_request({RepairMode::direct, {7}, {}, {}, {}}, {}, {}, {{7}, {1}});
+    scheduler.schedule_rack_request({RepairMode::direct, {7}, {}, {}, {}}, {}, {{7}, {1}});
     scheduler.wait();
     EXPECT_TRUE(existing->wait_pop().has_value());
     EXPECT_FALSE(existing->wait_pop());

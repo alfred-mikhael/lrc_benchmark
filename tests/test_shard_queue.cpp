@@ -2,7 +2,13 @@
 #include <thread>
 #include <array>
 
-namespace { constexpr std::array<uint8_t, 5> values{1, 2, 3, 4, 5}; }
+namespace
+{
+    AggregateResponse single(uint8_t value)
+    {
+        return {{std::make_shared<uint8_t[]>(1, value)}, 1};
+    }
+}
 #include <future>
 #include <latch>
 #include <gtest/gtest.h>
@@ -25,30 +31,30 @@ TEST(ShardQueueTest, RejectsPushAfterRepeatedClosure)
 TEST(ShardQueueTest, WaitPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(0, 1)}}});
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(1, 1)}}});
+    queue.push({RequestId{7}, single(1)});
+    queue.push({RequestId{7}, single(2)});
     queue.close();
     auto first = queue.wait_pop();
     ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(first->payload).data.front().front(), 1u);
+    EXPECT_EQ(std::get<AggregateResponse>(first->payload).data.front()[0], 1u);
     auto second = queue.wait_pop();
     ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front().front(), 2u);
+    EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front()[0], 2u);
     EXPECT_FALSE(queue.wait_pop().has_value());
 }
 
 TEST(ShardQueueTest, TryPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(0, 1)}}});
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(1, 1)}}});
+    queue.push({RequestId{7}, single(1)});
+    queue.push({RequestId{7}, single(2)});
     queue.close();
     auto first = queue.try_pop();
     ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(first->payload).data.front().front(), 1u);
+    EXPECT_EQ(std::get<AggregateResponse>(first->payload).data.front()[0], 1u);
     auto second = queue.try_pop();
     ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front().front(), 2u);
+    EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front()[0], 2u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
@@ -62,40 +68,40 @@ TEST(ShardQueueTest, WaitPopCalledBeforePush)
         return queue.wait_pop(); });
     // Synchronizes consumer startup, not the exact entry into cv.wait().
     started.wait();
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(2, 1)}}});
+    queue.push({RequestId{7}, single(3)});
     auto result = consumer.get();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().front(), 3u);
+    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 3u);
 }
 
 TEST(ShardQueueTest, TryPopCalledBeforePush)
 {
     ShardQueue queue;
     EXPECT_FALSE(queue.try_pop().has_value());
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(2, 1)}}});
+    queue.push({RequestId{7}, single(3)});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().front(), 3u);
+    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 3u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
 TEST(ShardQueueTest, TryPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(3, 1)}}});
+    queue.push({RequestId{7}, single(4)});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().front(), 4u);
+    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 4u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
 TEST(ShardQueueTest, WaitPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, AggregateResponse{{std::span(values).subspan(4, 1)}}});
+    queue.push({RequestId{7}, single(5)});
     auto result = queue.wait_pop();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().front(), 5u);
+    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 5u);
     EXPECT_FALSE(queue.try_pop().has_value());
 }
 
@@ -123,19 +129,21 @@ TEST(ShardQueueTest, TryPopDoesNothingOnClosed)
 TEST(ShardQueueTest, PublishesCompletedBuffersAndDistinguishesReadinessFromClosure)
 {
     ShardQueue queue;
-    std::array<uint8_t, 2> first{}, second{};
+    auto first = std::make_shared<uint8_t[]>(2), second = std::make_shared<uint8_t[]>(2);
     std::jthread producer([&] {
-        first = {12, 34};
-        second = {56, 78};
-        queue.push({RequestId{8}, AggregateResponse{{first, second}}});
+        first[0] = 12;
+        first[1] = 34;
+        second[0] = 56;
+        second[1] = 78;
+        queue.push({RequestId{8}, AggregateResponse{{first, second}, 2}});
         queue.push({});
         queue.close();
     });
     const auto batch = queue.wait_pop();
     ASSERT_TRUE(batch);
     ASSERT_EQ(std::get<AggregateResponse>(batch->payload).data.size(), 2u);
-    EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[0].data(), first.data());
-    EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[1].data(), second.data());
+    EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[0].get(), first.get());
+    EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[1].get(), second.get());
     EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[0][0], 12u);
     EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[1][1], 78u);
     const auto ready = queue.wait_pop();

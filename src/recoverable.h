@@ -26,14 +26,13 @@ private:
     std::vector<struct extent> extents;
     std::unique_ptr<std::byte[]> output;
 
-    // Returns a borrowed view into extent storage without initiating repair or
-    // scheduling delivery. Requires an installed layout, valid indices, and
-    // availability already established by the caller.
-    std::span<const std::byte> read_available_shard(
+    // Share the shard allocation without initiating repair or checking availability.
+    // Requires an installed layout and valid indices.
+    std::shared_ptr<const std::byte[]> read_available_shard(
         ExtentId extent_number, ShardId shard_number) const;
 
     bool schedule_repair_request(
-        ExtentId extent_number, const RepairRequest &request,
+        ExtentId extent_number, RepairRequest request,
         const StorageConditions &conditions, DeliveryScheduler &scheduler,
         MachineLocation reconstruction, MachineSelectionPolicy &selection) const;
 
@@ -100,6 +99,6 @@ public:
 
 struct extent
 {
-    std::vector<std::unique_ptr<std::byte[]>> data_shards;
-    std::vector<std::unique_ptr<std::byte[]>> parity_shards;
+    std::vector<std::shared_ptr<std::byte[]>> data_shards;
+    std::vector<std::shared_ptr<std::byte[]>> parity_shards;
 };

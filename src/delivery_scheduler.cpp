@@ -9,8 +9,14 @@
 namespace
 {
     void validate_request(const RepairRequest &request, const std::vector<MachineLocation> &sources,
-                          size_t input_count, std::optional<MachineLocation> aggregation)
+                          std::optional<MachineLocation> aggregation)
     {
+        const auto input_count = request.inputs.size();
+        auto invalid = [](const auto &buffer) { return !buffer || buffer.use_count() == 0; };
+        if (std::ranges::any_of(request.inputs, invalid) || std::ranges::any_of(request.outputs, invalid))
+            throw std::invalid_argument("Buffers require shared storage");
+        if (!request.outputs.empty() && !request.shard_size)
+            throw std::invalid_argument("Output buffers must be nonempty");
         if (sources.size() != input_count || input_count != request.shard_ids.size())
             throw std::invalid_argument("Sources, inputs and shard IDs must have equal lengths");
         if (request.mode != RepairMode::direct && request.mode != RepairMode::aggregated)
@@ -31,21 +37,18 @@ namespace
 
     size_t output_size(const RepairRequest &request)
     {
-        size_t total = 0;
-        for (auto output : request.outputs)
-        {
-            if (output.empty())
-                throw std::invalid_argument("Output views must be nonempty");
-            if (output.size() > std::numeric_limits<size_t>::max() - total)
-                throw std::overflow_error("Output byte count overflow");
-            total += output.size();
-        }
-        return total;
+        if (request.shard_size && request.outputs.size() > std::numeric_limits<size_t>::max() / request.shard_size)
+            throw std::overflow_error("Output byte count overflow");
+        return request.outputs.size() * request.shard_size;
     }
 }
 
-DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count)
+DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count,
+                                     std::optional<Clock::duration> computation_duration)
+    : computation_duration_(computation_duration)
 {
+    if (computation_duration_ && *computation_duration_ < Clock::duration::zero())
+        throw std::invalid_argument("Computation duration must be nonnegative");
     if (repair_worker_count == 0)
         throw std::invalid_argument("Repair worker count must be positive");
     repair_workers_.reserve(repair_worker_count);
@@ -63,6 +66,32 @@ DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count)
         stop_workers();
         throw;
     }
+}
+
+std::shared_ptr<Event> DeliveryScheduler::pop_event()
+{
+    if (events_.empty())
+        return {};
+    auto event = events_.top();
+    events_.pop();
+    return event;
+}
+
+DeliveryScheduler::ComputationResult DeliveryScheduler::execute_computation(
+    const std::function<void()> &callback) const
+{
+    const auto start = Clock::now();
+    std::exception_ptr error;
+    try
+    {
+        callback();
+    }
+    catch (...)
+    {
+        error = std::current_exception();
+    }
+    const auto elapsed = Clock::now() - start;
+    return {computation_duration_.value_or(elapsed), error};
 }
 
 DeliveryScheduler::~DeliveryScheduler()
@@ -109,16 +138,16 @@ void DeliveryScheduler::start(std::shared_ptr<ShardQueue> arrivals, NetworkCondi
 }
 
 void DeliveryScheduler::schedule_rack_request(RepairRequest request,
-                                              std::vector<MachineLocation> sources, std::vector<std::span<const uint8_t>> inputs,
+                                              std::vector<MachineLocation> sources,
                                               MachineLocation reconstruction, std::optional<MachineLocation> aggregation)
 {
-    validate_request(request, sources, inputs.size(), aggregation);
+    validate_request(request, sources, aggregation);
     output_size(request);
     std::lock_guard guard(mutex_);
     if (state_ != State::accepting || cancelled_)
         throw std::logic_error("Session is not accepting submissions");
     auto operation = std::make_shared<Operation>(Operation{next_operation_id_++,
-                                                           std::move(request), std::move(sources), std::move(inputs), reconstruction, aggregation});
+                                                           std::move(request), std::move(sources), reconstruction, aggregation});
 
     EC_LOG("DEBUG", "event=request operation=" << operation->id
         << " mode=" << static_cast<int>(operation->request.mode)
@@ -128,11 +157,11 @@ void DeliveryScheduler::schedule_rack_request(RepairRequest request,
     if (aggregation)
         EC_LOG("DEBUG", "event=aggregation operation=" << operation->id << " machine="
             << aggregation->rack_id.id << ':' << aggregation->machine_id.id);
-    for (size_t i = 0; i < operation->inputs.size(); ++i)
+    for (size_t i = 0; i < operation->request.inputs.size(); ++i)
         EC_LOG("DEBUG", "event=helper operation=" << operation->id << " index=" << i
             << " shard=" << operation->request.shard_ids[i].id << " machine="
             << operation->sources[i].rack_id.id << ':' << operation->sources[i].machine_id.id
-            << " bytes=" << operation->inputs[i].size());
+            << " bytes=" << operation->request.shard_size);
     submissions_.push_back(std::move(operation));
     changed_.notify_all();
 }
@@ -196,13 +225,13 @@ void DeliveryScheduler::record_failure(std::exception_ptr failure)
 void DeliveryScheduler::start_inputs(const std::shared_ptr<Operation> &operation)
 {
     operations_.push_back(operation);
-    operation->inputs_pending = operation->inputs.size();
+    operation->inputs_pending = operation->request.inputs.size();
     const auto destination = operation->aggregation.value_or(operation->reconstruction);
     // Record every input transfer before handling completions. A local input
     // finishes immediately, but computation must still wait for the other inputs.
-    for (size_t i = 0; i < operation->inputs.size(); ++i)
+    for (size_t i = 0; i < operation->request.inputs.size(); ++i)
     {
-        auto flow = network_->initiate_transfer(operation->sources[i], destination, operation->inputs[i].size());
+        auto flow = network_->initiate_transfer(operation->sources[i], destination, operation->request.shard_size);
         transfers_.emplace(flow, Transfer{operation, false});
         EC_LOG("DEBUG", "event=input_transfer operation=" << operation->id << " flow=" << flow.value << " index=" << i);
     }
@@ -219,7 +248,8 @@ void DeliveryScheduler::queue_computation(const std::shared_ptr<Operation> &oper
     }
     operation->phase = Phase::computation;
     EC_LOG("DEBUG", "event=computation_queued operation=" << operation->id);
-    RepairJob job{operation->id, operation->inputs, operation->request.outputs, operation->request.compute,
+    const auto &request = operation->request;
+    RepairJob job{operation->id, request.views(request.inputs), request.views(request.outputs), request.compute,
                   [this, operation](std::exception_ptr error)
                   {
                       std::lock_guard guard(mutex_);
@@ -269,18 +299,10 @@ void DeliveryScheduler::finish_computation(const std::shared_ptr<Operation> &ope
 
 void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
 {
-    std::vector<std::span<const uint8_t>> outputs;
-    if (!operation->request.compute)
-        outputs = operation->inputs;
-    else
-        for (auto output : operation->request.outputs)
-            outputs.push_back(output);
+    const auto &request = operation->request;
     EC_LOG("DEBUG", "event=publish operation=" << operation->id << " queue=" << arrivals_.get()
-        << " buffers=" << outputs.size());
-    for (size_t i = 0; i < outputs.size(); ++i)
-        EC_LOG("DEBUG", "event=published_buffer operation=" << operation->id << " index=" << i
-            << " buffer=" << static_cast<const void *>(outputs[i].data()) << " bytes=" << outputs[i].size());
-    arrivals_->push(make_repair_response(operation->request, operation->inputs));
+        << " buffers=" << (request.compute ? request.outputs.size() : request.inputs.size()));
+    arrivals_->push(make_repair_response(request));
     operation->phase = Phase::delivered;
 }
 
@@ -381,16 +403,9 @@ void DeliveryScheduler::run_repairs(std::stop_token stop)
         ++running_jobs_;
 
         guard.unlock();
-        std::exception_ptr error;
-        try
-        {
-            EC_LOG("DEBUG", "event=computation_start operation=" << job->operation_id);
-            job->compute(job->inputs, job->outputs);
-        }
-        catch (...)
-        {
-            error = std::current_exception();
-        }
+        EC_LOG("DEBUG", "event=computation_start operation=" << job->operation_id);
+        auto result = execute_computation([&] { job->compute(job->inputs, job->outputs); });
+        auto error = result.error;
         EC_LOG("DEBUG", "event=computation_finished operation=" << job->operation_id
             << " error=" << ec::logging::exception_message(error));
         try

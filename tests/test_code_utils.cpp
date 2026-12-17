@@ -19,11 +19,11 @@ TEST(CodeUtilsTest, ByteViewsPreserveStorageAndConstness)
 
 TEST(CodeUtilsTest, ReceiveCountsResponsesAndPreservesPayloadsAndExtraEntries)
 {
-    std::array<uint8_t, 1> bytes{42};
-    const shard helper{ShardId{3}, std::as_bytes(std::span(bytes))};
+    auto bytes = std::make_shared<uint8_t[]>(1, 42);
+    const DeliveredShard helper{ShardId{3}, bytes};
     ShardQueue queue;
-    queue.push({RequestId{7}, DirectShardResponse{{helper, helper}}});
-    queue.push({RequestId{7}, AggregateResponse{{bytes}}});
+    queue.push({RequestId{7}, DirectShardResponse{{helper, helper}, 1}});
+    queue.push({RequestId{7}, AggregateResponse{{bytes}, 1}});
     queue.push({RequestId{9}, DirectShardResponse{}});
     queue.close();
     auto responses = receive_n(queue, 2);
@@ -33,8 +33,8 @@ TEST(CodeUtilsTest, ReceiveCountsResponsesAndPreservesPayloadsAndExtraEntries)
     EXPECT_EQ((*responses)[1].id, RequestId{7});
     const auto &direct = std::get<DirectShardResponse>((*responses)[0].payload).data;
     EXPECT_EQ(direct.size(), 2u);
-    EXPECT_EQ(direct.front().data(), helper.data());
-    EXPECT_EQ(std::get<AggregateResponse>((*responses)[1].payload).data.front().data(), bytes.data());
+    EXPECT_EQ(direct.front().data, helper.data);
+    EXPECT_EQ(std::get<AggregateResponse>((*responses)[1].payload).data.front(), bytes);
     auto remaining = receive_n(queue, 1);
     ASSERT_TRUE(remaining);
     EXPECT_EQ(remaining->front().id, RequestId{9});

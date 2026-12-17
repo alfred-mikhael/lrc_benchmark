@@ -24,12 +24,27 @@ namespace
         return net;
     }
 
+    auto buffer(uint8_t value = 0, size_t size = 1)
+    {
+        auto bytes = std::make_shared<uint8_t[]>(size);
+        std::fill_n(bytes.get(), size, value);
+        return bytes;
+    }
+
+    RepairRequest with_inputs(RepairRequest request, std::vector<std::shared_ptr<const uint8_t[]>> inputs,
+                              size_t size = 1)
+    {
+        request.inputs = std::move(inputs);
+        request.shard_size = size;
+        return request;
+    }
+
     RepairRequest direct()
     {
         return {RepairMode::direct, a.rack_id, {ShardId{0}}, {}, {}};
     }
 
-    RepairRequest aggregate(std::span<uint8_t> output, RepairComputation compute)
+    RepairRequest aggregate(std::shared_ptr<uint8_t[]> output, RepairComputation compute)
     {
         return {RepairMode::aggregated, a.rack_id, {ShardId{0}}, {output}, std::move(compute)};
     }
@@ -79,7 +94,7 @@ TEST(DeliverySchedulerTest, EmptySessionsAndLifecycleValidation)
         scheduler.start(arrivals, network());
         EXPECT_THROW(scheduler.start(std::make_shared<ShardQueue>(), network()), std::logic_error);
         scheduler.finish_scheduling();
-        EXPECT_THROW(scheduler.schedule_rack_request(direct(), {a}, {{}}, a), std::logic_error);
+        EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {buffer()}), {a}, a), std::logic_error);
         scheduler.wait();
         EXPECT_FALSE(arrivals->wait_pop());
     }
@@ -87,33 +102,35 @@ TEST(DeliverySchedulerTest, EmptySessionsAndLifecycleValidation)
 
 TEST(DeliverySchedulerTest, DirectTransferPublishesBorrowedInputsAfterArrival)
 {
-    std::vector<uint8_t> input(12500, 42);
+    auto input = buffer(42, 12500);
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network(0.01));
     const auto before = Clock::now();
-    scheduler.schedule_rack_request(direct(), {a}, {input}, c);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}, 12500), {a}, c);
     scheduler.finish_scheduling();
     auto result = arrivals->wait_pop();
     EXPECT_GE(Clock::now() - before, 10ms);
     ASSERT_TRUE(result);
     ASSERT_EQ(std::get<DirectShardResponse>(result->payload).data.size(), 1u);
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data(), std::as_bytes(std::span(input)).data());
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().bytes[0], std::byte{42});
+    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data.get(), input.get());
+    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data[0], 42);
     EXPECT_FALSE(arrivals->wait_pop());
     scheduler.wait();
 }
 
 TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying)
 {
-    std::array<uint8_t, 2> first{12, 34}, second{56, 78};
+    auto first = buffer(12, 2), second = buffer(56, 2);
+    first[1] = 34;
+    second[1] = 78;
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network());
     auto request = direct();
     request.id = RequestId{73};
     request.shard_ids = {ShardId{9}, ShardId{4}};
-    scheduler.schedule_rack_request(request, {a, b}, {first, second}, c);
+    scheduler.schedule_rack_request(with_inputs(request, {first, second}, 2), {a, b}, c);
     scheduler.wait();
     const auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
@@ -121,11 +138,12 @@ TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying
     ASSERT_TRUE(std::holds_alternative<DirectShardResponse>(result->payload));
     const auto &data = std::get<DirectShardResponse>(result->payload).data;
     ASSERT_EQ(data.size(), 2u);
+    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).shard_size, 2u);
     EXPECT_EQ(data[0].shard_id, ShardId{9});
     EXPECT_EQ(data[1].shard_id, ShardId{4});
-    EXPECT_EQ(data[0].data(), std::as_bytes(std::span(first)).data());
-    EXPECT_EQ(data[1].data(), std::as_bytes(std::span(second)).data());
-    EXPECT_EQ(data[1].bytes[1], std::byte{78});
+    EXPECT_EQ(data[0].data.get(), first.get());
+    EXPECT_EQ(data[1].data.get(), second.get());
+    EXPECT_EQ(data[1].data[1], 78);
 }
 
 TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
@@ -135,7 +153,7 @@ TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
     scheduler.start(arrivals, network());
     auto request = direct();
     request.shard_ids.clear();
-    scheduler.schedule_rack_request(request, {}, {}, a);
+    scheduler.schedule_rack_request(request, {}, a);
     scheduler.wait();
     auto ready = arrivals->wait_pop();
     ASSERT_TRUE(ready);
@@ -145,7 +163,7 @@ TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
 
 TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterComputation)
 {
-    std::vector<uint8_t> local(12500, 1), remote(12500, 2), output(12500);
+    auto local = buffer(1, 12500), remote = buffer(2, 12500), output = buffer(0, 12500);
     auto arrivals = std::make_shared<ShardQueue>();
     Clock::time_point computed;
     std::atomic<int> calls = 0;
@@ -161,7 +179,7 @@ TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterC
         computed = Clock::now(); });
     request.shard_ids.push_back(ShardId{1});
     const auto before = Clock::now();
-    scheduler.schedule_rack_request(request, {a, b}, {local, remote}, c, a);
+    scheduler.schedule_rack_request(with_inputs(request, {local, remote}, 12500), {a, b}, c, a);
     scheduler.finish_scheduling(); // Internal output submissions must remain possible.
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
@@ -175,7 +193,7 @@ TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterC
 
 TEST(DeliverySchedulerTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
 {
-    std::array<uint8_t, 1> input{5}, first{}, second{};
+    auto input = buffer(5), first = buffer(), second = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network());
@@ -188,7 +206,7 @@ TEST(DeliverySchedulerTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
         outputs[1][0] = inputs[1][0] + 1; });
     request.outputs.push_back(second);
     request.shard_ids.push_back(ShardId{1});
-    scheduler.schedule_rack_request(request, {a, a}, {input, input}, a, a);
+    scheduler.schedule_rack_request(with_inputs(request, {input, input}), {a, a}, a, a);
     scheduler.wait();
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
@@ -201,7 +219,7 @@ TEST(DeliverySchedulerTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
 
 TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
 {
-    std::array<uint8_t, 1> input{6}, output{};
+    auto input = buffer(6), output = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network());
@@ -210,32 +228,31 @@ TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
     request.id = RequestId{42};
     request.compute = [](auto inputs, auto outputs)
     { outputs[0][0] = inputs[0][0] + 1; };
-    scheduler.schedule_rack_request(request, {a}, {input}, c);
+    scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c);
     scheduler.wait();
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
     EXPECT_EQ(result->id, request.id);
     EXPECT_TRUE(std::holds_alternative<AggregateResponse>(result->payload));
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().data(), output.data());
+    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().get(), output.get());
     EXPECT_EQ(output[0], 7);
 }
 
 TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
 {
-    std::array<uint8_t, 1> input{3}, output{};
+    auto input = buffer(3), output = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     Gate gate;
     auto entered = gate.entered.get_future();
     scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(aggregate(output, [&](auto, auto outputs)
+    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto outputs)
                                               {
         gate.entered.set_value();
         gate.ready.wait();
-        outputs[0][0] = 9; }),
-                                    {a}, {input}, c, a);
+        outputs[0][0] = 9; }), {input}), {a}, c, a);
     ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
-    scheduler.schedule_rack_request(direct(), {b}, {input}, c);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {b}, c);
     scheduler.finish_scheduling();
     auto delivery = std::async(std::launch::async, [&]
                                { return arrivals->wait_pop(); });
@@ -244,7 +261,7 @@ TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
     gate.open(); // Release before any assertion or future destruction.
     auto first = delivery.get();
     ASSERT_TRUE(first);
-    EXPECT_EQ(std::get<DirectShardResponse>(first->payload).data.front().data(), std::as_bytes(std::span(input)).data());
+    EXPECT_EQ(std::get<DirectShardResponse>(first->payload).data.front().data.get(), input.get());
     auto second = arrivals->wait_pop();
     ASSERT_TRUE(second);
     EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front()[0], 9);
@@ -254,16 +271,15 @@ TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
 
 TEST(DeliverySchedulerTest, CancellationDiscardsInputTransfersAndAllowsReuse)
 {
-    std::array<uint8_t, 1> input{1}, output{};
+    auto input = buffer(1), output = buffer();
     auto scenario = network(1e-9);
     auto arrivals = std::make_shared<ShardQueue>();
     std::atomic<int> calls = 0;
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, scenario);
-    scheduler.schedule_rack_request(aggregate(output, [&](auto, auto)
-                                              { ++calls; }),
-                                    {b}, {input}, c, a);
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto)
+                                              { ++calls; }), {input}), {b}, c, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     ASSERT_TRUE(arrivals->wait_pop()); // Scheduler has registered the slow input too.
     scheduler.cancel_and_wait();
     EXPECT_EQ(calls.load(), 0);
@@ -271,7 +287,7 @@ TEST(DeliverySchedulerTest, CancellationDiscardsInputTransfersAndAllowsReuse)
     EXPECT_FALSE(scenario.next_event()); // The caller's template stays idle.
     auto next = std::make_shared<ShardQueue>();
     scheduler.start(next, scenario);
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     scheduler.wait();
     EXPECT_TRUE(next->wait_pop());
     EXPECT_FALSE(next->wait_pop());
@@ -279,25 +295,23 @@ TEST(DeliverySchedulerTest, CancellationDiscardsInputTransfersAndAllowsReuse)
 
 TEST(DeliverySchedulerTest, CancellationSuppressesQueuedWorkAndWaitsForRunningCallback)
 {
-    std::array<uint8_t, 1> input{1}, first{}, second{};
+    auto input = buffer(1), first = buffer(), second = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     std::atomic<int> queued_calls = 0;
     DeliveryScheduler scheduler;
     Gate gate;
     auto entered = gate.entered.get_future();
     scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(aggregate(first, [&](auto, auto outputs)
+    scheduler.schedule_rack_request(with_inputs(aggregate(first, [&](auto, auto outputs)
                                               {
         gate.entered.set_value();
         gate.ready.wait();
-        outputs[0][0] = 7; }),
-                                    {a}, {input}, c, a);
+        outputs[0][0] = 7; }), {input}), {a}, c, a);
     ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
-    scheduler.schedule_rack_request(aggregate(second, [&](auto, auto)
-                                              { ++queued_calls; }),
-                                    {a}, {input}, c, a);
+    scheduler.schedule_rack_request(with_inputs(aggregate(second, [&](auto, auto)
+                                              { ++queued_calls; }), {input}), {a}, c, a);
     // A direct probe ensures the second job has reached the repair queue.
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     ASSERT_TRUE(arrivals->wait_pop());
     auto cancelled = std::async(std::launch::async, [&]
                                 { scheduler.cancel_and_wait(); });
@@ -312,21 +326,20 @@ TEST(DeliverySchedulerTest, CancellationSuppressesQueuedWorkAndWaitsForRunningCa
 
 TEST(DeliverySchedulerTest, CancellationDiscardsOutputTransfer)
 {
-    std::array<uint8_t, 1> input{1}, output{};
+    auto input = buffer(1), output = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     std::promise<void> computed;
     auto done = computed.get_future();
     scheduler.start(arrivals, network(1e-9));
-    scheduler.schedule_rack_request(aggregate(output, [&](auto, auto outputs)
+    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto outputs)
                                               {
         outputs[0][0] = 8;
-        computed.set_value(); }),
-                                    {a}, {input}, c, a);
+        computed.set_value(); }), {input}), {a}, c, a);
     ASSERT_EQ(done.wait_for(2s), std::future_status::ready);
     // The direct probe may precede the completion notification, so this test
     // covers cancellation racing with output submission as well as output wait.
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     ASSERT_TRUE(arrivals->wait_pop());
     scheduler.cancel_and_wait();
     EXPECT_FALSE(arrivals->wait_pop());
@@ -334,13 +347,12 @@ TEST(DeliverySchedulerTest, CancellationDiscardsOutputTransfer)
 
 TEST(DeliverySchedulerTest, ComputationFailureClosesDecoderAndIsRethrownAfterCleanup)
 {
-    std::array<uint8_t, 1> input{1}, output{};
+    auto input = buffer(1), output = buffer();
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(aggregate(output, [](auto, auto)
-                                              { throw std::runtime_error("repair failed"); }),
-                                    {a}, {input}, c, a);
+    scheduler.schedule_rack_request(with_inputs(aggregate(output, [](auto, auto)
+                                              { throw std::runtime_error("repair failed"); }), {input}), {a}, c, a);
     EXPECT_FALSE(arrivals->wait_pop());
     try
     {
@@ -359,41 +371,48 @@ TEST(DeliverySchedulerTest, ComputationFailureClosesDecoderAndIsRethrownAfterCle
 
 TEST(DeliverySchedulerTest, PublicationFailureAndBadEndpointAreReported)
 {
-    std::array<uint8_t, 1> input{1};
+    auto input = buffer(1);
     DeliveryScheduler scheduler;
     auto arrivals = std::make_shared<ShardQueue>();
     scheduler.start(arrivals, network());
     arrivals->close();
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     EXPECT_THROW(scheduler.wait(), std::logic_error);
     arrivals = std::make_shared<ShardQueue>();
     scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(direct(), {{a.rack_id, MachineId{99}}}, {input}, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {{a.rack_id, MachineId{99}}}, a);
     EXPECT_FALSE(arrivals->wait_pop());
     EXPECT_THROW(scheduler.wait(), std::invalid_argument);
 }
 
 TEST(DeliverySchedulerTest, InvalidRequestsAreRejectedBeforeAcceptance)
 {
-    std::array<uint8_t, 1> input{1}, output{};
+    auto input = buffer(1), output = buffer();
     DeliveryScheduler scheduler;
     auto arrivals = std::make_shared<ShardQueue>();
     scheduler.start(arrivals, network());
-    EXPECT_THROW(scheduler.schedule_rack_request(direct(), {}, {input}, a), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(direct(), {c}, {input}, a), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(direct(), {a}, {input}, c, a), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {nullptr}), {a}, a), std::invalid_argument);
+    auto invalid = with_inputs(aggregate(output, [](auto, auto) {}), {input});
+    invalid.outputs.push_back(nullptr);
+    EXPECT_THROW(scheduler.schedule_rack_request(invalid, {a}, c, a), std::invalid_argument);
+    invalid.outputs.back() = buffer();
+    invalid.shard_size = std::numeric_limits<size_t>::max();
+    EXPECT_THROW(scheduler.schedule_rack_request(invalid, {a}, c, a), std::overflow_error);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {}, a), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {c}, a), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, c, a), std::invalid_argument);
     auto request = aggregate(output, [](auto, auto) {});
-    EXPECT_THROW(scheduler.schedule_rack_request(request, {a}, {input}, c), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(request, {a}, {input}, c, c), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c, c), std::invalid_argument);
     request.compute = {};
-    EXPECT_THROW(scheduler.schedule_rack_request(request, {a}, {input}, c, a), std::invalid_argument);
+    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c, a), std::invalid_argument);
     scheduler.wait();
     EXPECT_FALSE(arrivals->wait_pop());
 }
 
 TEST(DeliverySchedulerTest, OwnsAcceptedMetadataAndReleasesCapturesBeforeWaitReturns)
 {
-    std::array<uint8_t, 1> input{1}, output{};
+    auto input = buffer(1), output = buffer();
     std::weak_ptr<int> weak;
     auto arrivals = std::make_shared<ShardQueue>();
     DeliveryScheduler scheduler;
@@ -403,7 +422,7 @@ TEST(DeliverySchedulerTest, OwnsAcceptedMetadataAndReleasesCapturesBeforeWaitRet
         weak = metadata;
         auto request = aggregate(output, [metadata](auto, auto outputs)
                                  { outputs[0][0] = *metadata; });
-        scheduler.schedule_rack_request(request, {a}, {input}, a, a);
+        scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, a, a);
         request.compute = [](auto, auto)
         { throw std::runtime_error("must not run"); };
         request.outputs.clear();
@@ -422,31 +441,28 @@ TEST(DeliverySchedulerTest, RejectsZeroRepairWorkers)
 
 TEST(DeliverySchedulerTest, WorkerPoolRunsConcurrentlyAndWaitsForLastJob)
 {
-    std::array<uint8_t, 1> input{1}, first{}, second{}, third{};
+    auto input = buffer(1), first = buffer(), second = buffer(), third = buffer();
     std::atomic<int> third_calls = 0;
     DeliveryScheduler scheduler(2);
     Gate first_gate, second_gate;
     auto arrivals = std::make_shared<ShardQueue>();
     scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
+    scheduler.schedule_rack_request(with_inputs(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
                                               {
         first_gate.entered.set_value();
         ready.wait();
-        outputs[0][0] = 11; }),
-                                    {a}, {input}, a, a);
-    scheduler.schedule_rack_request(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
+        outputs[0][0] = 11; }), {input}), {a}, a, a);
+    scheduler.schedule_rack_request(with_inputs(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
                                               {
         second_gate.entered.set_value();
         ready.wait();
-        outputs[0][0] = 22; }),
-                                    {a}, {input}, a, a);
+        outputs[0][0] = 22; }), {input}), {a}, a, a);
     ASSERT_TRUE(wait_for_workers(scheduler, first_gate, second_gate));
-    scheduler.schedule_rack_request(aggregate(third, [&](auto, auto outputs)
+    scheduler.schedule_rack_request(with_inputs(aggregate(third, [&](auto, auto outputs)
                                               {
         ++third_calls;
-        outputs[0][0] = 33; }),
-                                    {a}, {input}, a, a);
-    scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+        outputs[0][0] = 33; }), {input}), {a}, a, a);
+    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
     EXPECT_TRUE(arrivals->wait_pop()); // Network progresses with both workers blocked.
     EXPECT_EQ(third_calls.load(), 0);  // The third job cannot exceed the pool limit.
     scheduler.finish_scheduling();
@@ -474,7 +490,7 @@ TEST(DeliverySchedulerTest, PoolCancellationAndFailureWaitForEveryWorkerAndRelea
     for (bool fail : {false, true})
     {
         SCOPED_TRACE(fail);
-        std::array<uint8_t, 1> input{1}, first{}, second{}, queued{};
+        auto input = buffer(1), first = buffer(), second = buffer(), queued = buffer();
         std::atomic<int> queued_calls = 0;
         std::array<std::weak_ptr<int>, 2> captures;
         DeliveryScheduler scheduler(2);
@@ -484,29 +500,26 @@ TEST(DeliverySchedulerTest, PoolCancellationAndFailureWaitForEveryWorkerAndRelea
         {
             auto metadata = std::make_shared<int>(7);
             captures[0] = metadata;
-            scheduler.schedule_rack_request(aggregate(first, [&, metadata, ready = first_gate.ready](auto, auto outputs)
+            scheduler.schedule_rack_request(with_inputs(aggregate(first, [&, metadata, ready = first_gate.ready](auto, auto outputs)
                                                       {
                 first_gate.entered.set_value();
                 ready.wait();
                 outputs[0][0] = *metadata;
-                if (fail) throw std::runtime_error("pool computation failed"); }),
-                                            {a}, {input}, c, a);
+                if (fail) throw std::runtime_error("pool computation failed"); }), {input}), {a}, c, a);
         }
         {
             auto metadata = std::make_shared<int>(8);
             captures[1] = metadata;
-            scheduler.schedule_rack_request(aggregate(second, [&, metadata, ready = second_gate.ready](auto, auto outputs)
+            scheduler.schedule_rack_request(with_inputs(aggregate(second, [&, metadata, ready = second_gate.ready](auto, auto outputs)
                                                       {
                 second_gate.entered.set_value();
                 ready.wait();
-                outputs[0][0] = *metadata; }),
-                                            {a}, {input}, c, a);
+                outputs[0][0] = *metadata; }), {input}), {a}, c, a);
         }
         ASSERT_TRUE(wait_for_workers(scheduler, first_gate, second_gate));
-        scheduler.schedule_rack_request(aggregate(queued, [&](auto, auto)
-                                                  { ++queued_calls; }),
-                                        {a}, {input}, c, a);
-        scheduler.schedule_rack_request(direct(), {a}, {input}, a);
+        scheduler.schedule_rack_request(with_inputs(aggregate(queued, [&](auto, auto)
+                                                  { ++queued_calls; }), {input}), {a}, c, a);
+        scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
         EXPECT_TRUE(arrivals->wait_pop());
         auto cleanup = std::async(std::launch::async, [&]
                                   {
@@ -540,9 +553,8 @@ TEST(DeliverySchedulerTest, PoolCancellationAndFailureWaitForEveryWorkerAndRelea
         for (auto &capture : captures)
             EXPECT_TRUE(capture.expired());
         scheduler.start(std::make_shared<ShardQueue>(), network());
-        scheduler.schedule_rack_request(aggregate(queued, [](auto, auto outputs)
-                                                  { outputs[0][0] = 9; }),
-                                        {a}, {input}, a, a);
+        scheduler.schedule_rack_request(with_inputs(aggregate(queued, [](auto, auto outputs)
+                                                  { outputs[0][0] = 9; }), {input}), {a}, a, a);
         scheduler.wait();
         EXPECT_EQ(queued[0], 9);
     }
@@ -550,22 +562,20 @@ TEST(DeliverySchedulerTest, PoolCancellationAndFailureWaitForEveryWorkerAndRelea
 
 TEST(DeliverySchedulerTest, DestructionWaitsForAllRunningWorkers)
 {
-    std::array<uint8_t, 1> input{1}, first{}, second{};
+    auto input = buffer(1), first = buffer(), second = buffer();
     auto scheduler = std::make_unique<DeliveryScheduler>(2);
     Gate first_gate, second_gate;
     scheduler->start(std::make_shared<ShardQueue>(), network());
-    scheduler->schedule_rack_request(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
+    scheduler->schedule_rack_request(with_inputs(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
                                                {
         first_gate.entered.set_value();
         ready.wait();
-        outputs[0][0] = 1; }),
-                                     {a}, {input}, a, a);
-    scheduler->schedule_rack_request(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
+        outputs[0][0] = 1; }), {input}), {a}, a, a);
+    scheduler->schedule_rack_request(with_inputs(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
                                                {
         second_gate.entered.set_value();
         ready.wait();
-        outputs[0][0] = 2; }),
-                                     {a}, {input}, a, a);
+        outputs[0][0] = 2; }), {input}), {a}, a, a);
     ASSERT_TRUE(wait_for_workers(*scheduler, first_gate, second_gate));
     auto destroyed = std::async(std::launch::async, [&]
                                 { scheduler.reset(); });
