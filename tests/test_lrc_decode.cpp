@@ -1,5 +1,6 @@
 #include "src/codes/lrc/replica_code.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
+#include "test_shard.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <bit>
@@ -15,11 +16,11 @@ TEST(LRCDecodeTest, ReplicaDecodesDataAndParityThroughInterface)
     ReplicaCode implementation(0, 3);
     const ErasureCode &code = implementation;
     const std::array<std::byte, 2> input{std::byte{42}, std::byte{255}};
-    const std::array<shard, 2> parity{{{1, input}, {2, input}}};
+    const std::array<shard, 2> parity{{copy_test_shard({1}, input), copy_test_shard({2}, input)}};
     std::array<std::byte, 2> output{};
     ASSERT_EQ(code.decode(ShardId{0}, {}, parity, output), decode_status::success);
     EXPECT_EQ(output, input);
-    const std::array<shard, 1> data{{{0, input}}};
+    const std::array<shard, 1> data{{copy_test_shard({0}, input)}};
     output.fill(std::byte{0});
     ASSERT_EQ(code.decode(ShardId{2}, data, {}, output), decode_status::success);
     EXPECT_EQ(output, input);
@@ -34,14 +35,16 @@ TEST(LRCDecodeTest, ReplicaRejectsInvalidHelpers)
     EXPECT_EQ(code.decode(ShardId{0}, {}, {}, output), decode_status::failure);
     for (size_t id : {size_t{0}, size_t{3}})
     {
-        const std::array<shard, 1> helpers{{{id, input}}};
+        const std::array<shard, 1> helpers{{copy_test_shard({id}, input)}};
         EXPECT_EQ(code.decode(ShardId{0}, {}, helpers, output), decode_status::failure);
     }
-    const std::array<shard, 2> duplicates{{{1, input}, {1, input}}};
+    const std::array<shard, 2> duplicates{{copy_test_shard({1}, input), copy_test_shard({1}, input)}};
     EXPECT_EQ(code.decode(ShardId{0}, {}, duplicates, output), decode_status::failure);
-    const std::array<shard, 1> wrong_size{{{1, std::span<const std::byte>(input).first(1)}}};
+    const std::array<shard, 1> wrong_size{{copy_test_shard({1}, std::span<const std::byte>(input).first(1))}};
     EXPECT_EQ(code.decode(ShardId{0}, {}, wrong_size, output), decode_status::failure);
-    const std::array<shard, 1> misplaced{{{1, input}}};
+    const std::array<shard, 1> missing_storage{{{ShardId{1}, {}, input.size()}}};
+    EXPECT_EQ(code.decode(ShardId{0}, {}, missing_storage, output), decode_status::failure);
+    const std::array<shard, 1> misplaced{{copy_test_shard({1}, input)}};
     EXPECT_EQ(code.decode(ShardId{0}, misplaced, {}, output), decode_status::failure);
     EXPECT_EQ(code.decode(ShardId{3}, {}, misplaced, output), decode_status::failure);
 }
@@ -54,8 +57,8 @@ TEST(LRCDecodeTest, ReedSolomonAcceptsExtraHelpersThroughInterface)
     const std::array<std::byte, 2> second{std::byte{99}, std::byte{5}};
     std::array<std::byte, 2> p0{}, p1{}, output{};
     code.encode({first, second}, {p0, p1});
-    const std::array<shard, 1> data{{{1, second}}};
-    const std::array<shard, 2> parity{{{2, p0}, {3, p1}}};
+    const std::array<shard, 1> data{{copy_test_shard({1}, second)}};
+    const std::array<shard, 2> parity{{copy_test_shard({2}, p0), copy_test_shard({3}, p1)}};
     ASSERT_EQ(code.decode(ShardId{0}, data, parity, output), decode_status::success);
     EXPECT_EQ(output, first);
 }
@@ -145,7 +148,7 @@ protected:
         check_rack_count(available, racks, helpers, requested_racks.size());
         std::vector<shard> data, parity;
         for (const ShardId id : requested)
-            (id.id < k ? data : parity).push_back({id, buffers[id.id]});
+            (id.id < k ? data : parity).push_back(copy_test_shard(id, buffers[id.id]));
         std::vector<std::byte> direct(bytes);
         ASSERT_EQ(code->decode(ShardId{target}, data, parity, direct), decode_status::success);
         EXPECT_EQ(output, direct);
@@ -231,7 +234,7 @@ TEST_P(RackRepairTest, DeferredComputationsSurviveRepairExitAndWorkspaceGrowth)
                 {
                     EXPECT_TRUE(request.outputs.empty());
                     const auto id = request.shard_ids[i];
-                    (id.id < k ? data : parity).push_back({id, std::as_bytes(inputs[i])});
+                    (id.id < k ? data : parity).push_back(copy_test_shard(id, std::as_bytes(inputs[i])));
                 }
         }
         if (exit == 0)
@@ -322,7 +325,7 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeWithoutCopyBuffers)
     }, [](ShardId id) { return MachineLocation{RackId{7}, MachineId{id.id}}; },
        [](ShardId id) { return id == ShardId{2}; }), decode_status::success);
     worker.join();
-    const std::array<shard, 1> helpers{{{2, std::as_bytes(std::span(input.get(), 2))}}};
+    const std::array<shard, 1> helpers{{copy_test_shard({2}, std::as_bytes(std::span(input.get(), 2)))}};
     ASSERT_EQ(code.decode(ShardId{0}, {}, helpers, direct), decode_status::success);
     EXPECT_EQ(output, direct);
     EXPECT_EQ(borrowed[0], 42u);

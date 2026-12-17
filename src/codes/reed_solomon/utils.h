@@ -28,13 +28,13 @@ inline decode_status validate_decode_inputs(
     std::vector<bool> seen(k + layout.num_parity_shards, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id.id >= k || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != shard_size)
+        if (s.shard_id.id >= k || s.shard_id == target_shard || seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != shard_size)
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id.id < k || s.shard_id.id >= seen.size() || seen[s.shard_id.id] || s.bytes.size() != shard_size)
+        if (s.shard_id.id < k || s.shard_id.id >= seen.size() || seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != shard_size)
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
@@ -55,13 +55,12 @@ inline decode_status receive_shards(
         const auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
         if (!direct || direct->data.empty())
             return decode_status::failure;
-        for (size_t i = 0; i < direct->data.size(); ++i)
+        for (const auto &source : direct->data)
         {
-            if (!direct->data[i].data)
+            if (!source.data() || source.shard_size != direct->shard_size)
                 return decode_status::failure;
-            const auto source = direct->view(i);
             EC_LOG("DEBUG", "event=consume_shard queue=" << &arrivals << " shard=" << source.shard_id.id
-                << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.bytes.size());
+                << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.shard_size);
             if (source.shard_id.id >= num_data_shards)
                 received_parity.push_back(source);
             else

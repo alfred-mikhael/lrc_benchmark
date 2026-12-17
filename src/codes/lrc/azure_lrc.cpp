@@ -138,9 +138,9 @@ decode_status AzureLRC::decode(
     for (auto const &s : received_data)
     {
         EC_LOG("DEBUG", "event=decode_input code=AzureLRC target=" << target_shard.id
-            << " kind=data shard=" << s.shard_id.id << " bytes=" << s.bytes.size());
+            << " kind=data shard=" << s.shard_id.id << " bytes=" << s.shard_size);
         if (s.shard_id.id >= 12 || s.shard_id == target_shard ||
-            seen[s.shard_id.id] || s.bytes.size() != output.size())
+            seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != output.size())
         {
             EC_LOG("DEBUG", "event=decode_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_data_helper shard=" << s.shard_id.id);
@@ -152,9 +152,9 @@ decode_status AzureLRC::decode(
     for (auto const &s : received_parity)
     {
         EC_LOG("DEBUG", "event=decode_input code=AzureLRC target=" << target_shard.id
-            << " kind=parity shard=" << s.shard_id.id << " bytes=" << s.bytes.size());
+            << " kind=parity shard=" << s.shard_id.id << " bytes=" << s.shard_size);
         if (s.shard_id.id < 12 || s.shard_id.id >= 16 ||
-            seen[s.shard_id.id] || s.bytes.size() != output.size())
+            seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != output.size())
         {
             EC_LOG("DEBUG", "event=decode_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_parity_helper shard=" << s.shard_id.id);
@@ -173,13 +173,13 @@ decode_status AzureLRC::decode(
         {
             if (!same_local_group(target_shard, ds.shard_id))
                 continue;
-            inputs.push_back(to_uint8_span(ds.bytes));
+            inputs.push_back(to_uint8_span(ds.view()));
         }
         for (auto ps : received_parity)
         {
             if (ps.shard_id == ShardId{12 + target_shard.id / 6})
             {
-                inputs.push_back(to_uint8_span(ps.bytes));
+                inputs.push_back(to_uint8_span(ps.view()));
             }
         }
         coefficients.assign(inputs.size(), 1);
@@ -208,7 +208,7 @@ decode_status AzureLRC::decode(
         inputs.reserve(received_data.size() + received_parity.size());
         for (const auto sources : {received_data, received_parity})
             for (const auto &source : sources)
-                inputs.push_back(to_uint8_span(source.bytes));
+                inputs.push_back(to_uint8_span(source.view()));
         coefficients.insert(coefficients.end(), parity_weights.begin(), parity_weights.end());
     }
     else
@@ -288,22 +288,23 @@ decode_status AzureLRC::repair(
             return decode_status::failure;
         }
         const auto *batch = std::get_if<DirectShardResponse>(&response.payload);
-        if (!batch || batch->data.size() != 1 || !batch->data.front().data || batch->shard_size != output.size())
+        if (!batch || batch->data.size() != 1 || !batch->data.front().data() ||
+            batch->data.front().shard_size != batch->shard_size || batch->shard_size != output.size())
         {
             EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_payload request=" << response.id.id);
             return decode_status::failure;
         }
-        const auto helper = batch->view(0);
+        const auto &helper = batch->data.front();
         if (helper.shard_id != expected->second)
         {
             EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
                 << " reason=invalid_helper request=" << response.id.id << " shard=" << helper.shard_id.id
-                << " bytes=" << helper.bytes.size());
+                << " bytes=" << helper.shard_size);
             return decode_status::failure;
         }
         EC_LOG("DEBUG", "event=consume_shard code=AzureLRC target=" << target_shard.id
-            << " request=" << response.id.id << " shard=" << helper.shard_id.id << " bytes=" << helper.bytes.size());
+            << " request=" << response.id.id << " shard=" << helper.shard_id.id << " bytes=" << helper.shard_size);
         pending.erase(expected);
         (helper.shard_id.id < num_data_shards() ? received_data : received_parity).push_back(helper);
     }

@@ -270,7 +270,7 @@ TEST_F(RecoverableTest, DirectRequestCanDeliverUnmodifiedInput)
         if (!batch) return decode_status::failure;
         const auto &helpers = std::get<DirectShardResponse>(batch->payload);
         if (helpers.data.size() != 1) return decode_status::failure;
-        std::ranges::copy(helpers.view(0).bytes, output.begin());
+        std::ranges::copy(helpers.data.at(0).view(), output.begin());
         return decode_status::success;
     };
     expect_contents(read(network()));

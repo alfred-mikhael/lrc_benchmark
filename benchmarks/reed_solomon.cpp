@@ -7,26 +7,31 @@
 namespace
 {
     using namespace benchmark;
-    std::vector<std::vector<std::byte>> make_shards(const ErasureCode &code, size_t extent_size, uint64_t seed)
+    std::vector<shard> make_shards(const ErasureCode &code, size_t extent_size, uint64_t seed)
     {
         const size_t data_count = code.num_data_shards();
         const size_t bytes = padded_shard_bytes(extent_size, code.get_layout_info());
-        std::vector<std::vector<std::byte>> buffers(
-            machine_count(code), std::vector<std::byte>(bytes));
+        std::vector<shard> buffers;
+        buffers.reserve(machine_count(code));
         size_t remaining = extent_size;
         std::mt19937_64 generator(seed);
         std::vector<std::span<const std::byte>> data;
         std::vector<std::span<std::byte>> parity;
-        for (size_t id = 0; id < data_count; ++id)
+        for (size_t id = 0; id < machine_count(code); ++id)
         {
+            auto buffer = std::make_shared<std::byte[]>(bytes);
+            buffers.push_back({ShardId{id}, buffer, bytes});
+            if (id >= data_count)
+            {
+                parity.emplace_back(buffer.get(), bytes);
+                continue;
+            }
             const size_t used = std::min(remaining, bytes);
             for (size_t offset = 0; offset < used; ++offset)
-                buffers[id][offset] = static_cast<std::byte>(generator() & 255);
+                buffer[offset] = static_cast<std::byte>(generator() & 255);
             remaining -= used;
-            data.emplace_back(buffers[id]);
+            data.push_back(buffers.back().view());
         }
-        for (size_t id = data_count; id < buffers.size(); ++id)
-            parity.emplace_back(buffers[id]);
         code.encode(data, parity);
         return buffers;
     }
@@ -38,7 +43,7 @@ namespace
     };
 
     Helpers select_helpers(const StorageConditions &conditions,
-                           const std::vector<std::vector<std::byte>> &buffers, size_t data_count)
+                           const std::vector<shard> &buffers, size_t data_count)
     {
         Helpers helpers;
         for (size_t id = 0; id < buffers.size(); ++id)
@@ -46,7 +51,7 @@ namespace
             if (conditions.get_machine_status(conditions.get_shard_location({0, id})))
             {
                 auto &destination = id < data_count ? helpers.data : helpers.parity;
-                destination.push_back({id, buffers[id]});
+                destination.push_back(buffers[id]);
             }
         }
         return helpers;
@@ -85,7 +90,7 @@ namespace
             const ShardId target = choose_offline_target(
                 conditions, data_count, options.node_failure, target_generator, measurements.time_steps, options.rack_failure);
             const auto helpers = select_helpers(conditions, buffers, data_count);
-            measure_decode(code, helpers, target, buffers[target.id], measurements);
+            measure_decode(code, helpers, target, buffers[target.id].view(), measurements);
         }
         std::cout << "Decoding only: includes validation, helper selection inside decode, and scratch allocation;"
                      " excludes delivery, encoding, output zeroing, and verification.\n";

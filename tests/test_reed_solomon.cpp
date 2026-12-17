@@ -1,4 +1,5 @@
 #include "src/codes/reed_solomon/reed_solomon.h"
+#include "test_shard.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -47,8 +48,8 @@ namespace
 
     TEST_F(ReedSolomonTest, DecodesDirectlyWithoutRequestsOrQueue)
     {
-        const std::vector<shard> data{{3, buffers[3]}};
-        const std::vector<shard> parity{{6, buffers[6]}, {4, buffers[4]}, {5, buffers[5]}};
+        const std::vector<shard> data{copy_test_shard({3}, buffers[3])};
+        const std::vector<shard> parity{copy_test_shard({6}, buffers[6]), copy_test_shard({4}, buffers[4]), copy_test_shard({5}, buffers[5])};
         std::vector<std::byte> output(shard_size);
         ASSERT_EQ(code.decode(ShardId{2}, data, parity, output), decode_status::success);
         EXPECT_EQ(output, buffers[2]);
@@ -56,8 +57,8 @@ namespace
 
     TEST_F(ReedSolomonTest, DirectDecodeRejectsInvalidHelpersAndTargets)
     {
-        const std::vector<shard> data{{1, buffers[1]}, {2, buffers[2]}, {3, buffers[3]}};
-        const std::vector<shard> parity{{4, buffers[4]}};
+        const std::vector<shard> data{copy_test_shard({1}, buffers[1]), copy_test_shard({2}, buffers[2]), copy_test_shard({3}, buffers[3])};
+        const std::vector<shard> parity{copy_test_shard({4}, buffers[4])};
         std::vector<std::byte> output(shard_size);
         EXPECT_EQ(code.decode(ShardId{k}, data, parity, output), decode_status::failure);
         EXPECT_EQ(code.decode(ShardId{1}, data, parity, output), decode_status::failure);
@@ -69,14 +70,14 @@ namespace
         invalid_data[0].shard_id = ShardId{k};
         EXPECT_EQ(code.decode(ShardId{0}, invalid_data, parity, output), decode_status::failure);
         invalid_data = data;
-        invalid_data[0].bytes = invalid_data[0].bytes.first(shard_size - 1);
+        invalid_data[0].shard_size = shard_size - 1;
         EXPECT_EQ(code.decode(ShardId{0}, invalid_data, parity, output), decode_status::failure);
         for (size_t id : {size_t{1}, k + r})
         {
-            const std::vector<shard> invalid_parity{{id, buffers[4]}};
+            const std::vector<shard> invalid_parity{copy_test_shard({id}, buffers[4])};
             EXPECT_EQ(code.decode(ShardId{0}, data, invalid_parity, output), decode_status::failure);
         }
-        const std::vector<shard> duplicates{{4, buffers[4]}, {4, buffers[4]}};
+        const std::vector<shard> duplicates{copy_test_shard({4}, buffers[4]), copy_test_shard({4}, buffers[4])};
         EXPECT_EQ(code.decode(ShardId{0}, std::span<const shard>(data).first(2), duplicates, output),
                   decode_status::failure);
     }

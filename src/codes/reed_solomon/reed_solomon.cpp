@@ -89,9 +89,9 @@ decode_status ReedSolomonCode::decode(
     EC_LOG("DEBUG", "event=decode_begin code=ReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
 #ifndef NDEBUG
     for (const auto &input : received_data)
-        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.shard_size);
     for (const auto &input : received_parity)
-        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.shard_size);
 #endif
     if (validate_decode_inputs(target_shard, received_data, received_parity,
                                output.size(), get_layout_info()) == decode_status::failure)
@@ -106,7 +106,7 @@ decode_status ReedSolomonCode::decode(
         for (const auto &source : sources)
         {
             helpers.push_back(source.shard_id);
-            inputs.push_back(to_uint8_span(source.bytes));
+            inputs.push_back(to_uint8_span(source.view()));
         }
     const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, enc);
     GF256::fma_avx2(to_uint8_span(output), inputs, coefficients, num_threads);

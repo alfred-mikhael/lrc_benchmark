@@ -113,8 +113,8 @@ TEST(DeliverySchedulerTest, DirectTransferPublishesBorrowedInputsAfterArrival)
     EXPECT_GE(Clock::now() - before, 10ms);
     ASSERT_TRUE(result);
     ASSERT_EQ(std::get<DirectShardResponse>(result->payload).data.size(), 1u);
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data.get(), input.get());
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data[0], 42);
+    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data(), reinterpret_cast<const std::byte *>(input.get()));
+    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().view()[0], std::byte{42});
     EXPECT_FALSE(arrivals->wait_pop());
     scheduler.wait();
 }
@@ -140,9 +140,9 @@ TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying
     EXPECT_EQ(std::get<DirectShardResponse>(result->payload).shard_size, 2u);
     EXPECT_EQ(data[0].shard_id, ShardId{9});
     EXPECT_EQ(data[1].shard_id, ShardId{4});
-    EXPECT_EQ(data[0].data.get(), first.get());
-    EXPECT_EQ(data[1].data.get(), second.get());
-    EXPECT_EQ(data[1].data[1], 78);
+    EXPECT_EQ(data[0].data(), reinterpret_cast<const std::byte *>(first.get()));
+    EXPECT_EQ(data[1].data(), reinterpret_cast<const std::byte *>(second.get()));
+    EXPECT_EQ(data[1].view()[1], std::byte{78});
 }
 
 TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
@@ -259,7 +259,7 @@ TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
     gate.open(); // Release before any assertion or future destruction.
     auto first = delivery.get();
     ASSERT_TRUE(first);
-    EXPECT_EQ(std::get<DirectShardResponse>(first->payload).data.front().data.get(), input.get());
+    EXPECT_EQ(std::get<DirectShardResponse>(first->payload).data.front().data(), reinterpret_cast<const std::byte *>(input.get()));
     auto second = arrivals->wait_pop();
     ASSERT_TRUE(second);
     EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front()[0], 9);

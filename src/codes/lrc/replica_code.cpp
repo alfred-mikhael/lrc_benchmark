@@ -49,27 +49,27 @@ decode_status ReplicaCode::decode(
     EC_LOG("DEBUG", "event=decode_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
 #ifndef NDEBUG
     for (const auto &input : received_data)
-        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
+        EC_LOG("DEBUG", "event=decode_input kind=data shard=" << input.shard_id.id << " bytes=" << input.shard_size);
     for (const auto &input : received_parity)
-        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.bytes.size());
+        EC_LOG("DEBUG", "event=decode_input kind=parity shard=" << input.shard_id.id << " bytes=" << input.shard_size);
 #endif
     if (target_shard.id >= num_replicas || received_data.size() + received_parity.size() == 0)
         return decode_status::failure;
     std::vector<bool> seen(num_replicas, false);
     for (auto const &s : received_data)
     {
-        if (s.shard_id.id != 0 || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != output.size())
+        if (s.shard_id.id != 0 || s.shard_id == target_shard || seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != output.size())
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     for (auto const &s : received_parity)
     {
-        if (s.shard_id.id == 0 || s.shard_id.id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id.id] || s.bytes.size() != output.size())
+        if (s.shard_id.id == 0 || s.shard_id.id >= num_replicas || s.shard_id == target_shard || seen[s.shard_id.id] || (s.shard_size && !s.data()) || s.shard_size != output.size())
             return decode_status::failure;
         seen[s.shard_id.id] = true;
     }
     const auto &source = received_data.empty() ? received_parity.front() : received_data.front();
-    std::ranges::copy(source.bytes, output.begin());
+    std::ranges::copy(source.view(), output.begin());
     return decode_status::success;
 }
 
@@ -97,12 +97,13 @@ decode_status ReplicaCode::repair(
             return decode_status::failure;
         const auto *batch = std::get_if<DirectShardResponse>(&received->payload);
         if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != ShardId{source} ||
-            !batch->data.front().data || batch->shard_size != output.size())
+            !batch->data.front().data() ||
+            batch->data.front().shard_size != batch->shard_size || batch->shard_size != output.size())
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_replica queue=" << arrivals.get() << " shard=" << source
-            << " buffer=" << static_cast<const void *>(batch->data.front().data.get())
+            << " buffer=" << static_cast<const void *>(batch->data.front().data())
             << " bytes=" << batch->shard_size);
-        std::ranges::copy(batch->view(0).bytes, output.begin());
+        std::ranges::copy(batch->data.front().view(), output.begin());
         return decode_status::success;
     }
     return decode_status::failure;

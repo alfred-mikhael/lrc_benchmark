@@ -48,7 +48,7 @@ protected:
             const OperationId id{next_id++};
             auto response = make_repair_response(id, request);
             const auto &helper = std::get<DirectShardResponse>(response.payload).data.front();
-            EXPECT_EQ(helper.data.get(), buffers[source.id].data());
+            EXPECT_EQ(helper.data(), reinterpret_cast<const std::byte *>(buffers[source.id].data()));
             pending.push_back(std::move(response));
             if (pending.size() == expected)
                 for (auto it = pending.rbegin(); it != pending.rend(); ++it)
