@@ -3,6 +3,8 @@
 #include "network_conditions/network_conditions.h"
 #include <compare>
 #include <cstddef>
+#include <memory>
+#include <tuple>
 
 class DeliveryScheduler;
 
@@ -15,6 +17,15 @@ public:
     {
         size_t id;
         auto operator<=>(const EventId &) const = default;
+    };
+
+    // A priority queue with this comparator yields the earliest event first.
+    struct Later
+    {
+        bool operator()(const std::shared_ptr<Event> &left, const std::shared_ptr<Event> &right) const
+        {
+            return std::tie(left->time, left->id) > std::tie(right->time, right->id);
+        }
     };
 
     // These keys must stay fixed while the event is in the priority queue.

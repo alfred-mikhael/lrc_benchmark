@@ -10,86 +10,44 @@ static_assert(!std::is_convertible_v<OperationId, RequestId>);
 static_assert(!std::is_convertible_v<OperationId, size_t>);
 static_assert(std::is_abstract_v<Event>);
 
-class RecordingEvent : public Event
+class TestEvent : public Event
 {
 public:
-    RecordingEvent(TimePoint time, EventId id, std::shared_ptr<std::vector<int>> executed, int value)
-        : Event(time, id), executed_(std::move(executed)), value_(value) {}
-
-    void execute(DeliveryScheduler &) override { executed_->push_back(value_); }
-
-private:
-    std::shared_ptr<std::vector<int>> executed_;
-    int value_;
+    using Event::Event;
+    void execute(DeliveryScheduler &) override {}
 };
 }
 
-TEST(SchedulerEventsTest, OrdersByTimeThenSubmissionAndDoesNotExecuteOnPop)
+TEST(EventTest, EarlierTimeWinsThenLowerId)
 {
-    DeliveryScheduler scheduler(1);
-    auto executed = std::make_shared<std::vector<int>>();
-    scheduler.schedule_event<RecordingEvent>(TimePoint{} + 20us, executed, 3);
-    scheduler.schedule_event<RecordingEvent>(TimePoint{} + 10us, executed, 1);
-    scheduler.schedule_event<RecordingEvent>(TimePoint{} + 10us, executed, 2);
-    auto first = scheduler.pop_event();
-    ASSERT_TRUE(first);
-    EXPECT_EQ(first->time, TimePoint{} + 10us);
-    EXPECT_TRUE(executed->empty());
-    first->execute(scheduler);
-    // Same-time events submitted while processing follow those already queued.
-    scheduler.schedule_event<RecordingEvent>(TimePoint{} + 10us, executed, 4);
-    while (auto event = scheduler.pop_event())
-        event->execute(scheduler);
-    EXPECT_EQ(*executed, (std::vector<int>{1, 2, 4, 3}));
-    EXPECT_TRUE(scheduler.events_.empty());
-    EXPECT_FALSE(scheduler.pop_event());
+    auto late = std::make_shared<TestEvent>(TimePoint{} + 20us, Event::EventId{0});
+    auto first = std::make_shared<TestEvent>(TimePoint{} + 10us, Event::EventId{1});
+    auto second = std::make_shared<TestEvent>(TimePoint{} + 10us, Event::EventId{2});
+    Event::Later later;
+    EXPECT_TRUE(later(late, first));
+    EXPECT_FALSE(later(first, late));
+    EXPECT_TRUE(later(second, first));
+    EXPECT_FALSE(later(first, second));
+    EXPECT_FALSE(later(first, first));
 }
 
-TEST(SchedulerEventsTest, ClearDestroysEventsWithoutExecutingAndAllowsReuse)
+TEST(ComputationDurationTest, RejectsNegativeDuration)
 {
-    DeliveryScheduler scheduler(1);
-    auto storage = std::make_shared<std::vector<int>>();
-    std::weak_ptr<std::vector<int>> observed = storage;
-    scheduler.schedule_event<RecordingEvent>(TimePoint{}, storage, 1);
-    auto first_id = scheduler.events_.top()->id;
-    scheduler.events_ = {};
-    EXPECT_TRUE(storage->empty());
-    scheduler.schedule_event<RecordingEvent>(TimePoint{}, storage, 2);
-    EXPECT_GT(scheduler.events_.top()->id, first_id);
-    storage.reset();
-    EXPECT_FALSE(observed.expired());
-    scheduler.events_ = {};
-    EXPECT_TRUE(observed.expired());
-}
-
-TEST(ComputationDurationTest, FixedDurationExecutesAndCapturesFailures)
-{
-    DeliveryScheduler scheduler(1, 12us);
-    int calls = 0;
-    auto success = scheduler.execute_computation([&] { ++calls; });
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(success.duration, 12us);
-    EXPECT_FALSE(success.error);
-    auto failure = scheduler.execute_computation([&] {
-        ++calls;
-        throw std::runtime_error("computation failed");
-    });
-    EXPECT_EQ(calls, 2);
-    EXPECT_EQ(failure.duration, 12us);
-    ASSERT_TRUE(failure.error);
-    EXPECT_THROW(std::rethrow_exception(failure.error), std::runtime_error);
     EXPECT_THROW(DeliveryScheduler(1, -1us), std::invalid_argument);
 }
 
-TEST(ComputationDurationTest, MeasuredAndZeroDurationStillExecute)
+TEST(ComputationDurationTest, FixedDurationsStillExecuteAndReportFailures)
 {
-    int calls = 0;
-    auto measured = DeliveryScheduler(1).execute_computation([&] { ++calls; });
-    EXPECT_GE(measured.duration, NetworkConditions::Clock::duration::zero());
-    EXPECT_FALSE(measured.error);
-    auto immediate = DeliveryScheduler(1, 0us).execute_computation([&] { ++calls; });
-    EXPECT_EQ(immediate.duration, 0us);
-    EXPECT_EQ(calls, 2);
+    for (auto duration : {0us, 12us})
+    {
+        DeliveryScheduler scheduler(1, duration);
+        scheduler.start(std::make_shared<ShardQueue>(), NetworkConditions{});
+        auto request = RepairRequest::direct(RackId{0}, ShardId{0});
+        request.shard_ids.clear();
+        request.compute = [](auto, auto) { throw std::runtime_error("computation failed"); };
+        scheduler.schedule_rack_request(std::move(request), {}, {});
+        EXPECT_THROW(scheduler.wait(), std::runtime_error);
+    }
 }
 
 TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeScheduler)

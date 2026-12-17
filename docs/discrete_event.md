@@ -133,6 +133,14 @@ For deterministic tests, we will allow fixed computation durations to be supplie
 
 ## Architecture
 
+### Session lifecycle and healthy reads
+
+`DeliveryScheduler::start(NetworkConditions network, const StorageConditions &storage)` takes an idle network at its initial simulated time. The scheduler borrows `storage` for the session, so the caller must keep it alive until the session ends. Sampling through the original object preserves the disk random generator's state across sessions.
+
+Each successful `start()` resets simulated time to `TimePoint{}` and expires the previous session's operation outcomes. Event and operation IDs continue increasing across sessions. The final simulated time remains available after completion or cancellation until the next successful start.
+
+Healthy reads use a direct request with the source machine as the reconstruction machine. The read incurs disk delay and the local transfer completes immediately. Callers must supply a network containing that machine, even for healthy reads. Update benchmark setup and tests that currently pass an empty network.
+
 ### Event execution and disk timing
 
 Each `Event` carries an immutable timestamp and ID. `DeliveryScheduler::schedule_event` assigns the next ID when constructing the event. The scheduler advances simulated time before calling `execute(DeliveryScheduler&)`. Each of the following concrete classes is a friend of `DeliveryScheduler` so it can use private scheduler methods. Friendship does not propagate from the abstract base class.
@@ -172,6 +180,8 @@ flowchart TD
 
 The scheduler owns the simulated clock. Each iteration advances to the earliest network or queued event, handles network completions first, and then processes queued work in order. A queued event which creates an immediate network completion causes that completion to be drained before the next queued event. Both forms of waiting use this same loop; they differ only in when they return.
 
+`network_wait()` returns as soon as a response becomes ready, even if more events are due at the same simulated time. For example, if two disk reads finish at time 10 and the first produces a local response, the caller can consume it and cancel the second read before its event runs. An intervening `network_try()` only checks the ready FIFO. It never runs the second event.
+
 ### Operation state machine
 
 ```mermaid
@@ -200,7 +210,7 @@ stateDiagram-v2
 
 ## Implementation steps
 
-**Migration dependency.** Existing repair callers block in `ShardQueue::wait_pop()`. Once stage 2 removes the background workers, those callers need a way to drive the event loop. Decide before stage 2 whether to move the receive portion of stage 4 forward or to implement stages 2–4 together.
+**Migration dependency.** Keep the five stages separate. Intermediate stages may be nonfunctional. Stage 2 removes the workers, stage 3 restores computation handling, and stage 4 replaces blocking `ShardQueue::wait_pop()` calls with scheduler receives. Avoid running callers that still wait on the old queue after worker removal.
 
 1. **Define events, operations, and ownership.** Add the ordered event container, internal `EventId`, public `OperationId`, and operation outcome records. Define the two wait overloads and keep `network_try()` as a ready-response check. Retain shared owners of the actual storage allocations. Add a duration provider which measures callbacks normally and supplies fixed durations in tests; callbacks still execute in both cases.
 
@@ -208,6 +218,6 @@ stateDiagram-v2
 
 3. **Add computation and operation completion.** Run computation callbacks synchronously, then schedule success or failure at `t + d`. Start output transfers only after successful simulated completion. Implement waits by operation ID, retained outcomes, failure delivery, and cancellation. Independent simulated computations may overlap even on the same machine.
 
-4. **Migrate the repair and decode callers.** Update `ErasureCode`, its implementations, and `Recoverable` to submit `RepairRequest`s through the scheduler and use its receive interface. Put shared request-resolution utilities in `src/codes/utils.h`, with their storage and placement dependencies supplied explicitly. Schedule final and incremental decode computations centrally, and wait for prerequisite operation IDs before scheduling dependent work. Update buffer ownership and report simulated latency through final decode completion, separately from wall-clock runtime.
+4. **Migrate the repair and decode callers.** Update `ErasureCode`, its implementations, and `Recoverable` to submit `RepairRequest`s through the scheduler and use its receive interface. Route healthy reads through the scheduler and update callers to provide a configured network. Put shared request-resolution utilities in `src/codes/utils.h`, with their storage and placement dependencies supplied explicitly. Schedule final and incremental decode computations centrally, and wait for prerequisite operation IDs before scheduling dependent work. Update buffer ownership and report simulated latency through final decode completion, separately from wall-clock runtime.
 
 5. **Verify the migration and remove obsolete plumbing.** Replace timing-sensitive scheduler tests with fixed-duration cases covering event ordering, overlapping computation, events during decode, local transfers, waits for already completed operations, failures, cancellation, and session reuse. Preserve data-correctness coverage for direct and aggregated repairs. Remove scheduler worker queues and blocking arrival plumbing once no callers need them; keep unrelated queue users intact. Dynamic background traffic, simulated CPU limits, and data-readiness enforcement remain outside this migration.

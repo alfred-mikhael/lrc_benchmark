@@ -13,7 +13,6 @@
 #include <queue>
 #include <limits>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -94,13 +93,6 @@ public:
 private:
     using Clock = NetworkConditions::Clock;
     using EventPtr = std::shared_ptr<Event>;
-    struct LaterEvent
-    {
-        bool operator()(const EventPtr &left, const EventPtr &right) const
-        {
-            return std::tie(left->time, left->id) > std::tie(right->time, right->id);
-        }
-    };
     // Future events are separate from ready responses. Only the single-threaded
     // event loop will use this queue once the legacy workers are replaced.
     template <typename EventType, typename... Args>
@@ -113,8 +105,6 @@ private:
         ++next_event_id_;
     }
     std::shared_ptr<Event> pop_event();
-    friend class SchedulerEventsTest_OrdersByTimeThenSubmissionAndDoesNotExecuteOnPop_Test;
-    friend class SchedulerEventsTest_ClearDestroysEventsWithoutExecutingAndAllowsReuse_Test;
     struct ComputationResult
     {
         Clock::duration duration;
@@ -123,8 +113,6 @@ private:
     // Execute on the host and capture failures for publication at simulated
     // completion. A fixed duration overrides measurement, not execution.
     ComputationResult execute_computation(const std::function<void()> &callback) const;
-    friend class ComputationDurationTest_FixedDurationExecutesAndCapturesFailures_Test;
-    friend class ComputationDurationTest_MeasuredAndZeroDurationStillExecute_Test;
     const std::optional<Clock::duration> computation_duration_;
     enum class State
     {
@@ -173,7 +161,7 @@ private:
     // Hold mutex_ when accessing scheduler state. Execute computation callbacks
     // without it so transfers can continue while a computation runs.
     std::mutex mutex_;
-    std::priority_queue<EventPtr, std::vector<EventPtr>, LaterEvent> events_;
+    std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
     size_t next_event_id_ = 0;
     std::condition_variable changed_;
     State state_ = State::idle;
