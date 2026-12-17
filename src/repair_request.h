@@ -78,7 +78,3 @@ struct RequestParameters
         return {RequestMode::computation, {}, {}, {}, std::move(callback)};
     }
 };
-
-// An unavailable helper rejects submission without allocating an ID.
-using RackRequestScheduler = std::function<std::optional<OperationId>(const RequestParameters &)>;
-using ShardLocator = std::function<MachineLocation(ShardId)>;

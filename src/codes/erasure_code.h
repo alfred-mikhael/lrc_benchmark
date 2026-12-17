@@ -8,6 +8,8 @@
 #include <vector>
 #include "src/shard_queue.h"
 
+struct RepairContext;
+
 enum class decode_status : bool
 {
     success,
@@ -60,29 +62,10 @@ public:
         std::span<const shard> received_parity,
         std::span<std::byte> output) const = 0;
 
-    // Reconstructs target_shard into zero-initialized output. locate_shard exposes
-    // placement for grouping helpers by rack. schedule_rack_request checks availability,
-    // accepts a copy of the request, then computes after modeled input arrival.
-    // An operation ID means the scheduler accepted the request. An empty
-    // result means at least one helper was unavailable and nothing was
-    // scheduled. Invalid parameters can throw at submission time.
-    // Each accepted request produces one arrival unless delivery fails or is
-    // cancelled. Requests use valid shard IDs other than the target.
-    // is_shard_available checks availability without scheduling. Placement and
-    // availability remain fixed during repair. Invoke callbacks serially during
-    // this call only; do not retain them.
-    // Submissions stay open during repair: track accepted requests rather than
-    // waiting for end-of-input. Return failure if insufficient helpers exist.
-    // Success means output is reconstructed; output is unspecified on failure.
-    // All decoding workers finish before return. The caller finalizes delivery
-    // on return or exception. Each request shares its aggregation buffers with
-    // the operation and its response. Only the computation may write them before
-    // publication. Capture coefficients and any shared dependencies by value.
+    // Choose healthy helpers and submit work through the active scheduler.
+    // The caller owns the session and provides zeroed, shared output storage.
+    // Wait for the final computation before returning success. The caller
+    // cancels any redundant work when repair returns or throws.
     [[nodiscard]] virtual decode_status repair(
-        ShardId target_shard,
-        std::shared_ptr<ShardQueue> arrivals,
-        std::span<std::byte> output,
-        RackRequestScheduler schedule_rack_request,
-        ShardLocator locate_shard,
-        std::function<bool(ShardId)> is_shard_available) const = 0;
+        ShardId target_shard, const RepairContext &context) const = 0;
 };

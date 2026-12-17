@@ -25,10 +25,5 @@ public:
         std::span<const shard> received_parity,
         std::span<std::byte> output) const override;
     [[nodiscard]] virtual decode_status repair(
-        ShardId target_shard,
-        std::shared_ptr<ShardQueue> arrivals,
-        std::span<std::byte> output,
-        RackRequestScheduler schedule_rack_request,
-        ShardLocator locate_shard,
-        std::function<bool(ShardId)> is_shard_available) const override;
+        ShardId target_shard, const RepairContext &context) const override;
 };
