@@ -24,21 +24,21 @@ private:
     size_t data_size;
     std::optional<layout_info> layout;
     std::vector<struct extent> extents;
-    std::unique_ptr<std::byte[]> output;
+    std::shared_ptr<std::byte[]> output;
 
     // Share the shard allocation without initiating repair or checking availability.
     // Requires an installed layout and valid indices.
     std::shared_ptr<const std::byte[]> read_available_shard(
         ExtentId extent_number, ShardId shard_number) const;
 
-    std::optional<OperationId> schedule_repair_request(
-        ExtentId extent_number, RequestParameters request,
-        const StorageConditions &conditions, DeliveryScheduler &scheduler,
-        MachineLocation reconstruction, MachineSelectionPolicy &selection) const;
-
 public:
     Recoverable(const std::filesystem::path &path, size_t extent_size);
     Recoverable(size_t data_size, size_t extent_size);
+    // Only pending operations should share this instance's writable output.
+    Recoverable(const Recoverable &) = delete;
+    Recoverable &operator=(const Recoverable &) = delete;
+    Recoverable(Recoverable &&) noexcept = default;
+    Recoverable &operator=(Recoverable &&) noexcept = default;
 
     // Requires an installed layout compatible with code; mismatch is undefined
     // behavior. On successful completion, parity represents the current data.
@@ -61,10 +61,8 @@ public:
     // Reads a stored shard if its rack and machine are alive; otherwise lets the
     // code request rack-local aggregation and repair into output. Requests check
     // all sources before computation and never recursively repair helpers.
-    // Computation runs asynchronously after input arrival. The code owns output
-    // buffers and keeps their allocations stable until this call finishes, even
-    // when repair returns early or throws. Only the computation may modify them
-    // before delivery; decoding consumes the delivered results.
+    // The scheduler processes transfers and computations through final decode.
+    // Its clock reports the simulated read latency after this call.
     // Indices are zero-based: data first, then parity at num_data_shards.
     // Requires valid indices and locations, a layout compatible with code, and
     // valid parity for repairs. Conditions remain unchanged throughout the call.
@@ -74,8 +72,8 @@ public:
     // Calls sharing output or code workspace must not repair concurrently.
     // Requires an idle scheduler, used exclusively for this call. Delivery is
     // finalized before return or exception, so the scheduler can be reused.
-    // Network is a configured, idle scenario copied for this repair. Healthy
-    // reads return immediately without starting the scheduler or using network.
+    // Provide an idle network containing every source and destination.
+    // Healthy reads incur disk delay and an immediate local transfer.
     // Selection owns its RNG independently of network and availability sampling.
     // Both reconstruction and aggregation use the supplied policy. Aggregation
     // candidates are the request's distinct healthy helper machines.

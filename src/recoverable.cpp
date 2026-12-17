@@ -1,5 +1,5 @@
 #include "./recoverable.h"
-#include "./delivery_scheduler.h"
+#include "codes/utils.h"
 #include "storage_conditions.h"
 #include "logging.h"
 #include <algorithm>
@@ -111,7 +111,7 @@ void Recoverable::set_layout(const layout_info &new_layout)
         copy_extent_data(extents[i], old_bytes, replacement[i], bytes, amount);
         remaining -= amount;
     }
-    auto new_output = std::make_unique<std::byte[]>(bytes);
+    auto new_output = std::make_shared<std::byte[]>(bytes);
     extents.swap(replacement);
     output.swap(new_output);
     layout = new_layout;
@@ -183,39 +183,6 @@ MachineLocation Recoverable::find_reconstruction_node(
     return select_machine(std::move(candidates), selection);
 }
 
-std::optional<OperationId> Recoverable::schedule_repair_request(
-    ExtentId extent_number, RequestParameters request,
-    const StorageConditions &conditions, DeliveryScheduler &scheduler,
-    MachineLocation reconstruction, MachineSelectionPolicy &selection) const
-{
-    const auto bytes = shard_bytes(extent_size, layout.value());
-    if ((!request.outputs.empty() || request.shard_size) && request.shard_size != bytes)
-        throw std::invalid_argument("Repair shard size differs from storage");
-    request.shard_size = bytes;
-    std::vector<MachineLocation> sources;
-    bool available = true;
-    for (const auto source : request.shard_ids)
-    {
-        const auto data = read_available_shard(extent_number, source);
-        const auto location = conditions.get_shard_location({extent_number, source});
-        if (location.rack_id != request.rack_id)
-            throw std::invalid_argument("Helper source is outside the request rack");
-        available = conditions.get_machine_status(location) && available;
-        EC_LOG("DEBUG", "event=helper_checked extent=" << extent_number.id << " shard=" << source.id
-            << " machine=" << location.rack_id.id << ':' << location.machine_id.id
-            << " available=" << conditions.get_machine_status(location));
-        request.inputs.emplace_back(data, reinterpret_cast<const uint8_t *>(data.get()));
-        sources.push_back(location);
-    }
-    if (!available)
-        return std::nullopt;
-    if (request.mode == RequestMode::aggregated)
-        request.aggregation = select_machine(sources, selection);
-    request.sources = std::move(sources);
-    request.reconstruction = reconstruction;
-    return scheduler.request(std::move(request));
-}
-
 std::span<const std::byte> Recoverable::read_shard(
     ExtentId extent_number, ShardId shard_number,
     const ErasureCode &code, const StorageConditions &conditions,
@@ -226,57 +193,37 @@ std::span<const std::byte> Recoverable::read_shard(
         << " extent=" << extent_number.id << " target=" << shard_number.id);
     const auto storage = read_available_shard(extent_number, shard_number);
     const std::span<const std::byte> stored(storage.get(), shard_bytes(extent_size, *layout));
-    const auto reconstruction = find_reconstruction_node(extent_number, shard_number, conditions, selection);
-    if (conditions.get_machine_status(conditions.get_shard_location({extent_number, shard_number})))
-    {
-        EC_LOG("DEBUG", "event=healthy_read bytes=" << stored.size());
-        return stored;
-    }
-    EC_LOG("DEBUG", "event=repair_start reconstruction=" << reconstruction.rack_id.id << ':' << reconstruction.machine_id.id
-        << " bytes=" << stored.size() << " data_shards=" << layout->num_data_shards
-        << " parity_shards=" << layout->num_parity_shards << " pad_to=" << layout->pad_to);
-    auto arrivals = std::make_shared<ShardQueue>();
-    // A rejected start must not cancel an existing session. Once started,
-    // always finalize delivery before destroying the local queue.
-    scheduler.start(arrivals, std::move(network));
+    // A rejected start must leave the existing session alone.
+    scheduler.start(std::move(network), conditions);
     try
     {
-        const ShardLocator locate_shard = [&](ShardId source)
-            { return conditions.get_shard_location({extent_number, source}); };
-        const RackRequestScheduler schedule_rack_request = [&](const RequestParameters &request)
-            { return schedule_repair_request(extent_number, request,
-                                              conditions, scheduler, reconstruction, selection); };
-        const auto is_shard_available = [&](ShardId source)
-            {
-                const auto location = locate_shard(source);
-                const bool available = conditions.get_machine_status(location);
-                EC_LOG("DEBUG", "event=availability shard=" << source.id << " machine="
-                    << location.rack_id.id << ':' << location.machine_id.id << " available=" << available);
-                return available;
-            };
+        const auto reconstruction = find_reconstruction_node(extent_number, shard_number, conditions, selection);
+        const RepairContext context{scheduler, conditions, extent_number, reconstruction, selection,
+            [this, extent_number](ShardId id) { return read_available_shard(extent_number, id); },
+            output, stored.size()};
+        if (context.available(shard_number))
+        {
+            const auto id = context.submit(RequestParameters::direct(reconstruction.rack_id, shard_number));
+            if (!id)
+                throw std::runtime_error("Shard read failed");
+            auto response = receive_repair(scheduler);
+            if (!response || response->id != *id)
+                throw std::runtime_error("Shard read failed");
+            scheduler.cancel();
+            return stored;
+        }
+
         std::fill_n(output.get(), stored.size(), std::byte{0});
-        const auto status = code.repair(shard_number, arrivals,
-                                        {output.get(), stored.size()}, schedule_rack_request,
-                                        locate_shard, is_shard_available);
-        if (status != decode_status::success)
+        if (code.repair(shard_number, context) != decode_status::success)
             throw std::runtime_error("Shard repair failed");
-        scheduler.cancel_and_wait();
-        EC_LOG("DEBUG", "event=repair_success extent=" << extent_number.id << " target=" << shard_number.id);
+        scheduler.cancel();
         return read_output();
     }
     catch (...)
     {
-        EC_LOG("ERROR", "event=repair_exception extent=" << extent_number.id << " target=" << shard_number.id
+        EC_LOG("ERROR", "event=read_exception extent=" << extent_number.id << " target=" << shard_number.id
             << " error=" << ec::logging::exception_message(std::current_exception()));
-        try
-        {
-            scheduler.cancel_and_wait();
-        }
-        catch (...)
-        {
-            // Cleanup completes before a producer error is rethrown. Preserve
-            // the original scheduling/decoding exception.
-        }
+        scheduler.cancel();
         throw;
     }
 }
