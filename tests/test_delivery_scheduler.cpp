@@ -1,5 +1,7 @@
 #include "src/delivery_scheduler.h"
 #include "src/storage_conditions.h"
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <gtest/gtest.h>
 
@@ -38,11 +40,6 @@ namespace
     RequestParameters direct()
     {
         return {RequestMode::direct, a.rack_id, {ShardId{0}}, {}, {}};
-    }
-
-    RequestParameters aggregate(std::shared_ptr<uint8_t[]> output, Computation compute)
-    {
-        return {RequestMode::aggregated, a.rack_id, {ShardId{0}}, {output}, std::move(compute)};
     }
 
 }
@@ -270,93 +267,105 @@ TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 11us);
 }
 
-TEST(DeliverySchedulerTest, ComputationFailureClosesDecoderAndIsRethrownAfterCleanup)
+TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSessionCanRestart)
 {
-    auto input = buffer(1), output = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(with_inputs(aggregate(output, [](auto, auto)
-                                              { throw std::runtime_error("repair failed"); }), {input}), {a}, c, a);
-    EXPECT_FALSE(arrivals->wait_pop());
-    try
-    {
-        scheduler.wait();
-        FAIL() << "Expected computation failure";
-    }
-    catch (const std::runtime_error &error)
-    {
-        EXPECT_STREQ(error.what(), "repair failed");
-    }
-    auto next = std::make_shared<ShardQueue>();
-    scheduler.start(next, network());
-    scheduler.wait();
-    EXPECT_FALSE(next->wait_pop());
+    scheduler.start(network(), storage);
+    auto request = with_inputs(direct(), {buffer()});
+    request.sources = {a};
+    request.reconstruction = a;
+    request.compute = [](auto, auto) -> bool { throw std::runtime_error("repair failed"); };
+    const auto id = scheduler.request(std::move(request));
+    const auto outcome = scheduler.network_wait(id);
+    EXPECT_EQ(outcome.phase, Operation::Phase::failed);
+    EXPECT_EQ(outcome.completed_at, sim_time::TimePoint{} + 5us);
+    ASSERT_TRUE(outcome.error);
+    EXPECT_THROW(std::rethrow_exception(outcome.error), std::runtime_error);
+    EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).id, id);
+    scheduler.start(network(), storage);
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
-TEST(DeliverySchedulerTest, PublicationFailureAndBadEndpointAreReported)
+TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 {
-    auto input = buffer(1);
-    DeliveryScheduler scheduler;
-    auto arrivals = std::make_shared<ShardQueue>();
-    scheduler.start(arrivals, network());
-    arrivals->close();
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    EXPECT_THROW(scheduler.wait(), std::logic_error);
-    arrivals = std::make_shared<ShardQueue>();
-    scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {{a.rack_id, MachineId{99}}}, a);
-    EXPECT_FALSE(arrivals->wait_pop());
-    EXPECT_THROW(scheduler.wait(), std::invalid_argument);
+    NetworkConditions incomplete;
+    incomplete.add_rack(a.rack_id);
+    incomplete.add_machine(a);
+    scheduler.start(std::move(incomplete), storage);
+    auto request = with_inputs(direct(), {buffer()});
+    request.sources = {a};
+    request.reconstruction = b;
+    const auto failed = scheduler.request(request);
+    request.reconstruction = a;
+    const auto valid = scheduler.request(request);
+
+    const auto outcome = scheduler.network_wait(failed);
+    EXPECT_EQ(outcome.phase, Operation::Phase::failed);
+    ASSERT_TRUE(outcome.error);
+    EXPECT_THROW(std::rethrow_exception(outcome.error), std::invalid_argument);
+    EXPECT_EQ(scheduler.network_wait(valid).phase, Operation::Phase::succeeded);
 }
 
-TEST(DeliverySchedulerTest, InvalidRequestsAreRejectedBeforeAcceptance)
+TEST_F(SchedulerDeliveryTest, InvalidRequestsAreRejectedBeforeAcceptance)
 {
-    auto input = buffer(1), output = buffer();
-    DeliveryScheduler scheduler;
-    auto arrivals = std::make_shared<ShardQueue>();
-    scheduler.start(arrivals, network());
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {nullptr}), {a}, a), std::invalid_argument);
-    auto invalid = with_inputs(aggregate(output, [](auto, auto) {}), {input});
-    invalid.outputs.push_back(nullptr);
-    EXPECT_THROW(scheduler.schedule_rack_request(invalid, {a}, c, a), std::invalid_argument);
-    invalid.outputs.back() = buffer();
-    invalid.shard_size = std::numeric_limits<size_t>::max();
-    EXPECT_THROW(scheduler.schedule_rack_request(invalid, {a}, c, a), std::overflow_error);
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {}, a), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {c}, a), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, c, a), std::invalid_argument);
-    auto request = aggregate(output, [](auto, auto) {});
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c), std::invalid_argument);
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c, c), std::invalid_argument);
-    request.compute = {};
-    EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c, a), std::invalid_argument);
-    scheduler.wait();
-    EXPECT_FALSE(arrivals->wait_pop());
+    scheduler.start(network(), storage);
+    auto request = with_inputs(direct(), {buffer()});
+    request.reconstruction = a;
+    EXPECT_THROW(scheduler.request(request), std::invalid_argument);
+    request.sources = {c};
+    EXPECT_THROW(scheduler.request(request), std::invalid_argument);
+    request.sources = {a};
+    request.aggregation = a;
+    EXPECT_THROW(scheduler.request(request), std::invalid_argument);
+    request.aggregation.reset();
+    request.inputs = {nullptr};
+    EXPECT_THROW(scheduler.request(request), std::invalid_argument);
+
+    auto rack = RequestParameters::aggregated(a.rack_id, {{0}}, 1, [](auto, auto) { return true; });
+    rack.inputs = {buffer()};
+    rack.sources = {a};
+    rack.reconstruction = c;
+    EXPECT_THROW(scheduler.request(rack), std::invalid_argument);
+    rack.aggregation = c;
+    EXPECT_THROW(scheduler.request(rack), std::invalid_argument);
+    rack.aggregation = a;
+    rack.outputs.push_back(nullptr);
+    EXPECT_THROW(scheduler.request(rack), std::invalid_argument);
+    rack.outputs.back() = buffer();
+    rack.shard_size = std::numeric_limits<size_t>::max();
+    EXPECT_THROW(scheduler.request(rack), std::overflow_error);
+    rack.shard_size = 1;
+    rack.compute = {};
+    EXPECT_THROW(scheduler.request(rack), std::invalid_argument);
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
 }
 
-TEST(DeliverySchedulerTest, OwnsAcceptedMetadataAndReleasesCapturesBeforeWaitReturns)
+TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 {
-    auto input = buffer(1), output = buffer();
-    std::weak_ptr<int> weak;
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
+    scheduler.start(network(), storage);
+    std::weak_ptr<int> observed;
     {
         auto metadata = std::make_shared<int>(19);
-        weak = metadata;
-        auto request = aggregate(output, [metadata](auto, auto outputs)
-                                 { outputs[0][0] = *metadata; });
-        scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, a, a);
-        request.compute = [](auto, auto)
-        { throw std::runtime_error("must not run"); };
+        observed = metadata;
+        auto request = RequestParameters::aggregated(a.rack_id, {{0}}, 1,
+            [metadata](auto, auto outputs) {
+                outputs[0][0] = *metadata;
+                return true;
+            });
+        request.inputs = {buffer()};
+        request.sources = {a};
+        request.aggregation = a;
+        request.reconstruction = a;
+        scheduler.request(request);
+        request.compute = {};
         request.outputs.clear();
     }
-    scheduler.wait();
-    EXPECT_TRUE(weak.expired());
-    auto result = arrivals->wait_pop();
+    EXPECT_FALSE(observed.expired());
+    const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 19);
+    EXPECT_TRUE(observed.expired());
+    const auto &response = std::get<RepairResponse>(*result);
+    EXPECT_EQ(std::get<AggregateResponse>(response.payload).data.front()[0], 19);
 }
 
 TEST(DeliverySchedulerLifetimeTest, DestructionReleasesPendingComputationWithoutExecutingIt)
