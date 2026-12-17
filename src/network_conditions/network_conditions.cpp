@@ -9,7 +9,6 @@
 
 namespace
 {
-    using Microseconds = std::chrono::duration<long double, std::micro>;
     constexpr long double relative_tolerance = 64 * std::numeric_limits<long double>::epsilon();
 
     long double bytes_per_microsecond(long double capacity)
@@ -87,7 +86,7 @@ FlowId NetworkConditions::initiate_transfer(MachineLocation src, MachineLocation
         throw std::overflow_error("Flow IDs exhausted");
     const FlowId id{next_flow_id_++};
     EC_LOG("DEBUG", "event=transfer_start network=" << this << " flow=" << id.value
-        << " sim_ticks=" << now_.time_since_epoch().count() << " clock_period=" << Clock::period::num << '/' << Clock::period::den
+        << " sim_ticks=" << now_.time_since_epoch().count() << " clock_period=" << sim_time::Clock::period::num << '/' << sim_time::Clock::period::den
         << " source=" << src.rack_id.id << ':' << src.machine_id.id
         << " destination=" << dest.rack_id.id << ':' << dest.machine_id.id << " bytes=" << byte_size
         << " immediate=" << (src == dest || byte_size == 0));
@@ -155,7 +154,7 @@ void NetworkConditions::allocate_rates()
         link.outgoing_flow = link.incoming_flow = 0;
     // The address of outgoing_flow/incoming_flow identifies a shared direction.
     // Flows traversing that direction contribute to the same allocation entry.
-    std::map<double *, Allocation> allocations;
+    std::map<long double *, Allocation> allocations;
     std::vector<bool> growing(flows_.size(), true);
     for (auto &flow : flows_)
     {
@@ -206,10 +205,8 @@ void NetworkConditions::allocate_rates()
             }
         }
     }
-    // Publish totals to the actual Link fields. Intermediate sums stayed in
-    // long double; the map key here is the pointer to the destination field.
     for (auto &[usage, allocation] : allocations)
-        *usage = static_cast<double>(allocation.usage);
+        *usage = allocation.usage;
 #ifndef NDEBUG
     for (const auto &flow : flows_)
         EC_LOG("DEBUG", "event=flow_rate network=" << this << " flow=" << flow.id.value
@@ -225,15 +222,11 @@ long double NetworkConditions::next_completion_delay() const
     return delay;
 }
 
-std::optional<NetworkConditions::TimePoint> NetworkConditions::next_event() const
+std::optional<sim_time::TimePoint> NetworkConditions::next_event() const
 {
     if (flows_.empty())
         return std::nullopt;
-    using ClockTicks = std::chrono::duration<long double, Clock::period>;
-    const long double ticks = std::ceil(ClockTicks(Microseconds(next_completion_delay())).count());
-    if (ticks > static_cast<long double>((TimePoint::max() - now_).count()))
-        throw std::overflow_error("Transfer completion exceeds the clock range");
-    return now_ + Clock::duration{static_cast<Clock::duration::rep>(ticks)};
+    return sim_time::after_microseconds(now_, next_completion_delay());
 }
 
 void NetworkConditions::progress_flows(long double elapsed_us)
@@ -260,13 +253,13 @@ void NetworkConditions::complete_next_flows(long double delay_us)
     allocate_rates();
 }
 
-void NetworkConditions::advance_to(TimePoint time)
+void NetworkConditions::advance_to(sim_time::TimePoint time)
 {
     if (time < now_)
         throw std::invalid_argument("Network time must be monotonic");
     EC_LOG("DEBUG", "event=advance network=" << this << " from_ticks=" << now_.time_since_epoch().count()
         << " to_ticks=" << time.time_since_epoch().count());
-    long double elapsed_us = Microseconds(time - now_).count();
+    long double elapsed_us = sim_time::to_microseconds(time - now_);
     while (!flows_.empty())
     {
         const long double delay = next_completion_delay();
@@ -281,7 +274,18 @@ void NetworkConditions::advance_to(TimePoint time)
     now_ = time;
 }
 
+std::optional<FlowId> NetworkConditions::pop_completed_flow()
+{
+    if (completed_.empty())
+        return std::nullopt;
+    const auto id = completed_.front();
+    completed_.pop_front();
+    return id;
+}
+
 std::vector<FlowId> NetworkConditions::get_completed_flows()
 {
-    return std::exchange(completed_, {});
+    std::vector<FlowId> result(completed_.begin(), completed_.end());
+    completed_.clear();
+    return result;
 }

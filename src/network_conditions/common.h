@@ -13,8 +13,8 @@ struct FlowId
 struct LinkCapacity
 {
     // Decimal kilobits/microsecond. Each direction has independent capacity.
-    double outgoing_capacity = 1.0;
-    double incoming_capacity = 1.0;
+    long double outgoing_capacity = 1.0;
+    long double incoming_capacity = 1.0;
 
     void validate() const
     {

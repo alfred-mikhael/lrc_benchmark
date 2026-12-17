@@ -10,20 +10,20 @@
 #include <unordered_map>
 #include <cstdint>
 #include <random>
-#include <chrono>
+#include "time.h"
 
 struct machine_info
 {
     bool alive;
     // Arithmetic throughput mean in decimal kB/us (1 kB = 1,000 bytes) and
     // variance in (kB/us)^2. Both zero disables simulated disk reading.
-    double disk_read_mean = 0.0;
-    double disk_read_var = 0.0;
+    long double disk_read_mean = 0.0;
+    long double disk_read_var = 0.0;
 };
 
 inline void validate_disk_read_profile(const machine_info &machine)
 {
-    const double mean = machine.disk_read_mean, variance = machine.disk_read_var;
+    const long double mean = machine.disk_read_mean, variance = machine.disk_read_var;
     if (!std::isfinite(mean) || !std::isfinite(variance) || mean < 0 || variance < 0 ||
         (mean == 0 && variance != 0))
         throw std::invalid_argument("Disk throughput requires a positive mean and nonnegative variance, or both zero");
@@ -32,33 +32,33 @@ inline void validate_disk_read_profile(const machine_info &machine)
 // Sample the time to read bytes, in microseconds. Availability is the caller's
 // responsibility. Disabled disks, empty reads, and constant speeds do not
 // consume random samples. Invalid profiles throw even for an empty read.
-inline std::chrono::duration<double, std::micro> get_disk_read_delay(
+inline sim_time::Microseconds get_disk_read_delay(
     const machine_info &machine, size_t bytes, std::mt19937_64 &generator)
 {
     validate_disk_read_profile(machine);
     if (machine.disk_read_mean == 0 || bytes == 0)
-        return std::chrono::duration<double, std::micro>::zero();
-    double speed = machine.disk_read_mean;
+        return sim_time::Microseconds::zero();
+    long double speed = machine.disk_read_mean;
     if (machine.disk_read_var > 0)
     {
         // Compute log(1 + variance / mean^2) without overflowing the ratio.
-        const double log_ratio = std::log(machine.disk_read_var) - 2 * std::log(speed);
-        const double sigma_squared = log_ratio > 0
+        const long double log_ratio = std::log(machine.disk_read_var) - 2 * std::log(speed);
+        const long double sigma_squared = log_ratio > 0
             ? log_ratio + std::log1p(std::exp(-log_ratio))
             : std::log1p(std::exp(log_ratio));
         if (sigma_squared > 0)
         {
-            std::lognormal_distribution<double> distribution(
+            std::lognormal_distribution<long double> distribution(
                 std::log(speed) - sigma_squared / 2, std::sqrt(sigma_squared));
             speed = distribution(generator);
         }
     }
     if (!std::isfinite(speed) || speed <= 0)
         throw std::overflow_error("Sampled disk throughput is not representable");
-    const double delay = (static_cast<double>(bytes) / 1000.0) / speed;
+    const long double delay = (static_cast<long double>(bytes) / 1000.0) / speed;
     if (!std::isfinite(delay) || delay <= 0)
         throw std::overflow_error("Disk read delay is not representable");
-    return std::chrono::duration<double, std::micro>{delay};
+    return sim_time::Microseconds{delay};
 }
 
 struct rack_info
@@ -169,7 +169,7 @@ public:
     // Copies preserve the RNG state; replay requires the same sampling order
     // and standard-library implementation. Availability is checked by callers.
     // Throws out_of_range for an unknown machine, even for an empty read.
-    std::chrono::duration<double, std::micro> get_disk_read_delay(
+    sim_time::Microseconds get_disk_read_delay(
         MachineLocation location, size_t bytes) const
     {
         return ::get_disk_read_delay(get_machine_info(location), bytes, disk_read_generator);

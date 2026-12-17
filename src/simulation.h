@@ -1,7 +1,10 @@
 #pragma once
 
 #include "event.h"
+#include "network_conditions/network_conditions.h"
 #include <concepts>
+#include <functional>
+#include <map>
 #include <limits>
 #include <memory>
 #include <queue>
@@ -14,7 +17,7 @@
 class Simulation
 {
 public:
-    using TimePoint = NetworkConditions::TimePoint;
+    using TimePoint = sim_time::TimePoint;
 
     Simulation() = default;
     Simulation(const Simulation &) = delete;
@@ -35,15 +38,24 @@ public:
         ++next_event_id_;
     }
 
-    // Execute one event at its timestamp. An empty queue leaves time unchanged
-    // and returns false. The caller can still submit more work.
+    // Start at now(). Even a local or empty transfer dispatches its handler
+    // through process_next_event(), never inline during submission.
+    using Completion = std::function<void(Simulation &)>;
+    void initiate_transfer(MachineLocation source, MachineLocation destination,
+                           size_t bytes, Completion on_complete);
+
+    // Dispatch one completion or queued event. Network completions win ties.
+    // Returns false without advancing time when neither source has work.
     bool process_next_event();
 
     // Discard pending events and restart the clock without reusing event IDs.
-    void reset();
+    void reset(NetworkConditions network = {});
 
 private:
     using EventPtr = std::shared_ptr<Event>;
+    bool dispatch_completion();
+    NetworkConditions network_;
+    std::map<FlowId, Completion> handlers_;
     std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
     TimePoint now_{};
     size_t next_event_id_ = 0;

@@ -1,7 +1,8 @@
 #pragma once
 #include "common.h"
 #include "src/identifiers.h"
-#include <chrono>
+#include "src/time.h"
+#include <deque>
 #include <map>
 #include <optional>
 #include <vector>
@@ -14,8 +15,6 @@ class BackgroundLoad;
 class NetworkConditions
 {
 public:
-    using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
 
     NetworkConditions() = default;
     // Configuration is fixed after the first sample or transfer. Rack outgoing
@@ -23,19 +22,21 @@ public:
     void add_rack(RackId rack_id, LinkCapacity link = {});
     void add_machine(MachineLocation location, LinkCapacity link = {});
 
-    // Uses current simulated time (initially TimePoint{}). Validate even local
+    // Uses current simulated time (initially sim_time::TimePoint{}). Validate even local
     // and zero-byte transfers; these complete immediately through the same API.
     FlowId initiate_transfer(MachineLocation src, MachineLocation dest, size_t byte_size);
     // Prediction changes on arrivals/completions; nullopt means no active flows.
-    // Rounded up to the clock tick. Throws if the event exceeds TimePoint::max().
-    std::optional<TimePoint> next_event() const;
-    void advance_to(TimePoint time);
+    // Rounded up to the clock tick. Throws if the event exceeds sim_time::TimePoint::max().
+    std::optional<sim_time::TimePoint> next_event() const;
+    void advance_to(sim_time::TimePoint time);
 
     // Only while no transfers are active. Samples rack links in RackId order,
     // then machine links in MachineLocation order, from original capacities.
     // The scenario remains fixed until explicitly resampled. Without sampling,
     // all configured capacity is available.
     void sample_background_load(BackgroundLoad &bg_load);
+    // Consume one completed transfer, or return empty without advancing time.
+    std::optional<FlowId> pop_completed_flow();
     // Drain exactly once, in completion order (submission order for ties).
     std::vector<FlowId> get_completed_flows();
 
@@ -44,14 +45,14 @@ private:
     {
         LinkCapacity capacity;
         LinkCapacity available_capacity;
-        double outgoing_flow = 0; // Current usage in kilobits/microsecond.
-        double incoming_flow = 0;
+        long double outgoing_flow = 0; // Current usage in kilobits/microsecond.
+        long double incoming_flow = 0;
     };
 
     struct LinkDirection
     {
-        double capacity;
-        double &usage;
+        long double capacity;
+        long double &usage;
     };
 
     struct Flow
@@ -74,8 +75,8 @@ private:
     std::map<RackId, Link> racks_;
     std::map<MachineLocation, Link> machines_;
     std::vector<Flow> flows_;
-    std::vector<FlowId> completed_;
-    TimePoint now_{};
+    std::deque<FlowId> completed_;
+    sim_time::TimePoint now_{};
     uint64_t next_flow_id_ = 0;
     bool configuration_locked_ = false;
 };
