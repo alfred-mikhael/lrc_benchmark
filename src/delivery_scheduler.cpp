@@ -118,6 +118,15 @@ void DeliveryScheduler::cancel(OperationId id)
     operation->cancel();
 }
 
+void DeliveryScheduler::cancel()
+{
+    storage_ = nullptr;
+    simulation_.cancel_pending();
+    // Each cancellation records its outcome and removes the active operation.
+    while (!operations_.empty())
+        cancel(operations_.begin()->first);
+}
+
 OperationOutcome DeliveryScheduler::network_wait(OperationId id)
 {
     if (simulation_.processing())

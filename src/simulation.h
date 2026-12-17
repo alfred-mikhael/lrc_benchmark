@@ -45,6 +45,8 @@ public:
                            size_t bytes, CompletionCallback on_complete);
 
     bool cancel_transfer(FlowId id);
+    // Drop queued events and transfers without advancing the clock.
+    void cancel_pending();
     bool processing() const noexcept { return processing_; }
 
     // Dispatch one completion or queued event. Network completions win ties.

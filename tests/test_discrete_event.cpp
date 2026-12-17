@@ -376,6 +376,80 @@ TEST(SimulationTest, CancelUndispatchedLocalCompletionAndRejectRecursiveSteps)
     EXPECT_FALSE(simulation.process_next_event());
 }
 
+TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWork)
+{
+    auto storage = disks(0, 0.25);
+    DeliveryScheduler scheduler(12us);
+    scheduler.start(network(), storage);
+    const auto computation = scheduler.request(RequestParameters::computation(
+        [](auto, auto) { return true; }));
+    auto transfer = direct(1);
+    std::weak_ptr<const uint8_t[]> input = transfer.inputs.front();
+    const auto active = scheduler.request(placed(std::move(transfer), {a}, c));
+    const auto published = scheduler.request(placed(direct(2), {b}, b));
+    auto delayed = direct(3, 2000);
+    delayed.compute = [](auto, auto) {
+        ADD_FAILURE() << "Cancelled disk read started computation";
+        return true;
+    };
+    const auto pending = scheduler.request(placed(std::move(delayed), {b}, b));
+    EXPECT_EQ(scheduler.network_wait(published).phase, Operation::Phase::succeeded);
+    EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
+    EXPECT_FALSE(input.expired());
+
+    scheduler.cancel();
+    scheduler.cancel();
+    EXPECT_TRUE(input.expired());
+    EXPECT_THROW(scheduler.request(placed(direct(4), {a}, a)), std::logic_error);
+    for (auto id : {computation, active, pending})
+    {
+        const auto outcome = scheduler.network_wait(id);
+        EXPECT_EQ(outcome.phase, Operation::Phase::cancelled);
+        EXPECT_EQ(outcome.completed_at, TimePoint{} + 4us);
+    }
+    EXPECT_EQ(scheduler.network_wait(published).phase, Operation::Phase::succeeded);
+    EXPECT_EQ(std::get<RepairResponse>(scheduler.network_try().value()).id, published);
+    for (auto id : {active, pending})
+        EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_wait().value()).id, id);
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
+
+    scheduler.start(network(), storage);
+    EXPECT_EQ(scheduler.now(), TimePoint{});
+    EXPECT_THROW(scheduler.network_wait(computation), std::out_of_range);
+    const auto next = scheduler.request(placed(direct(5), {a}, c));
+    EXPECT_GT(next, pending);
+    EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, next);
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), TimePoint{} + 8us);
+}
+
+TEST(DeliverySessionTest, IndependentComputationsOverlapAndDependentWorkWaits)
+{
+    auto storage = disks();
+    DeliveryScheduler scheduler(10us);
+    scheduler.start(network(), storage);
+    std::vector<TimePoint> starts;
+    auto compute = [&](auto, auto) {
+        starts.push_back(scheduler.now());
+        return true;
+    };
+    const auto first = scheduler.request(RequestParameters::computation(compute));
+    const auto second = scheduler.request(RequestParameters::computation(compute));
+    const auto repair = scheduler.request(placed(direct(1), {a}, c));
+
+    ASSERT_EQ(scheduler.network_wait(second).phase, Operation::Phase::succeeded);
+    EXPECT_EQ(scheduler.now(), TimePoint{} + 10us);
+    EXPECT_EQ(scheduler.network_wait(first).completed_at, TimePoint{} + 10us);
+    EXPECT_EQ(scheduler.network_wait(repair).completed_at, TimePoint{} + 8us);
+    EXPECT_EQ(std::get<RepairResponse>(scheduler.network_try().value()).id, repair);
+
+    const auto dependent = scheduler.request(RequestParameters::computation(compute));
+    EXPECT_EQ(scheduler.network_wait(dependent).completed_at, TimePoint{} + 20us);
+    EXPECT_EQ(starts, (std::vector<TimePoint>{TimePoint{}, TimePoint{}, TimePoint{} + 10us}));
+    EXPECT_FALSE(scheduler.network_wait());
+}
+
 TEST(ComputationDurationTest, RejectsNegativeDuration)
 {
     EXPECT_THROW(DeliveryScheduler(-1us), std::invalid_argument);

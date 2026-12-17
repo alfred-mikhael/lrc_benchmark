@@ -17,6 +17,13 @@ bool Simulation::cancel_transfer(FlowId id)
     return network_.cancel_flow(id);
 }
 
+void Simulation::cancel_pending()
+{
+    events_ = {};
+    while (!handlers_.empty())
+        cancel_transfer(handlers_.begin()->first);
+}
+
 bool Simulation::dispatch_completion()
 {
     const auto id = network_.pop_completed_flow();

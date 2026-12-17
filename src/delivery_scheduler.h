@@ -30,6 +30,10 @@ public:
     OperationId request(RequestParameters parameters);
     // Stop one operation without disturbing unrelated transfers.
     void cancel(OperationId id);
+    // Close the session at now(). Published responses remain readable, followed
+    // by cancellation outcomes for pending repairs in submission order.
+    // ID waits remain valid until start() opens the next session.
+    void cancel();
 
     // Neither network_wait overload may be called from an event or computation callback.
     // Consume one response, or return empty when no further work is pending.
