@@ -1,4 +1,5 @@
 #include "src/codes/lrc/azure_lrc.h"
+#include "repair_scenario.h"
 #include <algorithm>
 #include <array>
 #include <gtest/gtest.h>
@@ -28,44 +29,31 @@ protected:
             }
     }
 
-    static MachineLocation locate(ShardId id) { return {{id.id % 3}, {id.id}}; }
-
     void check_repair(size_t target, std::vector<size_t> missing, size_t expected)
     {
-        auto queue = std::make_shared<ShardQueue>();
-        std::vector<RepairResponse> pending;
-        std::array<std::byte, 33> output{};
-        size_t next_id = 50;
-        auto schedule = [&](RequestParameters request) {
-            EXPECT_TRUE(request.outputs.empty());
-            EXPECT_FALSE(request.compute);
-            EXPECT_EQ(request.shard_ids.size(), 1u);
-            const auto source = request.shard_ids.front();
-            EXPECT_NE(source, ShardId{target});
-            EXPECT_EQ(request.rack_id, locate(source).rack_id);
-            request.inputs.emplace_back(storage, buffers[source.id].data());
-            request.shard_size = buffers[source.id].size();
-            const OperationId id{next_id++};
-            auto response = make_repair_response(id, request);
-            const auto &helper = std::get<DirectShardResponse>(response.payload).data.front();
-            EXPECT_EQ(helper.data(), reinterpret_cast<const std::byte *>(buffers[source.id].data()));
-            pending.push_back(std::move(response));
-            if (pending.size() == expected)
-                for (auto it = pending.rbegin(); it != pending.rend(); ++it)
-                    queue->push(std::move(*it));
-            return id;
+        RepairScenario scenario(16, 3, true);
+        // Leave the target online to verify that repair excludes it explicitly.
+        for (auto id : missing)
+            if (id != target)
+                scenario.storage.change_machine_status(scenario.locate(id), false);
+        size_t reads = 0;
+        auto read = [&](ShardId id) {
+            EXPECT_NE(id.id, target);
+            ++reads;
+            return std::shared_ptr<const std::byte[]>(storage,
+                reinterpret_cast<const std::byte *>(buffers[id.id].data()));
         };
-        auto available = [&](ShardId id) {
-            // Deliberately report the target available: repair must exclude it.
-            return id.id == target || std::find(missing.begin(), missing.end(), id.id) == missing.end();
-        };
-        ASSERT_EQ(code.repair({target}, queue, output, schedule, locate, available), decode_status::success);
-        EXPECT_EQ(pending.size(), expected);
-        EXPECT_TRUE(std::ranges::equal(output, std::as_bytes(std::span(buffers[target]))));
+        auto output = std::make_shared<std::byte[]>(33);
+        RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(target),
+            scenario.selection, read, output, 33};
+        ASSERT_EQ(code.repair({target}, context), decode_status::success);
+        EXPECT_EQ(reads, expected);
+        EXPECT_FALSE(scenario.scheduler.network_try());
+        EXPECT_TRUE(std::ranges::equal(std::span(output.get(), 33), std::as_bytes(std::span(buffers[target]))));
     }
 };
 
-TEST_F(AzureRepairTest, LocalAndGlobalRepairsAcceptReversedBorrowedArrivals)
+TEST_F(AzureRepairTest, LocalAndGlobalRepairsAcceptOutOfOrderArrivals)
 {
     check_repair(0, {0}, 6);
     check_repair(7, {7}, 6);
@@ -74,39 +62,29 @@ TEST_F(AzureRepairTest, LocalAndGlobalRepairsAcceptReversedBorrowedArrivals)
     check_repair(0, {0, 1, 6, 7}, 12);
 }
 
-TEST_F(AzureRepairTest, RejectsMismatchedIdsKindsAndDuplicateArrivals)
+TEST_F(AzureRepairTest, RejectsUnrelatedArrival)
 {
-    for (int invalid = 0; invalid < 4; ++invalid)
-    {
-        auto queue = std::make_shared<ShardQueue>();
-        std::array<std::byte, 33> output{};
-        size_t next_id = 50;
-        auto schedule = [&](RequestParameters request) {
-            const auto source = request.shard_ids.front();
-            request.inputs.emplace_back(storage, buffers[source.id].data());
-            request.shard_size = buffers[source.id].size();
-            const OperationId id{next_id++};
-            auto response = make_repair_response(id, request);
-            if (invalid == 0) response.id = OperationId{99};
-            if (invalid == 1) response.payload = AggregateResponse{};
-            if (invalid == 2) std::get<DirectShardResponse>(response.payload).data.front().shard_id = ShardId{0};
-            queue->push(response);
-            if (invalid == 3) queue->push(response);
-            return id;
-        };
-        EXPECT_EQ(code.repair({0}, queue, output, schedule, locate, [](ShardId) { return true; }), decode_status::failure);
-    }
+    RepairScenario scenario(16, 3);
+    auto read = [&](ShardId id) {
+        return std::shared_ptr<const std::byte[]>(storage,
+            reinterpret_cast<const std::byte *>(buffers[id.id].data()));
+    };
+    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
+        scenario.selection, read, std::make_shared<std::byte[]>(33), 33};
+    RequestParameters unrelated;
+    unrelated.reconstruction = context.reconstruction;
+    scenario.scheduler.request(std::move(unrelated));
+    EXPECT_EQ(code.repair({0}, context), decode_status::failure);
 }
 
-TEST_F(AzureRepairTest, RejectionAndEarlyClosureReturnFailure)
+TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
 {
-    for (bool reject : {false, true})
-    {
-        auto queue = std::make_shared<ShardQueue>();
-        queue->close();
-        std::array<std::byte, 33> output{};
-        EXPECT_EQ(code.repair({0}, queue, output, [reject](const auto &) { return reject ? std::nullopt : std::optional{OperationId{50}}; },
-                              locate, [](ShardId) { return true; }), decode_status::failure);
-    }
+    RepairScenario scenario(16, 3);
+    for (size_t i = 1; i < 16; ++i)
+        scenario.storage.change_machine_status(scenario.locate(i), false);
+    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
+        scenario.selection, {}, std::make_shared<std::byte[]>(33), 33};
+    EXPECT_EQ(code.repair({0}, context), decode_status::failure);
+    EXPECT_FALSE(scenario.scheduler.network_wait());
 }
 }
