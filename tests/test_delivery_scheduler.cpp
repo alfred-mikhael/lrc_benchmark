@@ -1,4 +1,5 @@
 #include "src/delivery_scheduler.h"
+#include "src/storage_conditions.h"
 #include <array>
 #include <atomic>
 #include <future>
@@ -81,63 +82,79 @@ namespace
     }
 }
 
-TEST(DeliverySchedulerTest, EmptySessionsAndLifecycleValidation)
+class DirectDeliveryTest : public ::testing::Test
 {
-    DeliveryScheduler scheduler;
-    EXPECT_THROW(scheduler.finish_scheduling(), std::logic_error);
-    EXPECT_THROW(scheduler.start(nullptr, network()), std::invalid_argument);
-    scheduler.wait();
-    scheduler.cancel_and_wait();
-    for (int i = 0; i < 3; ++i)
-    {
-        auto arrivals = std::make_shared<ShardQueue>();
-        scheduler.start(arrivals, network());
-        EXPECT_THROW(scheduler.start(std::make_shared<ShardQueue>(), network()), std::logic_error);
-        scheduler.finish_scheduling();
-        EXPECT_THROW(scheduler.schedule_rack_request(with_inputs(direct(), {buffer()}), {a}, a), std::logic_error);
-        scheduler.wait();
-        EXPECT_FALSE(arrivals->wait_pop());
-    }
+protected:
+    StorageConditions storage{
+        {{true, a.rack_id, {{a.machine_id, {true}}, {b.machine_id, {true}}}},
+         {true, c.rack_id, {{c.machine_id, {true}}}}}, {}};
+    DeliveryScheduler scheduler{5us};
+};
+
+TEST_F(DirectDeliveryTest, EmptySessionsAndLifecycleValidation)
+{
+    auto request = with_inputs(direct(), {buffer()});
+    request.sources = {a};
+    request.reconstruction = a;
+    EXPECT_THROW(scheduler.request(request), std::logic_error);
+
+    scheduler.start(network(), storage);
+    EXPECT_FALSE(scheduler.network_wait());
+    const auto id = scheduler.request(request);
+    EXPECT_THROW(scheduler.start(network(), storage), std::logic_error);
+    EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::succeeded);
+    scheduler.cancel();
+    EXPECT_THROW(scheduler.request(request), std::logic_error);
+
+    scheduler.start(network(), storage);
+    EXPECT_FALSE(scheduler.network_try());
+    EXPECT_THROW(scheduler.network_wait(id), std::out_of_range);
+    EXPECT_GT(scheduler.request(request), id);
 }
 
-TEST(DeliverySchedulerTest, DirectTransferPublishesBorrowedInputsAfterArrival)
+TEST_F(DirectDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 {
     auto input = buffer(42, 12500);
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network(0.01));
-    const auto before = Clock::now();
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}, 12500), {a}, c);
-    scheduler.finish_scheduling();
-    auto result = arrivals->wait_pop();
-    EXPECT_GE(Clock::now() - before, 10ms);
+    auto request = with_inputs(direct(), {input}, 12500);
+    request.sources = {a};
+    request.reconstruction = c;
+    scheduler.start(network(), storage);
+    const auto id = scheduler.request(std::move(request));
+    EXPECT_FALSE(scheduler.network_try());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
+
+    const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
-    ASSERT_EQ(std::get<DirectShardResponse>(result->payload).data.size(), 1u);
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().data(), reinterpret_cast<const std::byte *>(input.get()));
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).data.front().view()[0], std::byte{42});
-    EXPECT_FALSE(arrivals->wait_pop());
-    scheduler.wait();
+    // 12,500 bytes at 1 kilobit per microsecond.
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 100us);
+    const auto &response = std::get<RepairResponse>(*result);
+    EXPECT_EQ(response.id, id);
+    const auto &data = std::get<DirectShardResponse>(response.payload).data;
+    ASSERT_EQ(data.size(), 1u);
+    EXPECT_EQ(data.front().data(), reinterpret_cast<const std::byte *>(input.get()));
+    EXPECT_EQ(data.front().view()[0], std::byte{42});
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
-TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying)
+TEST_F(DirectDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopying)
 {
     auto first = buffer(12, 2), second = buffer(56, 2);
     first[1] = 34;
     second[1] = 78;
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
-    auto request = direct();
+    auto request = with_inputs(direct(), {first, second}, 2);
     request.shard_ids = {ShardId{9}, ShardId{4}};
-    const auto id = scheduler.schedule_rack_request(with_inputs(request, {first, second}, 2), {a, b}, c);
-    scheduler.wait();
-    const auto result = arrivals->wait_pop();
+    request.sources = {a, b};
+    request.reconstruction = c;
+    scheduler.start(network(), storage);
+    const auto id = scheduler.request(std::move(request));
+    const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->id, id);
-    ASSERT_TRUE(std::holds_alternative<DirectShardResponse>(result->payload));
-    const auto &data = std::get<DirectShardResponse>(result->payload).data;
+    const auto &response = std::get<RepairResponse>(*result);
+    EXPECT_EQ(response.id, id);
+    const auto &batch = std::get<DirectShardResponse>(response.payload);
+    const auto &data = batch.data;
     ASSERT_EQ(data.size(), 2u);
-    EXPECT_EQ(std::get<DirectShardResponse>(result->payload).shard_size, 2u);
+    EXPECT_EQ(batch.shard_size, 2u);
     EXPECT_EQ(data[0].shard_id, ShardId{9});
     EXPECT_EQ(data[1].shard_id, ShardId{4});
     EXPECT_EQ(data[0].data(), reinterpret_cast<const std::byte *>(first.get()));
@@ -145,19 +162,19 @@ TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying
     EXPECT_EQ(data[1].view()[1], std::byte{78});
 }
 
-TEST(DeliverySchedulerTest, EmptyReadinessIsDistinctFromQueueClosure)
+TEST_F(DirectDeliveryTest, EmptyResponseIsDistinctFromNoPendingWork)
 {
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
-    auto request = direct();
-    request.shard_ids.clear();
-    scheduler.schedule_rack_request(request, {}, a);
-    scheduler.wait();
-    auto ready = arrivals->wait_pop();
+    scheduler.start(network(), storage);
+    RequestParameters request;
+    request.reconstruction = a;
+    const auto id = scheduler.request(std::move(request));
+    const auto ready = scheduler.network_try();
     ASSERT_TRUE(ready);
-    EXPECT_TRUE(std::get<DirectShardResponse>(ready->payload).data.empty());
-    EXPECT_FALSE(arrivals->wait_pop());
+    const auto &response = std::get<RepairResponse>(*ready);
+    EXPECT_EQ(response.id, id);
+    EXPECT_TRUE(std::get<DirectShardResponse>(response.payload).data.empty());
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
 }
 
 TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterComputation)
