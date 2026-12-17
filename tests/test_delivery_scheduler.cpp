@@ -1,9 +1,6 @@
 #include "src/delivery_scheduler.h"
 #include "src/storage_conditions.h"
-#include <array>
 #include <atomic>
-#include <future>
-#include <latch>
 #include <stdexcept>
 #include <gtest/gtest.h>
 
@@ -50,39 +47,9 @@ namespace
         return {RequestMode::aggregated, a.rack_id, {ShardId{0}}, {output}, std::move(compute)};
     }
 
-    // Releases a blocked computation even if an assertion ends the test early.
-    // Declare after the scheduler so the gate opens before scheduler destruction.
-    struct Gate
-    {
-        std::promise<void> entered;
-        std::promise<void> release;
-        std::shared_future<void> ready = release.get_future().share();
-        ~Gate() { open(); }
-        void open()
-        {
-            if (!opened)
-            {
-                release.set_value();
-                opened = true;
-            }
-        }
-        bool opened = false;
-    };
-
-    bool wait_for_workers(DeliveryScheduler &scheduler, Gate &first, Gate &second)
-    {
-        const auto first_status = first.entered.get_future().wait_for(2s);
-        const auto second_status = second.entered.get_future().wait_for(2s);
-        if (first_status == std::future_status::ready && second_status == std::future_status::ready)
-            return true;
-        first.open();
-        second.open();
-        scheduler.cancel_and_wait(); // A concurrency regression must fail without hanging.
-        return false;
-    }
 }
 
-class DirectDeliveryTest : public ::testing::Test
+class SchedulerDeliveryTest : public ::testing::Test
 {
 protected:
     StorageConditions storage{
@@ -91,7 +58,7 @@ protected:
     DeliveryScheduler scheduler{5us};
 };
 
-TEST_F(DirectDeliveryTest, EmptySessionsAndLifecycleValidation)
+TEST_F(SchedulerDeliveryTest, EmptySessionsAndLifecycleValidation)
 {
     auto request = with_inputs(direct(), {buffer()});
     request.sources = {a};
@@ -112,7 +79,7 @@ TEST_F(DirectDeliveryTest, EmptySessionsAndLifecycleValidation)
     EXPECT_GT(scheduler.request(request), id);
 }
 
-TEST_F(DirectDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
+TEST_F(SchedulerDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 {
     auto input = buffer(42, 12500);
     auto request = with_inputs(direct(), {input}, 12500);
@@ -136,7 +103,7 @@ TEST_F(DirectDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
     EXPECT_FALSE(scheduler.network_wait());
 }
 
-TEST_F(DirectDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopying)
+TEST_F(SchedulerDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopying)
 {
     auto first = buffer(12, 2), second = buffer(56, 2);
     first[1] = 34;
@@ -162,7 +129,7 @@ TEST_F(DirectDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopyin
     EXPECT_EQ(data[1].view()[1], std::byte{78});
 }
 
-TEST_F(DirectDeliveryTest, EmptyResponseIsDistinctFromNoPendingWork)
+TEST_F(SchedulerDeliveryTest, EmptyResponseIsDistinctFromNoPendingWork)
 {
     scheduler.start(network(), storage);
     RequestParameters request;
@@ -253,111 +220,51 @@ TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
     EXPECT_EQ(output[0], 7);
 }
 
-TEST(DeliverySchedulerTest, NetworkProgressContinuesDuringBlockedComputation)
+TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 {
-    auto input = buffer(3), output = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    Gate gate;
-    auto entered = gate.entered.get_future();
-    scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto outputs)
-                                              {
-        gate.entered.set_value();
-        gate.ready.wait();
-        outputs[0][0] = 9; }), {input}), {a}, c, a);
-    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {b}, c);
-    scheduler.finish_scheduling();
-    auto delivery = std::async(std::launch::async, [&]
-                               { return arrivals->wait_pop(); });
-    const auto status = delivery.wait_for(2s);
-    EXPECT_EQ(status, std::future_status::ready);
-    gate.open(); // Release before any assertion or future destruction.
-    auto first = delivery.get();
-    ASSERT_TRUE(first);
-    EXPECT_EQ(std::get<DirectShardResponse>(first->payload).data.front().data(), reinterpret_cast<const std::byte *>(input.get()));
-    auto second = arrivals->wait_pop();
-    ASSERT_TRUE(second);
-    EXPECT_EQ(std::get<AggregateResponse>(second->payload).data.front()[0], 9);
-    scheduler.wait();
-    EXPECT_FALSE(arrivals->wait_pop());
+    StorageConditions disks{
+        {{true, a.rack_id, {{a.machine_id, {true}}, {b.machine_id, {true, 0.25L}}}},
+         {true, c.rack_id, {{c.machine_id, {true}}}}}, {}};
+    scheduler.start(network(), disks);
+    auto request = with_inputs(direct(), {buffer(1, 1000)}, 1000);
+    request.sources = {a};
+    request.reconstruction = c;
+    const auto first = scheduler.request(request);
+    request.sources = {b};
+    const auto second = scheduler.request(request);
+    const auto decode = scheduler.request(RequestParameters::computation([](auto, auto) { return true; }));
+
+    EXPECT_EQ(scheduler.network_wait(decode).completed_at, sim_time::TimePoint{} + 5us);
+    EXPECT_FALSE(scheduler.network_try());
+    // The second disk finishes at 4us. Both transfers share the destination
+    // until the first finishes its remaining 500 bytes at 12us.
+    EXPECT_EQ(scheduler.network_wait(first).completed_at, sim_time::TimePoint{} + 12us);
+    EXPECT_EQ(scheduler.network_wait(second).completed_at, sim_time::TimePoint{} + 16us);
 }
 
-TEST(DeliverySchedulerTest, CancellationDiscardsInputTransfersAndAllowsReuse)
+TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
 {
-    auto input = buffer(1), output = buffer();
-    auto scenario = network(1e-9);
-    auto arrivals = std::make_shared<ShardQueue>();
-    std::atomic<int> calls = 0;
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, scenario);
-    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto)
-                                              { ++calls; }), {input}), {b}, c, a);
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    ASSERT_TRUE(arrivals->wait_pop()); // Scheduler has registered the slow input too.
-    scheduler.cancel_and_wait();
-    EXPECT_EQ(calls.load(), 0);
-    EXPECT_FALSE(arrivals->wait_pop());
-    EXPECT_FALSE(scenario.next_event()); // The caller's template stays idle.
-    auto next = std::make_shared<ShardQueue>();
-    scheduler.start(next, scenario);
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    scheduler.wait();
-    EXPECT_TRUE(next->wait_pop());
-    EXPECT_FALSE(next->wait_pop());
-}
+    scheduler.start(network(), storage);
+    auto request = RequestParameters::aggregated(a.rack_id, {{0}}, 1000,
+        [](auto, auto) { return true; });
+    request.inputs = {buffer(1, 1000)};
+    request.sources = {a};
+    request.aggregation = a;
+    request.reconstruction = c;
+    const auto id = scheduler.request(std::move(request));
 
-TEST(DeliverySchedulerTest, CancellationSuppressesQueuedWorkAndWaitsForRunningCallback)
-{
-    auto input = buffer(1), first = buffer(), second = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    std::atomic<int> queued_calls = 0;
-    DeliveryScheduler scheduler;
-    Gate gate;
-    auto entered = gate.entered.get_future();
-    scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(with_inputs(aggregate(first, [&](auto, auto outputs)
-                                              {
-        gate.entered.set_value();
-        gate.ready.wait();
-        outputs[0][0] = 7; }), {input}), {a}, c, a);
-    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
-    scheduler.schedule_rack_request(with_inputs(aggregate(second, [&](auto, auto)
-                                              { ++queued_calls; }), {input}), {a}, c, a);
-    // A direct probe ensures the second job has reached the repair queue.
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    ASSERT_TRUE(arrivals->wait_pop());
-    auto cancelled = std::async(std::launch::async, [&]
-                                { scheduler.cancel_and_wait(); });
-    EXPECT_FALSE(arrivals->wait_pop()); // Cancellation closes the decoder promptly.
-    EXPECT_EQ(cancelled.wait_for(0ms), std::future_status::timeout);
-    gate.open();
-    cancelled.get();
-    EXPECT_EQ(first[0], 7);
-    EXPECT_EQ(queued_calls.load(), 0);
-    EXPECT_FALSE(arrivals->try_pop());
-}
-
-TEST(DeliverySchedulerTest, CancellationDiscardsOutputTransfer)
-{
-    auto input = buffer(1), output = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    std::promise<void> computed;
-    auto done = computed.get_future();
-    scheduler.start(arrivals, network(1e-9));
-    scheduler.schedule_rack_request(with_inputs(aggregate(output, [&](auto, auto outputs)
-                                              {
-        outputs[0][0] = 8;
-        computed.set_value(); }), {input}), {a}, c, a);
-    ASSERT_EQ(done.wait_for(2s), std::future_status::ready);
-    // The direct probe may precede the completion notification, so this test
-    // covers cancellation racing with output submission as well as output wait.
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    ASSERT_TRUE(arrivals->wait_pop());
-    scheduler.cancel_and_wait();
-    EXPECT_FALSE(arrivals->wait_pop());
+    auto marker = with_inputs(direct(), {buffer(1, 1000)}, 1000);
+    marker.sources = {a};
+    marker.reconstruction = b;
+    const auto other = scheduler.request(std::move(marker));
+    // The output starts at 5us and shares a's uplink with the marker.
+    EXPECT_EQ(scheduler.network_wait(other).completed_at, sim_time::TimePoint{} + 11us);
+    scheduler.cancel();
+    EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::cancelled);
+    EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, other);
+    EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_wait().value()).id, id);
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 11us);
 }
 
 TEST(DeliverySchedulerTest, ComputationFailureClosesDecoderAndIsRethrownAfterCleanup)
@@ -449,155 +356,21 @@ TEST(DeliverySchedulerTest, OwnsAcceptedMetadataAndReleasesCapturesBeforeWaitRet
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 19);
 }
 
-TEST(DeliverySchedulerTest, RejectsZeroRepairWorkers)
+TEST(DeliverySchedulerLifetimeTest, DestructionReleasesPendingComputationWithoutExecutingIt)
 {
-    EXPECT_THROW(DeliveryScheduler(0), std::invalid_argument);
-}
-
-TEST(DeliverySchedulerTest, WorkerPoolRunsConcurrentlyAndWaitsForLastJob)
-{
-    auto input = buffer(1), first = buffer(), second = buffer(), third = buffer();
-    std::atomic<int> third_calls = 0;
-    DeliveryScheduler scheduler(2);
-    Gate first_gate, second_gate;
-    auto arrivals = std::make_shared<ShardQueue>();
-    scheduler.start(arrivals, network());
-    scheduler.schedule_rack_request(with_inputs(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
-                                              {
-        first_gate.entered.set_value();
-        ready.wait();
-        outputs[0][0] = 11; }), {input}), {a}, a, a);
-    scheduler.schedule_rack_request(with_inputs(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
-                                              {
-        second_gate.entered.set_value();
-        ready.wait();
-        outputs[0][0] = 22; }), {input}), {a}, a, a);
-    ASSERT_TRUE(wait_for_workers(scheduler, first_gate, second_gate));
-    scheduler.schedule_rack_request(with_inputs(aggregate(third, [&](auto, auto outputs)
-                                              {
-        ++third_calls;
-        outputs[0][0] = 33; }), {input}), {a}, a, a);
-    scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-    EXPECT_TRUE(arrivals->wait_pop()); // Network progresses with both workers blocked.
-    EXPECT_EQ(third_calls.load(), 0);  // The third job cannot exceed the pool limit.
-    scheduler.finish_scheduling();
-    auto finished = std::async(std::launch::async, [&]
-                               { scheduler.wait(); });
-    first_gate.open();
-    auto first_result = arrivals->wait_pop();
-    auto third_result = arrivals->wait_pop(); // Freed worker can take another job.
-    EXPECT_EQ(finished.wait_for(20ms), std::future_status::timeout);
-    second_gate.open();
-    finished.get();
-    ASSERT_TRUE(first_result);
-    ASSERT_TRUE(third_result);
-    EXPECT_EQ(std::get<AggregateResponse>(first_result->payload).data.front()[0], 11);
-    EXPECT_EQ(std::get<AggregateResponse>(third_result->payload).data.front()[0], 33);
-    auto last = arrivals->wait_pop();
-    ASSERT_TRUE(last);
-    EXPECT_EQ(std::get<AggregateResponse>(last->payload).data.front()[0], 22);
-    EXPECT_FALSE(arrivals->wait_pop());
-    EXPECT_EQ(third_calls.load(), 1);
-}
-
-TEST(DeliverySchedulerTest, PoolCancellationAndFailureWaitForEveryWorkerAndReleaseCaptures)
-{
-    for (bool fail : {false, true})
+    std::weak_ptr<int> observed;
+    StorageConditions storage{{}, {}};
     {
-        SCOPED_TRACE(fail);
-        auto input = buffer(1), first = buffer(), second = buffer(), queued = buffer();
-        std::atomic<int> queued_calls = 0;
-        std::array<std::weak_ptr<int>, 2> captures;
-        DeliveryScheduler scheduler(2);
-        Gate first_gate, second_gate;
-        auto arrivals = std::make_shared<ShardQueue>();
-        scheduler.start(arrivals, network());
-        {
-            auto metadata = std::make_shared<int>(7);
-            captures[0] = metadata;
-            scheduler.schedule_rack_request(with_inputs(aggregate(first, [&, metadata, ready = first_gate.ready](auto, auto outputs)
-                                                      {
-                first_gate.entered.set_value();
-                ready.wait();
-                outputs[0][0] = *metadata;
-                if (fail) throw std::runtime_error("pool computation failed"); }), {input}), {a}, c, a);
-        }
-        {
-            auto metadata = std::make_shared<int>(8);
-            captures[1] = metadata;
-            scheduler.schedule_rack_request(with_inputs(aggregate(second, [&, metadata, ready = second_gate.ready](auto, auto outputs)
-                                                      {
-                second_gate.entered.set_value();
-                ready.wait();
-                outputs[0][0] = *metadata; }), {input}), {a}, c, a);
-        }
-        ASSERT_TRUE(wait_for_workers(scheduler, first_gate, second_gate));
-        scheduler.schedule_rack_request(with_inputs(aggregate(queued, [&](auto, auto)
-                                                  { ++queued_calls; }), {input}), {a}, c, a);
-        scheduler.schedule_rack_request(with_inputs(direct(), {input}), {a}, a);
-        EXPECT_TRUE(arrivals->wait_pop());
-        auto cleanup = std::async(std::launch::async, [&]
-                                  {
-            if (fail) scheduler.wait();
-            else scheduler.cancel_and_wait(); });
-        if (fail)
-            first_gate.open();
-        EXPECT_FALSE(arrivals->wait_pop()); // Failure/cancellation closes arrivals promptly.
-        first_gate.open();
-        EXPECT_EQ(cleanup.wait_for(20ms), std::future_status::timeout);
-        second_gate.open();
-        if (fail)
-        {
-            try
-            {
-                cleanup.get();
-                FAIL() << "Expected computation failure";
-            }
-            catch (const std::runtime_error &error)
-            {
-                EXPECT_STREQ(error.what(), "pool computation failed");
-            }
-        }
-        else
-        {
-            EXPECT_NO_THROW(cleanup.get());
-        }
-        EXPECT_EQ(first[0], 7);
-        EXPECT_EQ(second[0], 8);
-        EXPECT_EQ(queued_calls.load(), 0);
-        for (auto &capture : captures)
-            EXPECT_TRUE(capture.expired());
-        scheduler.start(std::make_shared<ShardQueue>(), network());
-        scheduler.schedule_rack_request(with_inputs(aggregate(queued, [](auto, auto outputs)
-                                                  { outputs[0][0] = 9; }), {input}), {a}, a, a);
-        scheduler.wait();
-        EXPECT_EQ(queued[0], 9);
+        DeliveryScheduler scheduler;
+        scheduler.start({}, storage);
+        auto captured = std::make_shared<int>(42);
+        observed = captured;
+        scheduler.request(RequestParameters::computation([captured](auto, auto) {
+            ADD_FAILURE() << "Pending callback ran during destruction";
+            return false;
+        }));
+        captured.reset();
+        EXPECT_FALSE(observed.expired());
     }
-}
-
-TEST(DeliverySchedulerTest, DestructionWaitsForAllRunningWorkers)
-{
-    auto input = buffer(1), first = buffer(), second = buffer();
-    auto scheduler = std::make_unique<DeliveryScheduler>(2);
-    Gate first_gate, second_gate;
-    scheduler->start(std::make_shared<ShardQueue>(), network());
-    scheduler->schedule_rack_request(with_inputs(aggregate(first, [&, ready = first_gate.ready](auto, auto outputs)
-                                               {
-        first_gate.entered.set_value();
-        ready.wait();
-        outputs[0][0] = 1; }), {input}), {a}, a, a);
-    scheduler->schedule_rack_request(with_inputs(aggregate(second, [&, ready = second_gate.ready](auto, auto outputs)
-                                               {
-        second_gate.entered.set_value();
-        ready.wait();
-        outputs[0][0] = 2; }), {input}), {a}, a, a);
-    ASSERT_TRUE(wait_for_workers(*scheduler, first_gate, second_gate));
-    auto destroyed = std::async(std::launch::async, [&]
-                                { scheduler.reset(); });
-    first_gate.open();
-    EXPECT_EQ(destroyed.wait_for(20ms), std::future_status::timeout);
-    second_gate.open();
-    destroyed.get();
-    EXPECT_EQ(first[0], 1);
-    EXPECT_EQ(second[0], 2);
+    EXPECT_TRUE(observed.expired());
 }
