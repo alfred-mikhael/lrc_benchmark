@@ -67,8 +67,8 @@ inline bool receive_shards(const RepairContext &context, std::vector<RequestPara
             if (!source.data() || source.shard_size != context.shard_size)
                 return false;
             EC_LOG("DEBUG", "event=consume_shard scheduler=" << &context.scheduler
-                << " operation=" << batch->id.id << " shard=" << source.shard_id.id
-                << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.shard_size);
+                                                             << " operation=" << batch->id.id << " shard=" << source.shard_id.id
+                                                             << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.shard_size);
             auto &destination = source.shard_id.id < k ? data : parity;
             destination.push_back(std::move(source));
             if (data.size() + parity.size() == k)
@@ -78,9 +78,8 @@ inline bool receive_shards(const RepairContext &context, std::vector<RequestPara
     return true;
 }
 
-// Choose up to helper_count available helpers from the fewest racks. Racks with
-// more helpers come first; ties use rack ID. Within a rack, data precedes parity.
-// Output views and computation are filled by the code after selection.
+// Hedge across as many racks as possible. Aggregation instead minimizes the
+// number of racks. Within each rack, data shards precede parity shards.
 inline std::vector<RequestParameters> select_repair_requests(
     ShardId target_shard, size_t total_shards, size_t helper_count,
     const RepairContext &context)
@@ -90,6 +89,27 @@ inline std::vector<RequestParameters> select_repair_requests(
         if (ShardId{source} != target_shard && context.available(ShardId{source}))
             racks[context.locate(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RequestParameters> requests;
+    if constexpr (CRS_REDUNDANCY > 0)
+    {
+        // Take one helper per rack per round. Separate requests let each
+        // shard reach the decoder independently of slower rack neighbours.
+        for (size_t round = 0; requests.size() < helper_count; ++round)
+        {
+            const auto before = requests.size();
+            for (const auto &[rack_id, sources] : racks)
+            {
+                if (round >= sources.size())
+                    continue;
+                requests.push_back(RequestParameters::direct(rack_id, sources[round]));
+                if (requests.size() == helper_count)
+                    return requests;
+            }
+            if (requests.size() == before)
+                break;
+        }
+        return requests;
+    }
+
     for (auto &[rack_id, sources] : racks)
         requests.push_back({RequestMode::direct, rack_id, std::move(sources), {}, {}});
     std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
@@ -165,7 +185,8 @@ decode_status repair_from_racks(
     for (const auto &request : requests)
         helpers.insert(helpers.end(), request.shard_ids.begin(), request.shard_ids.end());
     auto coefficients = std::make_shared<std::vector<uint8_t>>();
-    auto prepare = [target, k, helpers = std::move(helpers), encoding, coefficients](auto, auto) {
+    auto prepare = [target, k, helpers = std::move(helpers), encoding, coefficients](auto, auto)
+    {
         *coefficients = compute_fused_coefficients(target, k, helpers, encoding);
         return true;
     };
@@ -180,7 +201,7 @@ decode_status repair_from_racks(
         std::vector<uint8_t> factors(first, first + request.shard_ids.size());
         offset += request.shard_ids.size();
         auto id = context.submit(RequestParameters::aggregated(request.rack_id,
-            std::move(request.shard_ids), context.shard_size, make_computation(std::move(factors))));
+                                                               std::move(request.shard_ids), context.shard_size, make_computation(std::move(factors))));
         if (!id)
             return decode_status::failure;
         pending.insert(*id);
@@ -196,20 +217,22 @@ decode_status repair_from_racks(
             result->shard_size != context.shard_size)
             return decode_status::failure;
         EC_LOG("DEBUG", "event=consume_aggregate scheduler=" << &context.scheduler
-            << " operation=" << batch->id.id << " index=" << contributions.size()
-            << " buffer=" << static_cast<const void *>(result->data.front().get())
-            << " bytes=" << result->shard_size);
+                                                             << " operation=" << batch->id.id << " index=" << contributions.size()
+                                                             << " buffer=" << static_cast<const void *>(result->data.front().get())
+                                                             << " bytes=" << result->shard_size);
         contributions.push_back(std::move(result->data.front()));
     }
     auto combine = [parts = std::move(contributions), output = context.output,
-                    bytes = context.shard_size](auto, auto) {
+                    bytes = context.shard_size](auto, auto)
+    {
         auto destination = to_uint8_span(std::span(output.get(), bytes));
         for (const auto &part : parts)
             xor_avx2(destination, std::span(part.get(), bytes));
         return true;
     };
     return run_computation(context.scheduler, std::move(combine))
-        ? decode_status::success : decode_status::failure;
+               ? decode_status::success
+               : decode_status::failure;
 }
 
 inline decode_status validate_repair_inputs(

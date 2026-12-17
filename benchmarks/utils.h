@@ -48,6 +48,9 @@
 #ifndef BENCHMARK_DATA_SEED
 #define BENCHMARK_DATA_SEED (BENCHMARK_SEED + 4ULL)
 #endif
+#ifndef BENCHMARK_DISK_SEED
+#define BENCHMARK_DISK_SEED (BENCHMARK_SEED + 5ULL)
+#endif
 #ifndef BENCHMARK_CAUCHY_STRIPS
 #define BENCHMARK_CAUCHY_STRIPS 8
 #endif
@@ -84,6 +87,33 @@ namespace benchmark
     static_assert(BENCHMARK_NODES_PER_RACK > 0);
     static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
 
+    struct DiskProfile
+    {
+        std::string_view name;
+        long double mean; // Decimal kB/us. See readme.md for drive specifications.
+
+        long double coefficient_of_variation; // Throughput standard deviation / mean.
+
+        constexpr long double variance() const
+        {
+            const auto stddev = mean * coefficient_of_variation;
+            return stddev * stddev;
+        }
+    };
+
+    // Fit the 1 MiB read p90 and p99 targets in readme.md at fixed mean throughput.
+    inline constexpr DiskProfile disk_profiles[] = {
+        {"off", 0, 0}, {"slow", 0.270L, 2.0357L},
+        {"med", 0.560L, 1.1065L}, {"fast", 14.0L, 2.2604L}};
+
+    inline DiskProfile parse_disk_profile(std::string_view name)
+    {
+        for (auto profile : disk_profiles)
+            if (profile.name == name)
+                return profile;
+        throw std::invalid_argument("--disk-read expects off, slow, med or fast");
+    }
+
     struct Options
     {
         uint16_t thread_count = 1;
@@ -108,6 +138,8 @@ namespace benchmark
         uint64_t selection_seed = BENCHMARK_SELECTION_SEED;
         uint64_t target_seed = BENCHMARK_TARGET_SEED;
         uint64_t data_seed = BENCHMARK_DATA_SEED;
+        uint64_t disk_seed = BENCHMARK_DISK_SEED;
+        DiskProfile disk = disk_profiles[0];
     };
 
     inline size_t parse_positive_integer(std::string_view value)
@@ -141,13 +173,15 @@ namespace benchmark
                 return;
             }
         for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, uint64_t *>>{
-                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed}, {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed}, {"--data-seed", &options.data_seed}})
+                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed}, {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed}, {"--data-seed", &options.data_seed}, {"--disk-seed", &options.disk_seed}})
             if (flag == name)
             {
                 *field = parse_number<uint64_t>(value);
                 return;
             }
-        if (flag == "--repetitions")
+        if (flag == "--disk-read")
+            options.disk = parse_disk_profile(value);
+        else if (flag == "--repetitions")
             options.repetitions = parse_positive_integer(value);
         else if (flag == "--nodes-per-rack")
             options.nodes_per_rack = parse_positive_integer(value);
@@ -173,7 +207,7 @@ namespace benchmark
     inline Options parse_options(int argc, char **argv, bool allow_code_selection)
     {
         const char *usage = allow_code_selection
-                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [simulation options; see readme.md]"
+                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [--disk-read off|slow|med|fast] [--disk-seed N] [simulation options; see readme.md]"
                                 : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
         Options options;
         bool code_selected = false;
@@ -212,6 +246,8 @@ namespace benchmark
                 options.code = argument;
                 code_selected = true;
             }
+            else if (!allow_code_selection && (argument == "--disk-read" || argument == "--disk-seed"))
+                throw std::invalid_argument("Disk options require the end-to-end benchmark");
             else if (argument.starts_with("--") && i + 1 < argc)
                 parse_simulation_option(options, argument, argv[++i]);
             else
@@ -320,7 +356,9 @@ namespace benchmark
     }
 
     inline StorageConditions make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK,
-                                             uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED)
+                                             uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED,
+                                             DiskProfile disk = disk_profiles[0],
+                                             uint64_t disk_seed = BENCHMARK_DISK_SEED)
     {
         if (machines == 0 || nodes_per_rack == 0)
             throw std::invalid_argument("Machine count and nodes per rack must be positive");
@@ -329,9 +367,9 @@ namespace benchmark
         {
             if (id % nodes_per_rack == 0)
                 racks.push_back({true, id / nodes_per_rack, {}});
-            racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true});
+            racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true, disk.mean, disk.variance()});
         }
-        StorageConditions conditions(std::move(racks), {}, availability_seed);
+        StorageConditions conditions(std::move(racks), {}, availability_seed, disk_seed);
         for (size_t id = 0; id < machines; ++id)
             conditions.add_shard({0, id}, {id / nodes_per_rack, id % nodes_per_rack});
         return conditions;
@@ -405,6 +443,13 @@ namespace benchmark
         std::cout << std::fixed << std::setprecision(6);
         print_statistics("Success", measurements.success);
         print_statistics("Failure", measurements.failure);
+    }
+
+    inline void print_disk_configuration(const Options &options, std::ostream &out = std::cout)
+    {
+        out << std::defaultfloat << std::setprecision(8)
+            << "Disk read: " << options.disk.name << ", mean=" << options.disk.mean
+            << " kB/us, variance=" << options.disk.variance() << " (kB/us)^2, seed=" << options.disk_seed << '\n';
     }
 
     inline void print_network_configuration(const Options &options, std::ostream &out = std::cout)

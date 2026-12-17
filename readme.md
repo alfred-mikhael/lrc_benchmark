@@ -38,7 +38,7 @@ each machine and rack uplink. Units are decimal **kilobits per microsecond**:
 Same-machine transfers complete immediately. Same-rack transfers share machine
 links; cross-rack transfers also share rack uplinks. Concurrent flows contend
 for their routes' capacities, and completion predictions change as flows arrive
-or finish. No packet, disk, or fixed-latency simulation is included.
+or finish. Disk reads can delay the start of a transfer. The network model omits packet and fixed latency.
 
 `BackgroundLoad` reserves a sampled fraction of each link direction:
 `available_capacity = configured_capacity * (1 - blocked_fraction)`. Bounds must
@@ -54,7 +54,7 @@ holding an extent shard. `UniformMachineSelection` owns a separately seeded RNG
 and selects uniformly among distinct machines, so colocated shards do not add
 weight. Aggregation endpoints are selected from each request's healthy helpers.
 
-Codes submit `RepairRequest` objects with an explicit mode, rack-local input IDs,
+Codes submit `RequestParameters` objects with an explicit mode, rack-local input IDs,
 output views, and a computation closure. Acceptance copies metadata, not bytes.
 Unavailable helpers reject the whole request without scheduling work.
 
@@ -62,11 +62,10 @@ Unavailable helpers reject the whole request without scheduling work.
 - **Aggregated:** transfer helpers to the selected rack-local aggregator, compute
   its contribution, then transfer the output to reconstruction.
 
-The scheduler's network thread advances flows and wakes at predicted events.
-A separate repair worker executes ready computations outside the scheduler lock.
-The current scheduler uses one repair worker, serializing computation while
-network transfers continue. Each accepted request publishes one batch of views
-unless failed or cancelled. A closed, drained arrival queue returns `nullopt`.
+The scheduler advances simulated time through disk completions, transfers,
+and computation events. Host computations run synchronously. Their simulated
+durations can overlap other work. A response becomes available after its last
+required computation or transfer finishes.
 
 Closures must own coefficients and local metadata by value. Keep code objects,
 input bytes, and output allocations alive until scheduler cleanup completes,
@@ -75,10 +74,11 @@ outputs before publication; afterward leave them unchanged through decoding and
 cleanup. `Recoverable` finalizes outstanding work before returning. Do not run
 concurrent repairs sharing its output or a code's workspace.
 
-Reed–Solomon and Cauchy select helpers from the fewest racks. The default
-`CRS_REDUNDANCY=0` selects exactly `k` helpers and aggregates one weighted target
-contribution per rack. With `CRS_REDUNDANCY > 0`, direct requests fetch up to
-`k + CRS_REDUNDANCY` helpers and decode the first `k` arrivals. Replica repair
+With the default `CRS_REDUNDANCY=0`, Reed–Solomon and Cauchy select exactly
+`k` helpers from the fewest racks and aggregate one weighted contribution per rack.
+With `CRS_REDUNDANCY > 0`, they select up to `k + CRS_REDUNDANCY` helpers
+round-robin across healthy racks, submit one request per shard, and decode
+the first `k` arrivals. Replica repair
 uses a direct request. Cauchy uses its packet/strip representation.
 
 ## Building and running
@@ -90,12 +90,12 @@ make benchmark
 make BUILD_DIR=build/redundant CPPFLAGS=-DCRS_REDUNDANCY=2 test benchmark
 ```
 
-`build/benchmarks/main` measures end-to-end repair with `rs`, `cauchy`, or
-`replica`. Timing includes endpoint selection, output clearing, transfer waits,
-computation, decoding, and cleanup. Encoding, availability/background sampling,
-scenario copying, worker creation, and byte verification are outside the timer.
-Reported times are wall-clock measurements; OS scheduling and CPU contention
-can make them longer than modeled network progress.
+`build/benchmarks/main` reports simulated repair latency and wall-clock runtime
+for `rs`, `cauchy`, `replica`, and `azure`. Simulated time includes disk reads,
+network transfers and computation through final decoding. Wall-clock time
+includes endpoint selection, output clearing, disk sampling, event processing,
+computation and cleanup. Encoding, failure and background sampling, scenario
+copying and byte verification happen outside the timer.
 
 `build/benchmarks/reed_solomon` measures only `decode()`; use `--cauchy` to select
 Cauchy. It includes validation and scratch allocation inside decoding, but
@@ -103,8 +103,8 @@ excludes delivery, encoding, output allocation/zeroing, and verification. Networ
 and selection options do not affect this compute-only path.
 
 Both executables accept `-n threads`, `-d data`, `-p parity`, `-e extent_bytes`,
-and the options below. `-n` controls coding computation threads, not repair-worker
-count. Replica requires one data shard. Cauchy's strip count defaults to 8 and
+and the options below, except that disk options require the end-to-end benchmark.
+`-n` controls coding computation threads. Replica requires one data shard. Cauchy's strip count defaults to 8 and
 can be changed with `BENCHMARK_CAUCHY_STRIPS` at compilation.
 
 | Option | Default | Compile-time default override |
@@ -122,18 +122,53 @@ can be changed with `BENCHMARK_CAUCHY_STRIPS` at compilation.
 | `--selection-seed` | 44 | `BENCHMARK_SELECTION_SEED` |
 | `--target-seed` | 45 | `BENCHMARK_TARGET_SEED` |
 | `--data-seed` | 46 | `BENCHMARK_DATA_SEED` |
+| `--disk-read` | `off` | — |
+| `--disk-seed` | 47 | `BENCHMARK_DISK_SEED` |
 
-`BENCHMARK_SEED` defaults to 42 and provides the base for those five default
-seeds (offsets 0 through 4). Each component owns a separate RNG: consuming more
+`BENCHMARK_SEED` defaults to 42 and provides the base for the six default
+seeds (offsets 0 through 5). Each component owns a separate RNG: consuming more
 endpoint selections does not change subsequent background or availability draws.
 Probabilities must be finite and in `[0, 1]`; at least one failure probability
 must be positive because trials select offline targets. Each trial searches up
 to 10,000 availability steps for an offline data shard. Speeds must be finite
 and positive. Seed zero is valid.
 
+### Disk read presets
+
+Use `--disk-read off|slow|med|fast` to model sequential shard reads. The
+presets use published drive ratings as nominal means. They are optimistic
+estimates for large contiguous reads. Small random reads, seek time, device
+queues and shared disk bandwidth are outside this model.
+
+| Preset | Throughput mean | Reference |
+|---|---:|---|
+| `off` | No disk delay | Default |
+| `slow` | 270 MB/s | [Seagate Exos X18 18 TB HDD](https://www.seagate.com/files/www-content/product-content/enterprise-hdd-fam/exos-x18/_shared/en-us/docs/100865854a.pdf#page=8), maximum sustained outer-track rate |
+| `med` | 560 MB/s | [Kingston DC600M SATA SSD](https://www.kingston.com/datasheets/sedc600m_en.pdf), sequential read |
+| `fast` | 14,000 MB/s | [Kingston DC3000ME NVMe SSD](https://www.kingston.com/en/ssd/dc3000me-data-center-solid-state-drive), sequential read |
+
+Each helper independently samples lognormal throughput. At each fixed mean,
+the standard deviation minimizes the larger relative error across the two
+latency targets. These are simulated disk-only reads of 1 MiB (1,048,576 bytes).
+
+| Preset | Throughput standard deviation / mean | Target p90 / p99 (ms) | Fitted p90 / p99 (ms) |
+|---|---:|---:|---:|
+| `slow` | 2.0357 | 40 / 200 | 45.41 / 172.93 |
+| `med` | 1.1065 | 7 / 30 | 8.78 / 22.35 |
+| `fast` | 2.2604 | 0.9 / 5 | 1.04 / 4.23 |
+
+The spreads are modeling assumptions. Samples can exceed the rated speed.
+The benchmark prints decimal kB/us (1 kB/us = 1,000 MB/s)
+and variance in (kB/us)^2. Each read takes its byte count divided by its sampled
+throughput. Disk delays advance simulated time without sleeping on the host.
+
+`--disk-seed` controls a separate generator owned by `StorageConditions`.
+Setup reads use a copy so they leave the trial stream untouched. Reusing the
+seed reproduces disk samples given the same read order and standard library.
+
 ```sh
 # Small runs; every successful reconstruction is byte-verified.
-build/benchmarks/main rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0
+build/benchmarks/main rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0 --disk-read med --disk-seed 47
 build/benchmarks/main cauchy -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0.5
 build/benchmarks/main replica -p 3 -e 1024 --repetitions 10 --nodes-per-rack 2
 build/benchmarks/reed_solomon --cauchy -d 4 -p 3 -e 4096 --repetitions 10

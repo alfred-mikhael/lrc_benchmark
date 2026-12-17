@@ -49,15 +49,20 @@ namespace
     void run_benchmark(const ErasureCode &code, const Options &options)
     {
         Recoverable storage(options.extent_size, options.extent_size);
-        auto conditions = make_conditions(machine_count(code), options.nodes_per_rack, options.availability_seed);
+        auto conditions = make_conditions(machine_count(code), options.nodes_per_rack, options.availability_seed,
+                                          options.disk, options.disk_seed);
         const auto topology = make_network(conditions, options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
         UniformMachineSelection selection(options.selection_seed);
         DeliveryScheduler scheduler;
         initialize_data(storage, code, options);
         std::vector<std::span<const std::byte>> originals;
-        for (size_t id = 0; id < code.num_data_shards(); ++id)
-            originals.push_back(storage.read_shard({0}, {id}, code, conditions, scheduler, topology, selection));
+        {
+            // Healthy reads during verification setup must not consume trial disk samples.
+            auto setup = conditions;
+            for (size_t id = 0; id < code.num_data_shards(); ++id)
+                originals.push_back(storage.read_shard({0}, {id}, code, setup, scheduler, topology, selection));
+        }
 
         std::mt19937_64 target_generator(options.target_seed);
         Measurements wall_clock(options.repetitions), simulated(options.repetitions);
@@ -75,6 +80,7 @@ namespace
                      "Encoding, failure/background sampling, scenario copying, and verification excluded.\n"
                   << "CRS_REDUNDANCY=" << CRS_REDUNDANCY << ", Cauchy strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
         print_network_configuration(options);
+        print_disk_configuration(options);
         print_summary("Wall-clock runtime", code, wall_clock, options);
         print_statistics("Simulated success latency", simulated.success);
         print_statistics("Simulated failure latency", simulated.failure);

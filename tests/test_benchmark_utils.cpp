@@ -246,6 +246,71 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
     }
 }
 
+TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
+{
+    const auto defaults = parse_arguments({}, true);
+    EXPECT_EQ(defaults.disk.name, "off");
+    EXPECT_EQ(defaults.disk_seed, BENCHMARK_DISK_SEED);
+    for (const auto &[name, mean] : std::initializer_list<std::pair<const char *, long double>>{
+             {"off", 0}, {"slow", 0.270L}, {"med", 0.560L}, {"fast", 14.0L}})
+    {
+        const auto options = parse_arguments({"--disk-read", name, "--disk-seed", "0"}, true);
+        EXPECT_EQ(options.disk.name, name);
+        EXPECT_EQ(options.disk_seed, 0u);
+        auto storage = benchmark::make_conditions(3, 2, options.availability_seed, options.disk, options.disk_seed);
+        for (const auto &[rack_id, rack] : storage.get_racks())
+            for (const auto &[id, machine] : rack.nodes)
+            {
+                EXPECT_EQ(machine.disk_read_mean, mean);
+                EXPECT_EQ(machine.disk_read_var, options.disk.variance());
+            }
+    }
+}
+
+TEST(BenchmarkOptionsTest, OneMiBReadLatencyMatchesFittedPercentiles)
+{
+    // For lognormal throughput, reciprocal throughput has the same log variance.
+    auto latency_ms = [](benchmark::DiskProfile disk, long double z) {
+        const auto v = std::log1p(disk.variance() / (disk.mean * disk.mean));
+        return 1.048576L / disk.mean * std::exp(v / 2 + z * std::sqrt(v));
+    };
+    struct Target { const char *name; long double p90, p99; };
+    constexpr Target targets[] = {{"slow", 40, 200}, {"med", 7, 30}, {"fast", 0.9L, 5}};
+    for (const auto &[name, target90, target99] : targets)
+    {
+        SCOPED_TRACE(name);
+        const auto disk = benchmark::parse_disk_profile(name);
+        const auto p90 = latency_ms(disk, 1.2815515655L);
+        const auto p99 = latency_ms(disk, 2.3263478740L);
+        EXPECT_NEAR(p90 / target90 - 1, 1 - p99 / target99, 0.001);
+    }
+}
+
+TEST(BenchmarkOptionsTest, DiskSeedReplaysSamplesAndIsReported)
+{
+    const auto options = parse_arguments({"--disk-read", "med", "--disk-seed", "987"}, true);
+    auto first = benchmark::make_conditions(1, 1, 42, options.disk, options.disk_seed);
+    auto replay = benchmark::make_conditions(1, 1, 21, options.disk, options.disk_seed);
+    auto other = benchmark::make_conditions(1, 1, 42, options.disk, 988);
+    const auto delay = first.get_disk_read_delay({{0}, {0}}, 1000);
+    EXPECT_GT(delay.count(), 0);
+    EXPECT_EQ(delay, replay.get_disk_read_delay({{0}, {0}}, 1000));
+    EXPECT_NE(delay, other.get_disk_read_delay({{0}, {0}}, 1000));
+    std::ostringstream output;
+    benchmark::print_disk_configuration(options, output);
+    EXPECT_EQ(output.str(), "Disk read: med, mean=0.56 kB/us, variance=0.38395373 (kB/us)^2, seed=987\n");
+}
+
+TEST(BenchmarkOptionsTest, RejectsInvalidDiskOptionsAndComputeOnlyUse)
+{
+    EXPECT_THROW(parse_arguments({"--disk-read", "unknown"}, true), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--disk-read"}, true), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--disk-seed"}, true), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--disk-seed", "-1"}, true), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--disk-read", "fast"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--disk-seed", "1"}), std::invalid_argument);
+}
+
 TEST(BenchmarkOptionsTest, ReportsNetworkUnitsAndBackgroundBounds)
 {
     const auto options = parse_arguments({"--machine-speed", "2", "--rack-speed", "3", "--background-max", "0"});

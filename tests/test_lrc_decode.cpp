@@ -130,6 +130,16 @@ protected:
 
     void check_rack_count(unsigned available, size_t racks, size_t helpers, size_t actual)
     {
+        if constexpr (CRS_REDUNDANCY > 0)
+        {
+            std::set<size_t> healthy_racks;
+            for (size_t id = 0; id < k + r; ++id)
+                if (available & (1u << id))
+                    healthy_racks.insert(id % racks);
+            EXPECT_EQ(actual, std::min(helpers, healthy_racks.size()));
+            return;
+        }
+
         // Enumerate rack subsets independently of the production greedy algorithm.
         size_t minimum = racks;
         for (unsigned subset = 0; subset < (1u << racks); ++subset)
@@ -173,6 +183,44 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
     EXPECT_EQ(scenario.scheduler.now(), sim_time::after_microseconds({}, disk.count()) + computation);
     EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), buffers[1]));
 }
+
+#if CRS_REDUNDANCY > 0
+TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
+{
+    RepairScenario scenario(10, 3);
+    scenario.storage.change_machine_status(scenario.locate(1), false);
+    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
+        scenario.selection, {}, {}, 1};
+    const auto requests = select_repair_requests({0}, 10, 5, context);
+    const std::array<size_t, 5> expected{3, 4, 2, 6, 7};
+    ASSERT_EQ(requests.size(), expected.size());
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        EXPECT_EQ(requests[i].mode, RequestMode::direct);
+        EXPECT_EQ(requests[i].rack_id, RackId{i % 3});
+        ASSERT_EQ(requests[i].shard_ids.size(), 1u);
+        EXPECT_EQ(requests[i].shard_ids.front(), ShardId{expected[i]});
+    }
+}
+
+TEST_P(RackRepairTest, SlowHelperDoesNotBlockEarlierArrivalsFromTheSameRack)
+{
+    RepairScenario scenario(k + r, 1);
+    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
+        scenario.selection, [this](ShardId id) { return read_buffer(id); },
+        std::make_shared<std::byte[]>(bytes), bytes};
+    // With shard 3 missing, shards 0, 1, 2 and 4 arrive before shard 5's disk read.
+    const auto slow_read = scenario.storage.get_disk_read_delay(scenario.locate(5), bytes);
+    ASSERT_EQ(code->repair({k - 1}, context), decode_status::success);
+    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), buffers[k - 1]));
+    EXPECT_LT(scenario.scheduler.now(), sim_time::after_microseconds({}, slow_read.count()));
+    auto extra = receive_repair(scenario.scheduler);
+    ASSERT_TRUE(extra);
+    const auto &batch = std::get<DirectShardResponse>(extra->payload);
+    ASSERT_EQ(batch.data.size(), 1u);
+    EXPECT_EQ(batch.data.front().shard_id, ShardId{5});
+}
+#endif
 
 TEST_P(RackRepairTest, PendingRequestsOwnBuffersAfterSubmissionException)
 {
