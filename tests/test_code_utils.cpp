@@ -20,7 +20,7 @@ TEST(CodeUtilsTest, ByteViewsPreserveStorageAndConstness)
 TEST(CodeUtilsTest, ReceiveCountsResponsesAndPreservesPayloadsAndExtraEntries)
 {
     auto bytes = std::make_shared<uint8_t[]>(1, 42);
-    const DeliveredShard helper{ShardId{3}, bytes};
+    const shard helper{ShardId{3}, std::make_shared<std::byte[]>(1, std::byte{42}), 1};
     ShardQueue queue;
     queue.push({OperationId{7}, DirectShardResponse{{helper, helper}, 1}});
     queue.push({OperationId{7}, AggregateResponse{{bytes}, 1}});
@@ -33,7 +33,7 @@ TEST(CodeUtilsTest, ReceiveCountsResponsesAndPreservesPayloadsAndExtraEntries)
     EXPECT_EQ((*responses)[1].id, OperationId{7});
     const auto &direct = std::get<DirectShardResponse>((*responses)[0].payload).data;
     EXPECT_EQ(direct.size(), 2u);
-    EXPECT_EQ(direct.front().data, helper.data);
+    EXPECT_EQ(direct.front().data(), helper.data());
     EXPECT_EQ(std::get<AggregateResponse>((*responses)[1].payload).data.front(), bytes);
     auto remaining = receive_n(queue, 1);
     ASSERT_TRUE(remaining);

@@ -513,6 +513,7 @@ TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeSch
     scheduler.start(network(), conditions);
     auto storage = std::make_shared<uint8_t[]>(1);
     storage[0] = 42;
+    const auto *original = reinterpret_cast<const std::byte *>(storage.get());
     std::weak_ptr<uint8_t[]> observed = storage;
     auto request = RequestParameters::direct(a.rack_id, ShardId{0});
     request.shard_size = 1;
@@ -522,11 +523,13 @@ TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeSch
     auto response = scheduler.network_wait();
     ASSERT_TRUE(response);
     {
-        auto helper = std::get<DirectShardResponse>(std::get<RepairResponse>(*response).payload).view(0);
+        auto helper = std::get<DirectShardResponse>(std::get<RepairResponse>(*response).payload).data.at(0);
         response.reset();
         ASSERT_FALSE(observed.expired());
-        ASSERT_EQ(helper.bytes.size(), 1u);
-        EXPECT_EQ(helper.bytes.front(), std::byte{42});
+        EXPECT_EQ(helper.data(), original);
+        EXPECT_EQ(helper.shard_size, 1u);
+        ASSERT_EQ(helper.view().size(), 1u);
+        EXPECT_EQ(helper.view().front(), std::byte{42});
     }
     EXPECT_TRUE(observed.expired());
 }
