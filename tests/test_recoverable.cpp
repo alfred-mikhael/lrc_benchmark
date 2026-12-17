@@ -7,20 +7,18 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <future>
+#include "src/codes/utils.h"
 #include <gtest/gtest.h>
 
 namespace
 {
 using namespace std::chrono_literals;
 
-// Controlled requests keep stage 5 independent of real code migration.
 class ControlledCode : public ErasureCode
 {
 public:
     mutable std::vector<std::shared_ptr<uint8_t[]>> buffers;
-    std::function<decode_status(std::shared_ptr<ShardQueue>, std::span<std::byte>,
-                               RackRequestScheduler)> on_repair;
+    std::function<decode_status(const RepairContext &)> on_repair;
 
     size_t num_data_shards() const noexcept override { return 1; }
     size_t num_local_shards() const noexcept override { return 3; }
@@ -33,11 +31,9 @@ public:
     }
     decode_status decode(ShardId, std::span<const shard>, std::span<const shard>,
                          std::span<std::byte>) const override { return decode_status::failure; }
-    decode_status repair(ShardId, std::shared_ptr<ShardQueue> arrivals,
-                         std::span<std::byte> output, RackRequestScheduler schedule,
-                         ShardLocator, std::function<bool(ShardId)>) const override
+    decode_status repair(ShardId, const RepairContext &context) const override
     {
-        return on_repair(arrivals, output, schedule);
+        return on_repair(context);
     }
     RequestParameters request(RequestMode mode, RackId rack, std::vector<ShardId> ids) const
     {
@@ -75,7 +71,7 @@ protected:
         {{true, {7}, {{{0}, {true}}, {{1}, {true}}, {{2}, {true}}}},
          {true, {8}, {{{0}, {true}}}}}, {}};
     RecordingSelection selection;
-    DeliveryScheduler scheduler;
+    DeliveryScheduler scheduler{5us};
 
     void SetUp() override
     {
@@ -109,28 +105,40 @@ protected:
         for (size_t i = 0; i < 8; ++i)
             EXPECT_EQ(actual[i], std::byte(extent * 8 + i < 13 ? extent * 8 + i + 1 : 0));
     }
-    static decode_status receive(std::shared_ptr<ShardQueue> arrivals, std::span<std::byte> output)
+    static decode_status receive(const RepairContext &context)
     {
-        auto batch = arrivals->wait_pop();
+        auto batch = receive_repair(context.scheduler);
         if (!batch) return decode_status::failure;
-        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), output.begin());
+        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), context.output.get());
         return decode_status::success;
     }
 };
 }
 
-TEST_F(RecoverableTest, HealthyReadsUseOwnStorageWithoutNetworkOrSelection)
+TEST_F(RecoverableTest, HealthyReadsUseLocalTransfersWithoutSelection)
 {
     for (size_t extent = 0; extent < 2; ++extent)
         for (size_t shard = 0; shard < 4; ++shard)
         {
             EXPECT_EQ(data.find_reconstruction_node({extent}, {shard}, conditions, selection),
                       conditions.get_shard_location({{extent}, {shard}}));
-            expect_contents(data.read_shard({extent}, {shard}, code, conditions, scheduler, {}, selection), extent);
+            expect_contents(data.read_shard({extent}, {shard}, code, conditions, scheduler, network(), selection), extent);
         }
     EXPECT_TRUE(selection.calls.empty());
-    scheduler.start(std::make_shared<ShardQueue>(), network());
-    scheduler.wait();
+    scheduler.start(network(), conditions);
+    EXPECT_FALSE(scheduler.network_wait());
+}
+
+TEST_F(RecoverableTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
+{
+    StorageConditions disks{{{true, {7}, {{{0}, {true, 0.001L}}}}}, {}};
+    for (size_t id = 0; id < 4; ++id)
+        disks.add_shard({{0}, {id}}, {{7}, {0}});
+    for (size_t id : {0u, 1u})
+    {
+        expect_contents(data.read_shard({0}, {id}, code, disks, scheduler, network(), selection));
+        EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8us);
+    }
 }
 
 TEST_F(RecoverableTest, ReconstructionCandidatesAreDistinctHealthyExtentHolders)
@@ -154,7 +162,7 @@ TEST_F(RecoverableTest, ValidatesIndicesAndCompletePlacementBeforeSelection)
     EXPECT_THROW(data.find_reconstruction_node({0}, {4}, conditions, selection), std::out_of_range);
     StorageConditions incomplete{{{true, {7}, {{{0}, {true}}}}}, {}};
     incomplete.add_shard({{0}, {0}}, {{7}, {0}});
-    EXPECT_THROW(data.read_shard({0}, {0}, code, incomplete, scheduler, {}, selection), std::out_of_range);
+    EXPECT_THROW(data.read_shard({0}, {0}, code, incomplete, scheduler, network(), selection), std::out_of_range);
     EXPECT_TRUE(selection.calls.empty());
 }
 
@@ -163,8 +171,8 @@ TEST_F(RecoverableTest, RejectsIneligiblePolicyResult)
     conditions.change_machine_status({{7}, {0}}, false);
     selection.choose = [](auto) { return MachineLocation{{7}, {0}}; };
     EXPECT_THROW(read(network()), std::invalid_argument);
-    scheduler.start(std::make_shared<ShardQueue>(), network());
-    scheduler.wait();
+    scheduler.start(network(), conditions);
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
 TEST(MachineSelectionTest, SeededUniformPolicyReplaysWithoutWeightingDuplicateMachines)
@@ -187,17 +195,16 @@ TEST_F(RecoverableTest, DirectRequestsUseReconstructionAndAllowAdaptiveSubmissio
 {
     conditions.change_machine_status({{7}, {0}}, false);
     selection.choose = [](auto candidates) { return candidates.back(); };
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
+    code.on_repair = [&](const RepairContext &context) {
         for (size_t id : {1u, 2u})
         {
-            if (!schedule(code.request(RequestMode::direct, {7}, {{id}}))) return decode_status::failure;
-            if (receive(arrivals, output) != decode_status::success) return decode_status::failure;
+            if (!context.submit(code.request(RequestMode::direct, {7}, {{id}}))) return decode_status::failure;
+            if (receive(context) != decode_status::success) return decode_status::failure;
         }
         return decode_status::success;
     };
-    const auto start = std::chrono::steady_clock::now();
-    expect_contents(read(network(0.000002)));
-    EXPECT_GE(std::chrono::steady_clock::now() - start, 64ms);
+    expect_contents(read(network()));
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 10us + 128ns);
     EXPECT_EQ(selection.calls.size(), 1u);
     EXPECT_EQ(conditions.get_shard_location({{0}, {0}}), (MachineLocation{{7}, {0}}));
 }
@@ -208,23 +215,20 @@ TEST_F(RecoverableTest, AggregationWaitsForInputsThenTransfersOutputFromSelected
     selection.choose = [&](auto candidates) {
         return selection.calls.size() == 1 ? candidates.back() : candidates.front();
     };
-    const auto start = std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point computed;
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
+    code.on_repair = [&](const RepairContext &context) {
         auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
         request.compute = [&](auto inputs, auto outputs) {
-            EXPECT_GE(std::chrono::steady_clock::now() - start, 32ms);
+            EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 64ns);
             EXPECT_EQ(inputs.size(), 2u);
             std::ranges::copy(inputs.front(), outputs.front().begin());
-            computed = std::chrono::steady_clock::now();
             return true;
         };
-        if (!schedule(request)) return decode_status::failure;
-        const auto status = receive(arrivals, output);
-        EXPECT_GE(std::chrono::steady_clock::now() - computed, 32ms);
+        if (!context.submit(request)) return decode_status::failure;
+        const auto status = receive(context);
+        EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us + 128ns);
         return status;
     };
-    expect_contents(read(network(0.000002, 0.000002)));
+    expect_contents(read(network()));
     ASSERT_EQ(selection.calls.size(), 2u);
     EXPECT_EQ(selection.calls.back(), (std::vector<MachineLocation>{{{7}, {1}}, {{7}, {2}}}));
 }
@@ -233,9 +237,9 @@ TEST_F(RecoverableTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreR
 {
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.move_shard({{0}, {2}}, {{7}, {1}});
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
-        return receive(arrivals, output);
+    code.on_repair = [&](const RepairContext &context) {
+        if (!context.submit(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
+        return receive(context);
     };
     NetworkConditions local;
     local.add_rack({7});
@@ -249,14 +253,14 @@ TEST_F(RecoverableTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOrCo
 {
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.change_machine_status({{7}, {1}}, false);
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
+    code.on_repair = [&](const RepairContext &context) {
         auto rejected = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
         rejected.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Rejected request computed"; return false; };
-        EXPECT_FALSE(schedule(rejected));
+        EXPECT_FALSE(context.submit(rejected));
         EXPECT_EQ(selection.calls.size(), 1u);
-        EXPECT_FALSE(arrivals->try_pop());
-        if (!schedule(code.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
-        return receive(arrivals, output);
+        EXPECT_FALSE(context.scheduler.network_try());
+        if (!context.submit(code.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
+        return receive(context);
     };
     expect_contents(read(network()));
 }
@@ -264,104 +268,73 @@ TEST_F(RecoverableTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOrCo
 TEST_F(RecoverableTest, DirectRequestCanDeliverUnmodifiedInput)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(RequestParameters{RequestMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
-        const auto batch = arrivals->wait_pop();
+    code.on_repair = [&](const RepairContext &context) {
+        if (!context.submit(RequestParameters{RequestMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
+        const auto batch = receive_repair(context.scheduler);
         if (!batch) return decode_status::failure;
         const auto &helpers = std::get<DirectShardResponse>(batch->payload);
         if (helpers.data.size() != 1) return decode_status::failure;
-        std::ranges::copy(helpers.data.at(0).view(), output.begin());
+        std::ranges::copy(helpers.data.at(0).view(), context.output.get());
         return decode_status::success;
     };
     expect_contents(read(network()));
 }
 
-TEST_F(RecoverableTest, CallbackFailureClosesArrivalsAndSchedulerCanBeReused)
+TEST_F(RecoverableTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](auto arrivals, auto, auto schedule) {
+    code.on_repair = [&](const RepairContext &context) {
         auto request = code.request(RequestMode::direct, {7}, {{1}});
         request.compute = [](auto, auto) -> bool { throw std::runtime_error("Compute exception"); };
-        schedule(request);
-        EXPECT_FALSE(arrivals->wait_pop());
-        return decode_status::success;
+        context.submit(request);
+        return receive(context);
     };
-    try { read(network()); FAIL() << "Expected worker failure"; }
+    try { read(network()); FAIL() << "Expected computation failure"; }
     catch (const std::runtime_error &error) { EXPECT_STREQ(error.what(), "Compute exception"); }
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        schedule(code.request(RequestMode::direct, {7}, {{1}}));
-        return receive(arrivals, output);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us);
+    code.on_repair = [&](const RepairContext &context) {
+        context.submit(code.request(RequestMode::direct, {7}, {{1}}));
+        return receive(context);
     };
     expect_contents(read(network()));
 }
 
-TEST_F(RecoverableTest, CleanupWaitsForRunningCallbacksAndPreservesOriginalFailure)
+TEST_F(RecoverableTest, RepairExceptionCancelsQueuedComputationAndPreservesFailure)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    for (int outcome : {0, 1, 2}) // Success, failed decode, throwing decode.
-    {
-        std::promise<void> entered, release, leaving;
-        auto entered_future = entered.get_future();
-        auto gate = release.get_future().share();
-        auto leaving_future = leaving.get_future();
-        code.on_repair = [&](auto, auto, auto schedule) {
-            auto request = code.request(RequestMode::direct, {7}, {{1}});
-            request.compute = [&, gate](auto inputs, auto outputs) {
-                entered.set_value();
-                gate.wait();
-                std::ranges::copy(inputs.front(), outputs.front().begin());
-                if (outcome != 0) throw std::runtime_error("Cleanup exception");
-                return true;
-            };
-            schedule(request);
-            entered_future.wait();
-            leaving.set_value();
-            if (outcome == 2) throw std::runtime_error("Decode exception");
-            return outcome == 0 ? decode_status::success : decode_status::failure;
-        };
-        auto reading = std::async(std::launch::async, [&] { return read(network()); });
-        const auto reached = leaving_future.wait_for(2s);
-        const auto pending = reading.wait_for(20ms);
-        release.set_value(); // Release before assertions or future destruction.
-        EXPECT_EQ(reached, std::future_status::ready);
-        EXPECT_EQ(pending, std::future_status::timeout);
-        if (outcome == 0) EXPECT_NO_THROW(reading.get());
-        else
-        {
-            try { reading.get(); FAIL() << "Expected repair failure"; }
-            catch (const std::runtime_error &error)
-            {
-                EXPECT_STREQ(error.what(), outcome == 1 ? "Shard repair failed" : "Decode exception");
-            }
-        }
-        expect_contents(std::as_bytes(std::span(code.buffers.back().get(), 8)));
-        code.buffers.clear();
-    }
+    code.on_repair = [&](const RepairContext &context) -> decode_status {
+        context.scheduler.request(RequestParameters::computation([](auto, auto) {
+            ADD_FAILURE() << "Discarded computation ran";
+            return true;
+        }));
+        throw std::domain_error("Decoding failed");
+    };
+    EXPECT_THROW(read(network()), std::domain_error);
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
-TEST_F(RecoverableTest, FailedDecodeCancelsPendingTransfersAndClosesArrivals)
+TEST_F(RecoverableTest, FailedDecodeCancelsPendingRead)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    std::shared_ptr<ShardQueue> captured;
-    code.on_repair = [&](auto arrivals, auto, auto schedule) {
-        captured = arrivals;
+    code.on_repair = [&](const RepairContext &context) {
         auto request = code.request(RequestMode::direct, {7}, {{2}});
         request.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Cancelled computation ran"; return false; };
-        schedule(request);
+        context.submit(request);
         return decode_status::failure;
     };
-    EXPECT_THROW(read(network(1, 1e-9)), std::runtime_error);
-    EXPECT_FALSE(captured->wait_pop());
-    scheduler.start(std::make_shared<ShardQueue>(), network());
-    scheduler.wait();
+    EXPECT_THROW(read(network()), std::runtime_error);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
+    EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).phase, Operation::Phase::cancelled);
+    scheduler.start(network(), conditions);
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
 TEST_F(RecoverableTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 {
     conditions.change_rack_status({7}, false);
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(code.request(RequestMode::aggregated, {8}, {{3}}))) return decode_status::failure;
-        return receive(arrivals, output);
+    code.on_repair = [&](const RepairContext &context) {
+        if (!context.submit(code.request(RequestMode::aggregated, {8}, {{3}}))) return decode_status::failure;
+        return receive(context);
     };
     expect_contents(read(network()));
     ASSERT_EQ(selection.calls.size(), 2u);
@@ -372,7 +345,7 @@ TEST_F(RecoverableTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferViews)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](auto arrivals, auto output, auto schedule) {
+    code.on_repair = [&](const RepairContext &context) {
         auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
         auto extra = code.request(RequestMode::direct, {7}, {{1}});
         request.outputs.push_back(extra.outputs.front());
@@ -381,16 +354,16 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
                 std::ranges::copy(inputs[i], outputs[i].begin());
             return true;
         };
-        if (!schedule(request)) return decode_status::failure;
-        const auto batch = arrivals->wait_pop();
+        if (!context.submit(request)) return decode_status::failure;
+        const auto batch = receive_repair(context.scheduler);
         if (!batch || std::get<AggregateResponse>(batch->payload).data.size() != 2) return decode_status::failure;
         for (size_t i = 0; i < std::get<AggregateResponse>(batch->payload).data.size(); ++i)
         {
             EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[i].get(), request.outputs[i].get());
             expect_contents(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data[i].get(), 8)));
         }
-        EXPECT_FALSE(arrivals->try_pop());
-        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), output.begin());
+        EXPECT_FALSE(context.scheduler.network_try());
+        std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), context.output.get());
         return decode_status::success;
     };
     expect_contents(read(network()));
@@ -399,29 +372,24 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
 TEST_F(RecoverableTest, SubmissionExceptionFinalizesEarlierWork)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    std::shared_ptr<ShardQueue> captured;
-    code.on_repair = [&](auto arrivals, auto, auto schedule) {
-        captured = arrivals;
-        schedule(code.request(RequestMode::direct, {7}, {{2}}));
-        schedule(code.request(RequestMode::direct, {8}, {{1}})); // Wrong rack.
+    code.on_repair = [&](const RepairContext &context) {
+        context.submit(code.request(RequestMode::direct, {7}, {{2}}));
+        context.submit(code.request(RequestMode::direct, {8}, {{1}})); // Wrong rack.
         return decode_status::success;
     };
-    EXPECT_THROW(read(network(1, 1e-9)), std::invalid_argument);
-    EXPECT_FALSE(captured->wait_pop());
-    scheduler.start(std::make_shared<ShardQueue>(), network());
-    scheduler.wait();
+    EXPECT_THROW(read(network()), std::invalid_argument);
+    EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).phase, Operation::Phase::cancelled);
+    scheduler.start(network(), conditions);
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
 TEST_F(RecoverableTest, RejectedStartDoesNotCancelExistingSchedulerSession)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    auto existing = std::make_shared<ShardQueue>();
-    scheduler.start(existing, network());
+    scheduler.start(network(), conditions);
+    const auto id = scheduler.request(RequestParameters::computation([](auto, auto) { return true; }));
     EXPECT_THROW(read(network()), std::logic_error);
-    scheduler.schedule_rack_request({RequestMode::direct, {7}, {}, {}, {}}, {}, {{7}, {1}});
-    scheduler.wait();
-    EXPECT_TRUE(existing->wait_pop().has_value());
-    EXPECT_FALSE(existing->wait_pop());
+    EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::succeeded);
 }
 
 namespace
