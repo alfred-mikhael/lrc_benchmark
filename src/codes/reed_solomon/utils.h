@@ -41,35 +41,41 @@ inline decode_status validate_decode_inputs(
     return decode_status::success;
 }
 
-inline decode_status receive_shards(
-    ShardQueue &arrivals, std::set<OperationId> pending,
-    size_t num_data_shards,
-    std::vector<shard> &received_data, std::vector<shard> &received_parity)
+// With redundant requests, decode as soon as the first k helpers arrive.
+// Remaining transfers may progress during decode and are cancelled at session end.
+inline bool receive_shards(const RepairContext &context, std::vector<RequestParameters> requests,
+                           size_t k, std::vector<shard> &data, std::vector<shard> &parity)
 {
-    size_t received = 0;
-    while (received < num_data_shards)
+    std::set<OperationId> pending;
+    for (auto &request : requests)
     {
-        auto batch = arrivals.wait_pop();
+        const auto id = context.submit(std::move(request));
+        if (!id)
+            return false;
+        pending.insert(*id);
+    }
+    while (data.size() + parity.size() < k)
+    {
+        auto batch = receive_repair(context.scheduler);
         if (!batch || !pending.erase(batch->id))
-            return decode_status::failure;
-        const auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
-        if (!direct || direct->data.empty())
-            return decode_status::failure;
-        for (const auto &source : direct->data)
+            return false;
+        auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
+        if (!direct || direct->data.empty() || direct->shard_size != context.shard_size)
+            return false;
+        for (auto &source : direct->data)
         {
-            if (!source.data() || source.shard_size != direct->shard_size)
-                return decode_status::failure;
-            EC_LOG("DEBUG", "event=consume_shard queue=" << &arrivals << " shard=" << source.shard_id.id
+            if (!source.data() || source.shard_size != context.shard_size)
+                return false;
+            EC_LOG("DEBUG", "event=consume_shard scheduler=" << &context.scheduler
+                << " operation=" << batch->id.id << " shard=" << source.shard_id.id
                 << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.shard_size);
-            if (source.shard_id.id >= num_data_shards)
-                received_parity.push_back(source);
-            else
-                received_data.push_back(source);
-            if (++received == num_data_shards)
+            auto &destination = source.shard_id.id < k ? data : parity;
+            destination.push_back(std::move(source));
+            if (data.size() + parity.size() == k)
                 break;
         }
     }
-    return decode_status::success;
+    return true;
 }
 
 // Choose up to helper_count available helpers from the fewest racks. Racks with
@@ -77,12 +83,12 @@ inline decode_status receive_shards(
 // Output views and computation are filled by the code after selection.
 inline std::vector<RequestParameters> select_repair_requests(
     ShardId target_shard, size_t total_shards, size_t helper_count,
-    const ShardLocator &locate_shard, const std::function<bool(ShardId)> &is_shard_available)
+    const RepairContext &context)
 {
     std::map<RackId, std::vector<ShardId>> racks;
     for (size_t source = 0; source < total_shards; ++source)
-        if (ShardId{source} != target_shard && is_shard_available(ShardId{source}))
-            racks[locate_shard(ShardId{source}).rack_id].push_back(ShardId{source});
+        if (ShardId{source} != target_shard && context.available(ShardId{source}))
+            racks[context.locate(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RequestParameters> requests;
     for (auto &[rack_id, sources] : racks)
         requests.push_back({RequestMode::direct, rack_id, std::move(sources), {}, {}});
@@ -150,76 +156,60 @@ std::vector<uint8_t> compute_fused_coefficients(
 }
 
 template <typename Encoding>
-std::vector<uint8_t> reconstruction_coefficients(
-    ShardId target, size_t k, const std::vector<RequestParameters> &requests,
-    const Encoding &encoding)
+decode_status repair_from_racks(
+    size_t k, const Encoding &encoding,
+    const std::function<Computation(std::vector<uint8_t>)> &make_computation,
+    ShardId target, std::vector<RequestParameters> requests, const RepairContext &context)
 {
     std::vector<ShardId> helpers;
     for (const auto &request : requests)
         helpers.insert(helpers.end(), request.shard_ids.begin(), request.shard_ids.end());
-    return compute_fused_coefficients(target, k, helpers, encoding);
-}
-
-inline decode_status repair_from_shards(
-    const ErasureCode &code,
-    ShardId target_shard, std::vector<RequestParameters> requests, ShardQueue &arrivals,
-    std::span<std::byte> output, const RackRequestScheduler &schedule)
-{
-    std::set<OperationId> pending;
-    for (auto &request : requests)
-    {
-        request.mode = RequestMode::direct;
-        const auto id = schedule(request);
-        if (!id || !pending.insert(*id).second)
-            return decode_status::failure;
-    }
-    std::vector<shard> received_data;
-    std::vector<shard> received_parity;
-    if (receive_shards(arrivals, std::move(pending), code.num_data_shards(), received_data, received_parity) == decode_status::failure)
+    auto coefficients = std::make_shared<std::vector<uint8_t>>();
+    auto prepare = [target, k, helpers = std::move(helpers), encoding, coefficients](auto, auto) {
+        *coefficients = compute_fused_coefficients(target, k, helpers, encoding);
+        return true;
+    };
+    if (!run_computation(context.scheduler, std::move(prepare)))
         return decode_status::failure;
-    return code.decode(target_shard, received_data, received_parity, output);
-}
 
-template <typename Encoding>
-decode_status repair_from_racks(
-    size_t k,
-    const Encoding &encoding,
-    const std::function<Computation(std::vector<uint8_t>)> &make_computation,
-    ShardId target_shard, std::vector<RequestParameters> requests, ShardQueue &arrivals,
-    std::span<std::byte> output, const RackRequestScheduler &schedule)
-{
-    const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
     size_t offset = 0;
     std::set<OperationId> pending;
     for (auto &request : requests)
     {
-        std::vector<uint8_t> factors(coefficients.begin() + offset,
-                                     coefficients.begin() + offset + request.shard_ids.size());
+        const auto first = coefficients->begin() + offset;
+        std::vector<uint8_t> factors(first, first + request.shard_ids.size());
         offset += request.shard_ids.size();
-        request = RequestParameters::aggregated(request.rack_id, std::move(request.shard_ids),
-                                                output.size(), make_computation(std::move(factors)));
-        const auto id = schedule(request);
-        if (!id || !pending.insert(*id).second)
+        auto id = context.submit(RequestParameters::aggregated(request.rack_id,
+            std::move(request.shard_ids), context.shard_size, make_computation(std::move(factors))));
+        if (!id)
             return decode_status::failure;
+        pending.insert(*id);
     }
-    const auto batches = receive_n(arrivals, requests.size());
-    if (!batches)
-        return decode_status::failure;
-    const auto destination = to_uint8_span(output);
-    for (size_t received = 0; received < requests.size(); ++received)
+    std::vector<std::shared_ptr<const uint8_t[]>> contributions;
+    while (!pending.empty())
     {
-        const auto &batch = (*batches)[received];
-        if (!pending.erase(batch.id))
+        auto batch = receive_repair(context.scheduler);
+        if (!batch || !pending.erase(batch->id))
             return decode_status::failure;
-        const auto *aggregate = std::get_if<AggregateResponse>(&batch.payload);
-        if (!aggregate || aggregate->data.size() != 1 || !aggregate->data.front() || aggregate->shard_size != output.size())
+        auto *result = std::get_if<AggregateResponse>(&batch->payload);
+        if (!result || result->data.size() != 1 || !result->data.front() ||
+            result->shard_size != context.shard_size)
             return decode_status::failure;
-        EC_LOG("DEBUG", "event=consume_aggregate queue=" << &arrivals << " index=" << received
-            << " buffer=" << static_cast<const void *>(aggregate->data.front().get())
-            << " bytes=" << aggregate->shard_size);
-        xor_avx2(destination, std::span(aggregate->data.front().get(), aggregate->shard_size));
+        EC_LOG("DEBUG", "event=consume_aggregate scheduler=" << &context.scheduler
+            << " operation=" << batch->id.id << " index=" << contributions.size()
+            << " buffer=" << static_cast<const void *>(result->data.front().get())
+            << " bytes=" << result->shard_size);
+        contributions.push_back(std::move(result->data.front()));
     }
-    return decode_status::success;
+    auto combine = [parts = std::move(contributions), output = context.output,
+                    bytes = context.shard_size](auto, auto) {
+        auto destination = to_uint8_span(std::span(output.get(), bytes));
+        for (const auto &part : parts)
+            xor_avx2(destination, std::span(part.get(), bytes));
+        return true;
+    };
+    return run_computation(context.scheduler, std::move(combine))
+        ? decode_status::success : decode_status::failure;
 }
 
 inline decode_status validate_repair_inputs(

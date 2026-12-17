@@ -217,24 +217,29 @@ decode_status CauchyReedSolomonCode::decode(
     return decode_status::success;
 }
 
-decode_status CauchyReedSolomonCode::repair(
-    ShardId target_shard,
-    std::shared_ptr<ShardQueue> arrivals,
-    span<std::byte> output,
-    RackRequestScheduler schedule_rack_request,
-    ShardLocator locate_shard,
-    std::function<bool(ShardId)> is_shard_available) const
+decode_status CauchyReedSolomonCode::repair(ShardId target_shard, const RepairContext &context) const
 {
-    EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << output.size());
+    EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << context.shard_size);
     auto requests = select_repair_requests(target_shard, size_t{k} + r,
-        size_t{k} + CRS_REDUNDANCY, locate_shard, is_shard_available);
-    if (validate_repair_inputs(target_shard, output.size(), get_layout_info(), requests) == decode_status::failure)
+        size_t{k} + CRS_REDUNDANCY, context);
+    if (validate_repair_inputs(target_shard, context.shard_size, get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
-    if (output.empty())
+    if (!context.shard_size)
         return decode_status::success;
+    if (!context.output)
+        return decode_status::failure;
     if constexpr (CRS_REDUNDANCY > 0)
-        return repair_from_shards(*this, target_shard,
-            std::move(requests), *arrivals, output, schedule_rack_request);
+    {
+        std::vector<shard> data, parity;
+        if (!receive_shards(context, std::move(requests), k, data, parity))
+            return decode_status::failure;
+        auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
+                            output = context.output, bytes = context.shard_size](auto, auto) {
+            return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
+        };
+        return run_computation(context.scheduler, std::move(reconstruct))
+            ? decode_status::success : decode_status::failure;
+    }
 
     const auto encoding = [this](size_t parity, size_t data) {
         return GF256::inv((k + parity) ^ data);
@@ -246,5 +251,5 @@ decode_status CauchyReedSolomonCode::repair(
         };
     };
     return repair_from_racks(k, encoding, make_computation,
-        target_shard, std::move(requests), *arrivals, output, schedule_rack_request);
+        target_shard, std::move(requests), context);
 }
