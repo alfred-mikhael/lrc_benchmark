@@ -68,15 +68,6 @@ DeliveryScheduler::DeliveryScheduler(size_t repair_worker_count,
     }
 }
 
-std::shared_ptr<Event> DeliveryScheduler::pop_event()
-{
-    if (events_.empty())
-        return {};
-    auto event = events_.top();
-    events_.pop();
-    return event;
-}
-
 DeliveryScheduler::ComputationResult DeliveryScheduler::execute_computation(
     const std::function<void()> &callback) const
 {
@@ -126,6 +117,7 @@ void DeliveryScheduler::start(std::shared_ptr<ShardQueue> arrivals, NetworkCondi
     if (state_ != State::idle)
         throw std::logic_error("Finalize the previous session first");
     auto repairs = std::make_unique<RepairQueue>();
+    simulation_.reset();
     network_ = std::move(network);
     arrivals_ = std::move(arrivals);
     repairs_ = std::move(repairs);
@@ -137,7 +129,7 @@ void DeliveryScheduler::start(std::shared_ptr<ShardQueue> arrivals, NetworkCondi
     changed_.notify_all();
 }
 
-void DeliveryScheduler::schedule_rack_request(RepairRequest request,
+OperationId DeliveryScheduler::schedule_rack_request(RepairRequest request,
                                               std::vector<MachineLocation> sources,
                                               MachineLocation reconstruction, std::optional<MachineLocation> aggregation)
 {
@@ -146,24 +138,28 @@ void DeliveryScheduler::schedule_rack_request(RepairRequest request,
     std::lock_guard guard(mutex_);
     if (state_ != State::accepting || cancelled_)
         throw std::logic_error("Session is not accepting submissions");
-    auto operation = std::make_shared<Operation>(Operation{next_operation_id_++,
-                                                           std::move(request), std::move(sources), reconstruction, aggregation});
+    if (next_operation_id_ == std::numeric_limits<size_t>::max())
+        throw std::overflow_error("Operation IDs exhausted");
+    const OperationId id{next_operation_id_++};
+    auto operation = std::make_shared<Operation>(Operation{
+        id, std::move(request), std::move(sources), reconstruction, aggregation});
 
-    EC_LOG("DEBUG", "event=request operation=" << operation->id
+    EC_LOG("DEBUG", "event=request operation=" << operation->operation_id.id
         << " mode=" << static_cast<int>(operation->request.mode)
         << " rack=" << operation->request.rack_id.id
         << " reconstruction=" << reconstruction.rack_id.id << ':' << reconstruction.machine_id.id
         << " outputs=" << operation->request.outputs.size());
     if (aggregation)
-        EC_LOG("DEBUG", "event=aggregation operation=" << operation->id << " machine="
+        EC_LOG("DEBUG", "event=aggregation operation=" << operation->operation_id.id << " machine="
             << aggregation->rack_id.id << ':' << aggregation->machine_id.id);
     for (size_t i = 0; i < operation->request.inputs.size(); ++i)
-        EC_LOG("DEBUG", "event=helper operation=" << operation->id << " index=" << i
+        EC_LOG("DEBUG", "event=helper operation=" << operation->operation_id.id << " index=" << i
             << " shard=" << operation->request.shard_ids[i].id << " machine="
             << operation->sources[i].rack_id.id << ':' << operation->sources[i].machine_id.id
             << " bytes=" << operation->request.shard_size);
     submissions_.push_back(std::move(operation));
     changed_.notify_all();
+    return id;
 }
 
 void DeliveryScheduler::finish_scheduling()
@@ -233,7 +229,7 @@ void DeliveryScheduler::start_inputs(const std::shared_ptr<Operation> &operation
     {
         auto flow = network_->initiate_transfer(operation->sources[i], destination, operation->request.shard_size);
         transfers_.emplace(flow, Transfer{operation, false});
-        EC_LOG("DEBUG", "event=input_transfer operation=" << operation->id << " flow=" << flow.value << " index=" << i);
+        EC_LOG("DEBUG", "event=input_transfer operation=" << operation->operation_id.id << " flow=" << flow.value << " index=" << i);
     }
     if (operation->inputs_pending == 0)
         queue_computation(operation);
@@ -243,17 +239,17 @@ void DeliveryScheduler::queue_computation(const std::shared_ptr<Operation> &oper
 {
     if (!operation->request.compute)
     {
-        operation->phase = Phase::computed;
+        operation->phase = Operation::Phase::computed;
         return;
     }
-    operation->phase = Phase::computation;
-    EC_LOG("DEBUG", "event=computation_queued operation=" << operation->id);
+    operation->phase = Operation::Phase::computation;
+    EC_LOG("DEBUG", "event=computation_queued operation=" << operation->operation_id.id);
     const auto &request = operation->request;
-    RepairJob job{operation->id, request.views(request.inputs), request.views(request.outputs), request.compute,
+    RepairJob job{operation->operation_id.id, request.views(request.inputs), request.views(request.outputs), request.compute,
                   [this, operation](std::exception_ptr error)
                   {
                       std::lock_guard guard(mutex_);
-                      operation->phase = Phase::computed;
+                      operation->phase = Operation::Phase::computed;
                       if (error)
                           record_failure(error);
                       changed_.notify_all();
@@ -272,7 +268,7 @@ void DeliveryScheduler::drain_transfers()
     {
         auto transfer = transfers_.at(id);
         EC_LOG("DEBUG", "event=transfer_received flow=" << id.value
-            << " operation=" << transfer.operation->id << " output=" << transfer.output);
+            << " operation=" << transfer.operation->operation_id.id << " output=" << transfer.output);
         transfers_.erase(id);
         if (transfer.output)
             publish(transfer.operation);
@@ -288,22 +284,22 @@ void DeliveryScheduler::finish_computation(const std::shared_ptr<Operation> &ope
         publish(operation);
         return;
     }
-    operation->phase = Phase::output;
+    operation->phase = Operation::Phase::output;
     // Treat all output buffers as one transfer so splitting a result into more
     // buffers does not give the request a larger share of the available bandwidth.
     auto flow = network_->initiate_transfer(*operation->aggregation, operation->reconstruction,
                                             output_size(operation->request));
     transfers_.emplace(flow, Transfer{operation, true});
-    EC_LOG("DEBUG", "event=output_transfer operation=" << operation->id << " flow=" << flow.value);
+    EC_LOG("DEBUG", "event=output_transfer operation=" << operation->operation_id.id << " flow=" << flow.value);
 }
 
 void DeliveryScheduler::publish(const std::shared_ptr<Operation> &operation)
 {
     const auto &request = operation->request;
-    EC_LOG("DEBUG", "event=publish operation=" << operation->id << " queue=" << arrivals_.get()
+    EC_LOG("DEBUG", "event=publish operation=" << operation->operation_id.id << " queue=" << arrivals_.get()
         << " buffers=" << (request.compute ? request.outputs.size() : request.inputs.size()));
     arrivals_->push(make_repair_response(request));
-    operation->phase = Phase::delivered;
+    operation->phase = Operation::Phase::delivered;
 }
 
 void DeliveryScheduler::process_session()
@@ -316,11 +312,11 @@ void DeliveryScheduler::process_session()
     }
     drain_transfers();
     for (const auto &operation : operations_)
-        if (operation->phase == Phase::computed)
+        if (operation->phase == Operation::Phase::computed)
             finish_computation(operation);
     drain_transfers(); // Outputs already at reconstruction need no network time.
     std::erase_if(operations_, [](const auto &operation)
-                  { return operation->phase == Phase::delivered; });
+                  { return operation->phase == Operation::Phase::delivered; });
 }
 
 void DeliveryScheduler::discard_pending()

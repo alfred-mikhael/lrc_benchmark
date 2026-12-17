@@ -6,10 +6,10 @@
 #include <memory>
 #include <tuple>
 
-class DeliveryScheduler;
+class Simulation;
 
 // A scheduled action. Derived event types carry their own data and implement
-// their behavior here; the scheduler determines when to execute them.
+// their behavior here. Simulation advances the clock before execution.
 class Event
 {
 public:
@@ -34,5 +34,5 @@ public:
 
     Event(NetworkConditions::TimePoint time, EventId id) : time(time), id(id) {}
     virtual ~Event() = default;
-    virtual void execute(DeliveryScheduler &scheduler) = 0;
+    virtual void execute(Simulation &simulation) = 0;
 };

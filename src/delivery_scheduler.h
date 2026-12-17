@@ -2,7 +2,7 @@
 
 #include "network_conditions/network_conditions.h"
 #include "operation.h"
-#include "event.h"
+#include "simulation.h"
 #include "repair_queue.h"
 #include "shard_queue.h"
 #include <condition_variable>
@@ -10,10 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
-#include <limits>
-#include <stdexcept>
-#include <utility>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -72,7 +69,8 @@ public:
     // Shares the request buffers without copying their contents. Invalid
     // request structure throws here. Unknown machines and errors during execution
     // are reported by wait() or cancel_and_wait().
-    void schedule_rack_request(RepairRequest request,
+    // Returns a scheduler-assigned ID that remains unique across sessions.
+    OperationId schedule_rack_request(RepairRequest request,
                                std::vector<MachineLocation> sources,
                                MachineLocation reconstruction,
                                std::optional<MachineLocation> aggregation = std::nullopt);
@@ -92,19 +90,6 @@ public:
 
 private:
     using Clock = NetworkConditions::Clock;
-    using EventPtr = std::shared_ptr<Event>;
-    // Future events are separate from ready responses. Only the single-threaded
-    // event loop will use this queue once the legacy workers are replaced.
-    template <typename EventType, typename... Args>
-    void schedule_event(Clock::time_point time, Args &&...args)
-    {
-        if (next_event_id_ == std::numeric_limits<size_t>::max())
-            throw std::overflow_error("Event IDs exhausted");
-        events_.push(std::make_shared<EventType>(time, Event::EventId{next_event_id_},
-                                                 std::forward<Args>(args)...));
-        ++next_event_id_;
-    }
-    std::shared_ptr<Event> pop_event();
     struct ComputationResult
     {
         Clock::duration duration;
@@ -120,24 +105,6 @@ private:
         accepting,
         draining,
         completed
-    };
-    enum class Phase
-    {
-        inputs,
-        computation,
-        computed,
-        output,
-        delivered
-    };
-    struct Operation
-    {
-        size_t id;
-        RepairRequest request;
-        std::vector<MachineLocation> sources;
-        MachineLocation reconstruction;
-        std::optional<MachineLocation> aggregation;
-        size_t inputs_pending = 0;
-        Phase phase = Phase::inputs;
     };
     struct Transfer
     {
@@ -161,8 +128,7 @@ private:
     // Hold mutex_ when accessing scheduler state. Execute computation callbacks
     // without it so transfers can continue while a computation runs.
     std::mutex mutex_;
-    std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
-    size_t next_event_id_ = 0;
+    Simulation simulation_;
     std::condition_variable changed_;
     State state_ = State::idle;
     bool cancelled_ = false;
@@ -173,7 +139,7 @@ private:
     std::deque<std::shared_ptr<Operation>> submissions_;
     std::vector<std::shared_ptr<Operation>> operations_;
     std::map<FlowId, Transfer> transfers_;
-    size_t next_operation_id_ = 0; // Labels jobs for debugging.
+    size_t next_operation_id_ = 0;
     size_t queued_jobs_ = 0;
     size_t running_jobs_ = 0;
 

@@ -1,9 +1,9 @@
 # Transition to a discrete event simulator
 As we add disk-read events, and if we add more substantial modelling of background flows, it makes sense to transition to a discrete event simulator in order to handle everything in a clean way. As a benefit, this will also get rid of latency added by a limited thread pool during rack aggregation, and it should make the simulation much faster. We will defer dynamic background traffic for now.
 
-`DeliveryScheduler` owns the main event loop and two separate containers. A private `std::priority_queue` holds future events ordered by simulated time and then by `EventId`, which acts as a sequence number. A separate FIFO holds ready repair responses. The event queue is single-threaded and needs no locking.
+`Simulation` runs the single-threaded event loop. It owns the simulated clock, the network model, and a priority queue of future events ordered by time and then by `EventId`. `DeliveryScheduler` accepts requests, tracks operations, and keeps a separate FIFO of ready repair responses. Each `Operation` manages the progress of one repair or computation.
 
-Code implementations will use `DeliveryScheduler` to submit `RepairRequest`s and receive responses through `network_wait()` and `network_try()`. Codes should be responsible for choosing helpers and aggregation machines. Shared utilities for checking availability, resolving input buffers and machine locations, and selecting aggregation machines can go in `src/codes/utils.h`. The scheduler will construct the events needed to carry out each request.
+Code implementations will use `DeliveryScheduler` to submit `RepairRequest`s and receive responses through `network_wait()` and `network_try()`. Codes should be responsible for choosing helpers and aggregation machines. Shared utilities for checking availability, resolving input buffers and machine locations, and selecting aggregation machines can go in `src/codes/utils.h`. `DeliveryScheduler` creates the operation and schedules its initial events through `Simulation`. The operation schedules follow-up work as its dependencies complete.
 
 `network_wait()` will return a ready repair response if there is one. Otherwise, it will drive the main event loop, advancing to either `NetworkConditions.next_event()` or the next queued event, whichever comes first. Disk-read completions initiate network transfers. Network completions may make a response ready or allow a computation to start. At a given timestamp, we will complete network events before processing queued events, and use `EventId` to order tied events within the queue. Network predictions must be reconsidered whenever active transfers change.
 
@@ -13,7 +13,7 @@ Computations will run synchronously on the host. Say we process a computation ev
 
 Codes will also schedule their decode computations through the scheduler, so timing is handled centrally. Usually this is a single `decode` operation, but codes which do incremental decoding can schedule an `incremental_decode` operation whenever needed. Events which occur during decoding must still be processed at their simulated times. Scheduling a request or computation will return an `OperationId`, and `network_wait(OperationId)` will wait for that operation to succeed or fail. `EventId` is only used to order internal events. The caller is responsible for enforcing dependencies between computations.
 
-Requests, pending operations, and delivered results share the allocations they use. Leaving pending inputs unchanged and only using ready data is the responsibility of the code. Scheduler checks for data readiness are a stretch goal. Failed computations will schedule failure events to notify the caller. We will allow fixed computation durations to be supplied instead of measured durations for deterministic tests. The scheduler will expose its simulated time, so callers can measure repair latency through the final decode completion. Wall-clock runtime will be measured separately.
+Requests, pending operations, and delivered results share the allocations they use. Leaving pending inputs unchanged and only using ready data is the responsibility of the code. Scheduler checks for data readiness are a stretch goal. Failed computations will schedule failure events to notify the caller. We will allow fixed computation durations to be supplied instead of measured durations for deterministic tests. The scheduler will expose `Simulation::now()`, so callers can measure repair latency through the final decode completion. Wall-clock runtime will be measured separately.
 
 ## Design questions and answers
 
@@ -23,12 +23,12 @@ The existing `ShardQueue` is a FIFO of completed `RepairResponse`s. Its ordering
 
 For example, a disk completion at time 100 might be enqueued before a computation completion at time 20. A FIFO would process them in the wrong order. Future events need a priority queue or ordered container keyed by simulated timestamp, with a sequence number or another explicit rule to resolve equal timestamps deterministically. An event at the front of this queue is not necessarily ready for the decoder: it may represent a disk read that starts a transfer, or a computation that starts an output transfer.
 
-Ready responses have already completed their required work and can remain in a separate FIFO. This is especially useful when the decoder is busy: the simulator can process events and accumulate responses without letting the decoder consume them before its computation finishes. The scheduler can own both containers and expose only response reception to the code implementations.
+Ready responses have already completed their required work and can remain in a separate FIFO. This is especially useful when the decoder is busy: the simulator can process events and accumulate responses without letting the decoder consume them before its computation finishes. Code implementations receive responses through `DeliveryScheduler` without accessing the simulation queue.
 
 Should we adopt these two separate containers? If one thread owns all simulation state, the future-event queue does not need blocking or locking. A blocking queue may still be useful for host worker communication if we retain asynchronous computation, but that is a separate responsibility.
 
 ### Answer:
-Yes, we should maintain two separate containers. The scheduler can manage the priority queue directly.
+Yes, we should maintain two separate containers. `Simulation` manages the priority queue directly. `DeliveryScheduler` owns the ready FIFO.
 
 ### 2. How does measured computation become a simulated completion?
 
@@ -76,7 +76,7 @@ We can put these utilities (checking source availability, resolving input buffer
 
 ### 6. How do network predictions and background traffic interact with events?
 
-`NetworkConditions` already supports explicit time advancement without reading the wall clock. Taking the minimum of its next predicted completion and the scheduler's next event fits that model. The prediction must be reconsidered whenever active transfers change, since a new transfer can change bandwidth sharing and completion times.
+`NetworkConditions` already supports explicit time advancement without reading the wall clock. Taking the minimum of its next predicted completion and the next queued event fits that model. The prediction must be reconsidered whenever active transfers change, since a new transfer can change bandwidth sharing and completion times.
 
 What ordering should apply when a network completion and a scheduler event have the same timestamp? How should immediate local or zero-byte transfers be handled? Dynamic background traffic also needs an explicit model: the current background-load sampling API only permits sampling while no transfers are active.
 
@@ -92,7 +92,7 @@ Which API reports simulated repair latency, separately from the simulator's wall
 ### Answer 
 Each pending operation keeps its dependencies alive. Published results retain their own buffers independently of the scheduler. Failed computations should still schedule a completion event, but one that indicates that the computation failed.
 
-The scheduler should expose its simulated time. Repair latency is the difference between the simulated request start and the final decode completion. Wall-clock runtime should be entirely separate.
+The scheduler should forward the time reported by `Simulation::now()`. Repair latency is the difference between the simulated request start and the final decode completion. Wall-clock runtime should be entirely separate.
 
 ## Completion and ownership contracts
 
@@ -133,52 +133,75 @@ For deterministic tests, we will allow fixed computation durations to be supplie
 
 ## Architecture
 
+| Component | Responsibilities |
+|---|---|
+| `Simulation` | Own the clock, event sequence, future-event queue and `NetworkConditions`. Advance time, execute events and dispatch completed transfers. |
+| `DeliveryScheduler` | Own the session and its `Simulation`. Accept requests, sample disk delays, assign operation IDs, track active operations, retain terminal outcomes and publish ready responses. |
+| `Operation` | Manage one request or computation, including buffer ownership, pending inputs, computation timing, output transfer and the transition to a terminal outcome. |
+
+Only `DeliveryScheduler` knows when a caller's wait is satisfied. It asks `Simulation` to process one step at a time. The engine has no knowledge of repair requests, erasure codes, operation IDs or response types.
+
+```mermaid
+flowchart TD
+    Code[Code implementation] -->|Submit or wait| Scheduler[DeliveryScheduler]
+    Scheduler -->|Sample disk delays| Storage[StorageConditions]
+    Scheduler -->|Create and track| Op[Operation]
+    Scheduler -->|Schedule initial events and drive waits| Sim[Simulation]
+    Sim --> Queue[Future events ordered by time and ID]
+    Sim --> Network[NetworkConditions]
+    Queue -->|Next event| Sim
+    Network -->|Completed flow IDs| Sim
+    Sim -->|Execute due event or transfer completion| Event[Event]
+    Event -->|Advance one operation| Op
+    Op -->|Schedule work or initiate transfer| Sim
+    Op -->|Report terminal result once| Scheduler
+    Scheduler --> Status[Outcomes by operation ID]
+    Scheduler --> Ready[Ready response FIFO]
+    Scheduler -->|Return outcome or response| Code
+```
+
+### Simulation interface
+
+- `now()` reads the current simulated time without advancing it.
+- `schedule_event<EventType>(time, ...)` assigns the next `EventId` and inserts an event into the private priority queue. Reject times before `now()`.
+- `initiate_transfer(...)` starts a flow at `now()` and associates it with a completion handler. The engine tracks handlers by `FlowId`. Completion times can change, so the engine never queues a predicted completion as a fixed-time event.
+- `process_next_event()` advances to the next event or transfer completion and returns whether work was processed. It never waits on the host clock.
+
+An event implements `execute(Simulation&)` and holds a shared pointer to its operation. For example, a disk event passes its input index and the simulation to `Operation::start_input_transfer`. Events use the public simulation interface and operation methods. They need no friendship with the scheduler, and tests can drive the same public interface.
+
+### Completion dispatch and publication
+
+An operation supplies a transfer handler that retains the operation and identifies the input or output being transferred. `Simulation` registers it before draining even an immediate completion. Remove the handler from the flow table before invoking it so a handler can safely start another transfer. The last input can trigger computation or direct delivery. Output completion makes the result ready.
+
+An operation reports its terminal result once to its owning scheduler. The scheduler records the outcome, publishes any repair response or repair failure to the FIFO, and removes the active operation. Standalone computations produce only an outcome. Keep the link back to the scheduler non-owning. On cancellation, discard pending events and transfer handlers before releasing the active operations and session state.
+
 ### Session lifecycle and healthy reads
 
 `DeliveryScheduler::start(NetworkConditions network, const StorageConditions &storage)` takes an idle network at its initial simulated time. The scheduler borrows `storage` for the session, so the caller must keep it alive until the session ends. Sampling through the original object preserves the disk random generator's state across sessions.
 
-Each successful `start()` resets simulated time to `TimePoint{}` and expires the previous session's operation outcomes. Event and operation IDs continue increasing across sessions. The final simulated time remains available after completion or cancellation until the next successful start.
+Each successful `start()` resets the simulation clock to `TimePoint{}` and expires the previous session's operation outcomes. Event and operation IDs continue increasing across sessions. The final simulated time remains available after completion or cancellation until the next successful start.
 
 Healthy reads use a direct request with the source machine as the reconstruction machine. The read incurs disk delay and the local transfer completes immediately. Callers must supply a network containing that machine, even for healthy reads. Update benchmark setup and tests that currently pass an empty network.
 
 ### Event execution and disk timing
 
-Each `Event` carries an immutable timestamp and ID. `DeliveryScheduler::schedule_event` assigns the next ID when constructing the event. The scheduler advances simulated time before calling `execute(DeliveryScheduler&)`. Each of the following concrete classes is a friend of `DeliveryScheduler` so it can use private scheduler methods. Friendship does not propagate from the abstract base class.
+Each queued `Event` carries an immutable timestamp and ID. `Simulation` advances the clock before dispatch. The event identifies the transition to perform, and the operation owns the state used by that transition.
 
 | Event | Action at its scheduled time |
 |---|---|
 | `DiskReadEvent` | Complete one input read and initiate its transfer through `NetworkConditions`. |
-| `ComputationEvent` | Run the computation through the scheduler's timing helper and schedule its completion, including any exception. |
+| `ComputationEvent` | Run the computation using the operation’s measured or fixed duration and schedule its completion, including any exception. |
 | `ComputationCompletionEvent` | Record failure or make the result available. For a successful repair, initiate any required output transfer or publish the response. |
 
 At request acceptance, `DeliveryScheduler` calls `StorageConditions::get_disk_read_delay` once per input, in request order, using its source machine and byte count. Code implementations select helpers and supply input locations and shared pointers. They never sample disk delays. The scheduler schedules each `DiskReadEvent` at the same request acceptance time plus that input's delay. A zero delay makes the event due immediately.
 
 Transfers start directly from the events above. There is no `NetworkRequestEvent`. The event loop uses `NetworkConditions::next_event()` to predict the next transfer completion and drains completed flows before executing another queued event.
 
-```mermaid
-flowchart TD
-    Code[Code implementation] -->|Choose helpers and locations| Utils[Shared code utilities]
-    Code -->|RepairRequest or computation| Scheduler[DeliveryScheduler]
-    Scheduler -->|OperationId| Code
-    Code -->|network_wait or network_try| Scheduler
-    Scheduler --> Events[Priority queue: time then EventId]
-    Scheduler -->|Sample input delays at acceptance| Storage[StorageConditions]
-    Scheduler --> Network[NetworkConditions]
-    Events -->|Next queued event| Loop[Single-threaded event loop]
-    Network -->|Next transfer completion| Loop
-    Loop -->|Advance and drain network first| Network
-    Loop -->|Execute and measure computation| Compute[Computation callback]
-    Compute -->|Completion or failure at t + d| Events
-    Loop --> Status[Operation outcomes by OperationId]
-    Loop --> Ready[Ready repair responses: FIFO]
-    Status -->|Specific operation outcome| Scheduler
-    Ready -->|Next response| Scheduler
-    Events --> Pending[Pending operations]
-    Pending --> Owners[Shared buffer allocations]
-    Ready --> Owners
-```
+### Event ordering and waits
 
-The scheduler owns the simulated clock. Each iteration advances to the earliest network or queued event, handles network completions first, and then processes queued work in order. A queued event which creates an immediate network completion causes that completion to be drained before the next queued event. Both forms of waiting use this same loop; they differ only in when they return.
+Before advancing time, dispatch any already completed flows. Otherwise, compare `NetworkConditions::next_event()` with the earliest queued timestamp and advance the clock and network together to the earlier time. Dispatch network completions first on ties. Process a single queued event when no network completions take precedence. Drain immediate transfers before the next queued event, and recompute predictions after every change to active flows.
+
+Both waits check their return condition before calling `process_next_event()` and again after each step. If no work remains, a response wait returns empty. An ID wait for a still-pending operation reports inconsistent state.
 
 `network_wait()` returns as soon as a response becomes ready, even if more events are due at the same simulated time. For example, if two disk reads finish at time 10 and the first produces a local response, the caller can consume it and cancel the second read before its event runs. An intervening `network_try()` only checks the ready FIFO. It never runs the second event.
 
@@ -214,9 +237,9 @@ stateDiagram-v2
 
 1. **Define events, operations, and ownership.** Add the ordered event container, internal `EventId`, public `OperationId`, and operation outcome records. Define the two wait overloads and keep `network_try()` as a ready-response check. Retain shared owners of the actual storage allocations. Add a duration provider which measures callbacks normally and supplies fixed durations in tests; callbacks still execute in both cases.
 
-2. **Replace the scheduler's wall-clock loop.** Keep the existing `NetworkConditions` model and replace scheduler threads, blocking waits, and wall-clock deadlines with one simulated clock and event loop. Have `DeliveryScheduler` sample input delays at acceptance and schedule one `DiskReadEvent` per input. Preserve network-first ordering, recompute transfer predictions after changes, and drain immediate transfers. Keep future events and ready responses in separate containers.
+2. **Extract the simulation engine.** Move the clock, event queue, event ID generation and network progression into `Simulation`. Replace scheduler workers and blocking deadlines with `process_next_event()`. Change event dispatch to `execute(Simulation&)`. Have `DeliveryScheduler` sample delays and schedule one `DiskReadEvent` per input. Have `Operation` initiate transfers and handle their completion. Test ordering, changing bandwidth predictions and immediate transfers through the public engine interface.
 
-3. **Add computation and operation completion.** Run computation callbacks synchronously, then schedule success or failure at `t + d`. Start output transfers only after successful simulated completion. Implement waits by operation ID, retained outcomes, failure delivery, and cancellation. Independent simulated computations may overlap even on the same machine.
+3. **Add computation and operation completion.** Move computation timing into `Operation`. Run computation callbacks synchronously, then schedule success or failure at `t + d` through `Simulation`. Have `DeliveryScheduler` record terminal outcomes and publish repair results. Start output transfers only after successful simulated completion. Implement waits by operation ID, retained outcomes, failure delivery, and cancellation. Independent simulated computations may overlap even on the same machine.
 
 4. **Migrate the repair and decode callers.** Update `ErasureCode`, its implementations, and `Recoverable` to submit `RepairRequest`s through the scheduler and use its receive interface. Route healthy reads through the scheduler and update callers to provide a configured network. Put shared request-resolution utilities in `src/codes/utils.h`, with their storage and placement dependencies supplied explicitly. Schedule final and incremental decode computations centrally, and wait for prerequisite operation IDs before scheduling dependent work. Update buffer ownership and report simulated latency through final decode completion, separately from wall-clock runtime.
 

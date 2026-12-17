@@ -6,6 +6,29 @@
 #include <exception>
 #include <optional>
 #include <variant>
+#include <vector>
+
+// Shared state of one accepted repair. Transfers and queued work hold a
+// reference until they no longer need the request's buffers.
+struct Operation
+{
+    enum class Phase
+    {
+        inputs,
+        computation,
+        computed,
+        output,
+        delivered
+    };
+
+    OperationId operation_id;
+    RepairRequest request;
+    std::vector<MachineLocation> sources;
+    MachineLocation reconstruction;
+    std::optional<MachineLocation> aggregation;
+    size_t inputs_pending = 0;
+    Phase phase = Phase::inputs;
+};
 
 enum class OperationStatus
 {
