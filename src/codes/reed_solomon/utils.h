@@ -42,16 +42,15 @@ inline decode_status validate_decode_inputs(
 }
 
 inline decode_status receive_shards(
-    ShardQueue &arrivals,
+    ShardQueue &arrivals, std::set<OperationId> pending,
     size_t num_data_shards,
     std::vector<shard> &received_data, std::vector<shard> &received_parity)
 {
     size_t received = 0;
-    std::set<RequestId> seen_requests;
     while (received < num_data_shards)
     {
         auto batch = arrivals.wait_pop();
-        if (!batch || !seen_requests.insert(batch->id).second)
+        if (!batch || !pending.erase(batch->id))
             return decode_status::failure;
         const auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
         if (!direct || direct->data.empty())
@@ -77,7 +76,7 @@ inline decode_status receive_shards(
 // Choose up to helper_count available helpers from the fewest racks. Racks with
 // more helpers come first; ties use rack ID. Within a rack, data precedes parity.
 // Output views and computation are filled by the code after selection.
-inline std::vector<RepairRequest> select_repair_requests(
+inline std::vector<RequestParameters> select_repair_requests(
     ShardId target_shard, size_t total_shards, size_t helper_count,
     const ShardLocator &locate_shard, const std::function<bool(ShardId)> &is_shard_available)
 {
@@ -85,9 +84,9 @@ inline std::vector<RepairRequest> select_repair_requests(
     for (size_t source = 0; source < total_shards; ++source)
         if (ShardId{source} != target_shard && is_shard_available(ShardId{source}))
             racks[locate_shard(ShardId{source}).rack_id].push_back(ShardId{source});
-    std::vector<RepairRequest> requests;
+    std::vector<RequestParameters> requests;
     for (auto &[rack_id, sources] : racks)
-        requests.push_back({RepairMode::direct, rack_id, std::move(sources), {}, {}, RequestId{requests.size()}});
+        requests.push_back({RequestMode::direct, rack_id, std::move(sources), {}, {}});
     std::sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
               {
         if (a.shard_ids.size() != b.shard_ids.size())
@@ -153,7 +152,7 @@ std::vector<uint8_t> compute_fused_coefficients(
 
 template <typename Encoding>
 std::vector<uint8_t> reconstruction_coefficients(
-    ShardId target, size_t k, const std::vector<RepairRequest> &requests,
+    ShardId target, size_t k, const std::vector<RequestParameters> &requests,
     const Encoding &encoding)
 {
     std::vector<ShardId> helpers;
@@ -164,18 +163,20 @@ std::vector<uint8_t> reconstruction_coefficients(
 
 inline decode_status repair_from_shards(
     const ErasureCode &code,
-    ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
+    ShardId target_shard, std::vector<RequestParameters> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
+    std::set<OperationId> pending;
     for (auto &request : requests)
     {
-        request.mode = RepairMode::direct;
-        if (!schedule(request))
+        request.mode = RequestMode::direct;
+        const auto id = schedule(request);
+        if (!id || !pending.insert(*id).second)
             return decode_status::failure;
     }
     std::vector<shard> received_data;
     std::vector<shard> received_parity;
-    if (receive_shards(arrivals, code.num_data_shards(), received_data, received_parity) == decode_status::failure)
+    if (receive_shards(arrivals, std::move(pending), code.num_data_shards(), received_data, received_parity) == decode_status::failure)
         return decode_status::failure;
     return code.decode(target_shard, received_data, received_parity, output);
 }
@@ -184,34 +185,32 @@ template <typename Encoding>
 decode_status repair_from_racks(
     size_t k,
     const Encoding &encoding,
-    const std::function<RepairComputation(std::vector<uint8_t>)> &make_computation,
-    ShardId target_shard, std::vector<RepairRequest> requests, ShardQueue &arrivals,
+    const std::function<Computation(std::vector<uint8_t>)> &make_computation,
+    ShardId target_shard, std::vector<RequestParameters> requests, ShardQueue &arrivals,
     std::span<std::byte> output, const RackRequestScheduler &schedule)
 {
     const auto coefficients = reconstruction_coefficients(target_shard, k, requests, encoding);
     size_t offset = 0;
+    std::set<OperationId> pending;
     for (auto &request : requests)
     {
-        request.mode = RepairMode::aggregated;
-        request.shard_size = output.size();
-        request.outputs.push_back(std::make_shared<uint8_t[]>(request.shard_size));
         std::vector<uint8_t> factors(coefficients.begin() + offset,
                                      coefficients.begin() + offset + request.shard_ids.size());
         offset += request.shard_ids.size();
-        request.compute = make_computation(std::move(factors));
-        if (!schedule(request))
+        request = RequestParameters::aggregated(request.rack_id, std::move(request.shard_ids),
+                                                output.size(), make_computation(std::move(factors)));
+        const auto id = schedule(request);
+        if (!id || !pending.insert(*id).second)
             return decode_status::failure;
     }
     const auto batches = receive_n(arrivals, requests.size());
     if (!batches)
         return decode_status::failure;
     const auto destination = to_uint8_span(output);
-    std::set<RequestId> seen_requests;
     for (size_t received = 0; received < requests.size(); ++received)
     {
         const auto &batch = (*batches)[received];
-        if (!seen_requests.insert(batch.id).second ||
-            std::none_of(requests.begin(), requests.end(), [&](const auto &request) { return request.id == batch.id; }))
+        if (!pending.erase(batch.id))
             return decode_status::failure;
         const auto *aggregate = std::get_if<AggregateResponse>(&batch.payload);
         if (!aggregate || aggregate->data.size() != 1 || !aggregate->data.front() || aggregate->shard_size != output.size())
@@ -226,7 +225,7 @@ decode_status repair_from_racks(
 
 inline decode_status validate_repair_inputs(
     ShardId target_shard, size_t shard_size, const layout_info &layout,
-    const std::vector<RepairRequest> &requests)
+    const std::vector<RequestParameters> &requests)
 {
     const size_t k = layout.num_data_shards;
     if (target_shard.id >= k || shard_size % layout.pad_to != 0)

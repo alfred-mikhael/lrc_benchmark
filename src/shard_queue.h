@@ -41,20 +41,20 @@ struct AggregateResponse
 
 struct RepairResponse
 {
-    RequestId id;
+    OperationId id;
     std::variant<DirectShardResponse, AggregateResponse> payload;
 };
 
 // Share only the allocations delivered to the decoder.
-inline RepairResponse make_repair_response(const RepairRequest &request)
+inline RepairResponse make_repair_response(OperationId id, const RequestParameters &request)
 {
     if (request.compute)
-        return {request.id, AggregateResponse{{request.outputs.begin(), request.outputs.end()}, request.shard_size}};
+        return {id, AggregateResponse{{request.outputs.begin(), request.outputs.end()}, request.shard_size}};
     DirectShardResponse response;
     response.shard_size = request.shard_size;
     for (size_t i = 0; i < request.inputs.size(); ++i)
         response.data.push_back({request.shard_ids.at(i), request.inputs[i]});
-    return {request.id, std::move(response)};
+    return {id, std::move(response)};
 }
 
 // One response per completed request. An empty direct response signals readiness

@@ -28,7 +28,7 @@ TEST(DiskReadTest, UsesArithmeticThroughputMeanAndVariance)
     const double sigma_squared = std::log1p(9.0 / 4.0);
     for (int sample = 0; sample < 20; ++sample)
     {
-        std::lognormal_distribution<double> speed(std::log(2.0) - sigma_squared / 2,
+        std::lognormal_distribution<long double> speed(std::log(2.0) - sigma_squared / 2,
                                                   std::sqrt(sigma_squared));
         const double expected_delay = 5.0 / speed(expected);
         EXPECT_NEAR(get_disk_read_delay({true, 2, 9}, 5000, actual).count(),
@@ -56,7 +56,7 @@ TEST(DiskReadTest, HandlesExtremeParametersAndRejectsDelayOverflow)
     std::mt19937_64 generator(17);
     // Squaring this mean in double would overflow, although the duration is valid.
     EXPECT_GT(get_disk_read_delay({true, 1e200, 1e300}, 1000, generator).count(), 0);
-    EXPECT_THROW(get_disk_read_delay({true, std::numeric_limits<double>::denorm_min(), 0},
+    EXPECT_THROW(get_disk_read_delay({true, std::numeric_limits<long double>::denorm_min(), 0},
                                     1000, generator), std::overflow_error);
 }
 
@@ -66,7 +66,7 @@ TEST(StorageConditionsTest, DiskSamplingReplaysAndUsesIndependentSeeds)
     StorageConditions first(racks, {}, 11, 17), second(racks, {}, 11, 17);
     const StorageConditions different_availability(racks, {}, 99, 17);
     const StorageConditions different_disk(racks, {}, 11, 99);
-    const double initial_delay = first.get_disk_read_delay({7, 1}, 1000).count();
+    const auto initial_delay = first.get_disk_read_delay({7, 1}, 1000).count();
     EXPECT_EQ(initial_delay, second.get_disk_read_delay({7, 1}, 1000).count());
     EXPECT_EQ(initial_delay, different_availability.get_disk_read_delay({7, 1}, 1000).count());
     EXPECT_NE(initial_delay, different_disk.get_disk_read_delay({7, 1}, 1000).count());

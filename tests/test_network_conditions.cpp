@@ -14,9 +14,9 @@ constexpr MachineLocation b{RackId{1}, MachineId{2}};
 constexpr MachineLocation c{RackId{2}, MachineId{1}};
 constexpr MachineLocation d{RackId{2}, MachineId{2}};
 
-Network::TimePoint at(std::chrono::nanoseconds elapsed)
+sim_time::TimePoint at(std::chrono::nanoseconds elapsed)
 {
-    return Network::TimePoint{} + elapsed;
+    return sim_time::TimePoint{} + elapsed;
 }
 
 Network network(LinkCapacity rack_one = {}, LinkCapacity rack_two = {},
@@ -99,7 +99,9 @@ TEST(NetworkConditionsTest, SameMachineAndZeroByteFlowsCompleteWithoutConsumingB
     const auto remote = net.initiate_transfer(a, c, 12500);
     const auto local = net.initiate_transfer(a, a, 12500000);
     const auto empty = net.initiate_transfer(a, c, 0);
-    EXPECT_EQ(net.get_completed_flows(), (std::vector{local, empty}));
+    EXPECT_EQ(net.pop_completed_flow(), local);
+    EXPECT_EQ(net.get_completed_flows(), (std::vector{empty}));
+    EXPECT_FALSE(net.pop_completed_flow());
     EXPECT_TRUE(net.get_completed_flows().empty());
     EXPECT_EQ(net.next_event(), at(100us));
     net.advance_to(at(100us));
@@ -349,9 +351,9 @@ TEST(NetworkConditionsTest, RejectsBackwardTimeWithoutChangingProgress)
 TEST(NetworkConditionsTest, ReportsCompletionBeyondClockRangeWithoutIntegerOverflow)
 {
     auto net = network();
-    net.advance_to(Network::TimePoint::max() - 1ns);
+    net.advance_to(sim_time::TimePoint::max() - 1ns);
     net.initiate_transfer(a, c, 12500);
     EXPECT_THROW(net.next_event(), std::overflow_error);
-    net.advance_to(Network::TimePoint::max());
+    net.advance_to(sim_time::TimePoint::max());
     EXPECT_TRUE(net.get_completed_flows().empty());
 }

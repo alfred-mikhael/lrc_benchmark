@@ -39,14 +39,15 @@ public:
     {
         return on_repair(arrivals, output, schedule);
     }
-    RepairRequest request(RepairMode mode, RackId rack, std::vector<ShardId> ids) const
+    RequestParameters request(RequestMode mode, RackId rack, std::vector<ShardId> ids) const
     {
-        RepairRequest result{mode, rack, std::move(ids), {}, {}};
+        RequestParameters result{mode, rack, std::move(ids), {}, {}};
         buffers.push_back(std::make_shared<uint8_t[]>(8));
         result.shard_size = 8;
         result.outputs.push_back(buffers.back());
         result.compute = [](auto inputs, auto outputs) {
             std::ranges::copy(inputs.front(), outputs.front().begin());
+            return true;
         };
         return result;
     }
@@ -189,7 +190,7 @@ TEST_F(RecoverableTest, DirectRequestsUseReconstructionAndAllowAdaptiveSubmissio
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
         for (size_t id : {1u, 2u})
         {
-            if (!schedule(code.request(RepairMode::direct, {7}, {{id}}))) return decode_status::failure;
+            if (!schedule(code.request(RequestMode::direct, {7}, {{id}}))) return decode_status::failure;
             if (receive(arrivals, output) != decode_status::success) return decode_status::failure;
         }
         return decode_status::success;
@@ -210,12 +211,13 @@ TEST_F(RecoverableTest, AggregationWaitsForInputsThenTransfersOutputFromSelected
     const auto start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point computed;
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        auto request = code.request(RepairMode::aggregated, {7}, {{1}, {2}});
+        auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
         request.compute = [&](auto inputs, auto outputs) {
             EXPECT_GE(std::chrono::steady_clock::now() - start, 32ms);
             EXPECT_EQ(inputs.size(), 2u);
             std::ranges::copy(inputs.front(), outputs.front().begin());
             computed = std::chrono::steady_clock::now();
+            return true;
         };
         if (!schedule(request)) return decode_status::failure;
         const auto status = receive(arrivals, output);
@@ -232,7 +234,7 @@ TEST_F(RecoverableTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreR
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.move_shard({{0}, {2}}, {{7}, {1}});
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(code.request(RepairMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
+        if (!schedule(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
         return receive(arrivals, output);
     };
     NetworkConditions local;
@@ -248,12 +250,12 @@ TEST_F(RecoverableTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOrCo
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.change_machine_status({{7}, {1}}, false);
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        auto rejected = code.request(RepairMode::aggregated, {7}, {{1}, {2}});
-        rejected.compute = [](auto, auto) { ADD_FAILURE() << "Rejected request computed"; };
+        auto rejected = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
+        rejected.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Rejected request computed"; return false; };
         EXPECT_FALSE(schedule(rejected));
         EXPECT_EQ(selection.calls.size(), 1u);
         EXPECT_FALSE(arrivals->try_pop());
-        if (!schedule(code.request(RepairMode::direct, {7}, {{2}}))) return decode_status::failure;
+        if (!schedule(code.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
         return receive(arrivals, output);
     };
     expect_contents(read(network()));
@@ -263,7 +265,7 @@ TEST_F(RecoverableTest, DirectRequestCanDeliverUnmodifiedInput)
 {
     conditions.change_machine_status({{7}, {0}}, false);
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(RepairRequest{RepairMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
+        if (!schedule(RequestParameters{RequestMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
         const auto batch = arrivals->wait_pop();
         if (!batch) return decode_status::failure;
         const auto &helpers = std::get<DirectShardResponse>(batch->payload);
@@ -278,8 +280,8 @@ TEST_F(RecoverableTest, CallbackFailureClosesArrivalsAndSchedulerCanBeReused)
 {
     conditions.change_machine_status({{7}, {0}}, false);
     code.on_repair = [&](auto arrivals, auto, auto schedule) {
-        auto request = code.request(RepairMode::direct, {7}, {{1}});
-        request.compute = [](auto, auto) { throw std::runtime_error("Compute exception"); };
+        auto request = code.request(RequestMode::direct, {7}, {{1}});
+        request.compute = [](auto, auto) -> bool { throw std::runtime_error("Compute exception"); };
         schedule(request);
         EXPECT_FALSE(arrivals->wait_pop());
         return decode_status::success;
@@ -287,7 +289,7 @@ TEST_F(RecoverableTest, CallbackFailureClosesArrivalsAndSchedulerCanBeReused)
     try { read(network()); FAIL() << "Expected worker failure"; }
     catch (const std::runtime_error &error) { EXPECT_STREQ(error.what(), "Compute exception"); }
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        schedule(code.request(RepairMode::direct, {7}, {{1}}));
+        schedule(code.request(RequestMode::direct, {7}, {{1}}));
         return receive(arrivals, output);
     };
     expect_contents(read(network()));
@@ -303,12 +305,13 @@ TEST_F(RecoverableTest, CleanupWaitsForRunningCallbacksAndPreservesOriginalFailu
         auto gate = release.get_future().share();
         auto leaving_future = leaving.get_future();
         code.on_repair = [&](auto, auto, auto schedule) {
-            auto request = code.request(RepairMode::direct, {7}, {{1}});
+            auto request = code.request(RequestMode::direct, {7}, {{1}});
             request.compute = [&, gate](auto inputs, auto outputs) {
                 entered.set_value();
                 gate.wait();
                 std::ranges::copy(inputs.front(), outputs.front().begin());
                 if (outcome != 0) throw std::runtime_error("Cleanup exception");
+                return true;
             };
             schedule(request);
             entered_future.wait();
@@ -342,8 +345,8 @@ TEST_F(RecoverableTest, FailedDecodeCancelsPendingTransfersAndClosesArrivals)
     std::shared_ptr<ShardQueue> captured;
     code.on_repair = [&](auto arrivals, auto, auto schedule) {
         captured = arrivals;
-        auto request = code.request(RepairMode::direct, {7}, {{2}});
-        request.compute = [](auto, auto) { ADD_FAILURE() << "Cancelled computation ran"; };
+        auto request = code.request(RequestMode::direct, {7}, {{2}});
+        request.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Cancelled computation ran"; return false; };
         schedule(request);
         return decode_status::failure;
     };
@@ -357,7 +360,7 @@ TEST_F(RecoverableTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 {
     conditions.change_rack_status({7}, false);
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        if (!schedule(code.request(RepairMode::aggregated, {8}, {{3}}))) return decode_status::failure;
+        if (!schedule(code.request(RequestMode::aggregated, {8}, {{3}}))) return decode_status::failure;
         return receive(arrivals, output);
     };
     expect_contents(read(network()));
@@ -370,12 +373,13 @@ TEST_F(RecoverableTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferView
 {
     conditions.change_machine_status({{7}, {0}}, false);
     code.on_repair = [&](auto arrivals, auto output, auto schedule) {
-        auto request = code.request(RepairMode::aggregated, {7}, {{1}, {2}});
-        auto extra = code.request(RepairMode::direct, {7}, {{1}});
+        auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
+        auto extra = code.request(RequestMode::direct, {7}, {{1}});
         request.outputs.push_back(extra.outputs.front());
         request.compute = [](auto inputs, auto outputs) {
             for (size_t i = 0; i < inputs.size(); ++i)
                 std::ranges::copy(inputs[i], outputs[i].begin());
+            return true;
         };
         if (!schedule(request)) return decode_status::failure;
         const auto batch = arrivals->wait_pop();
@@ -398,8 +402,8 @@ TEST_F(RecoverableTest, SubmissionExceptionFinalizesEarlierWork)
     std::shared_ptr<ShardQueue> captured;
     code.on_repair = [&](auto arrivals, auto, auto schedule) {
         captured = arrivals;
-        schedule(code.request(RepairMode::direct, {7}, {{2}}));
-        schedule(code.request(RepairMode::direct, {8}, {{1}})); // Wrong rack.
+        schedule(code.request(RequestMode::direct, {7}, {{2}}));
+        schedule(code.request(RequestMode::direct, {8}, {{1}})); // Wrong rack.
         return decode_status::success;
     };
     EXPECT_THROW(read(network(1, 1e-9)), std::invalid_argument);
@@ -414,7 +418,7 @@ TEST_F(RecoverableTest, RejectedStartDoesNotCancelExistingSchedulerSession)
     auto existing = std::make_shared<ShardQueue>();
     scheduler.start(existing, network());
     EXPECT_THROW(read(network()), std::logic_error);
-    scheduler.schedule_rack_request({RepairMode::direct, {7}, {}, {}, {}}, {}, {{7}, {1}});
+    scheduler.schedule_rack_request({RequestMode::direct, {7}, {}, {}, {}}, {}, {{7}, {1}});
     scheduler.wait();
     EXPECT_TRUE(existing->wait_pop().has_value());
     EXPECT_FALSE(existing->wait_pop());

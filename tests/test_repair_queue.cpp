@@ -16,6 +16,7 @@ TEST(RepairQueueTest, OwnsCallbackAndViewsButBorrowsBuffers)
         RepairJob job{17, {input}, {output}, [offset](auto inputs, auto outputs) {
             for (size_t i = 0; i < inputs[0].size(); ++i)
                 outputs[0][i] = inputs[0][i] + offset;
+            return true;
         }};
         queue.push(std::move(job));
     }
@@ -44,6 +45,7 @@ TEST(RepairQueueTest, PreservesCompletionCallbackForSuccessAndFailure)
             auto state = std::make_shared<size_t>(17);
             queue.push({*state, {}, {}, [fail](auto, auto) {
                 if (fail) throw std::runtime_error("Computation failed");
+                return true;
             }, [state, &queue, &notifications, &reported](std::exception_ptr error) {
                 EXPECT_EQ(*state, 17u);
                 ++notifications;
@@ -81,8 +83,8 @@ TEST(RepairQueueTest, DrainsJobsInOrderAfterClosureAndRejectsPush)
 {
     RepairQueue queue;
     EXPECT_FALSE(queue.try_pop());
-    queue.push({1, {}, {}, [](auto, auto) {}});
-    queue.push({2, {}, {}, [](auto, auto) {}});
+    queue.push({1, {}, {}, [](auto, auto) { return true; }});
+    queue.push({2, {}, {}, [](auto, auto) { return true; }});
     queue.close();
     queue.close();
     EXPECT_THROW(queue.push({3, {}, {}, {}}), std::logic_error);
@@ -115,7 +117,7 @@ TEST(RepairQueueTest, MultipleConsumersExecuteEveryJobExactlyOnce)
         });
     started.wait();
     for (size_t i = 0; i < count; ++i)
-        queue.push({i, {}, {}, [&, i](auto, auto) { ++executions[i]; }});
+        queue.push({i, {}, {}, [&, i](auto, auto) { ++executions[i]; return true; }});
     queue.close();
     for (auto &worker : workers) worker.join();
     for (size_t i = 0; i < count; ++i)
@@ -148,6 +150,7 @@ TEST(RepairQueueTest, WorkerExecutesOutsideQueueLock)
     queue.push({1, {}, {}, [&queue](auto, auto) {
         queue.push({2, {}, {}, {}});
         queue.close();
+        return true;
     }});
     auto job = queue.wait_pop();
     ASSERT_TRUE(job);

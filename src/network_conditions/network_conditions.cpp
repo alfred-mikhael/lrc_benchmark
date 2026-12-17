@@ -112,6 +112,16 @@ FlowId NetworkConditions::initiate_transfer(MachineLocation src, MachineLocation
     return id;
 }
 
+bool NetworkConditions::cancel_flow(FlowId id)
+{
+    if (std::erase_if(flows_, [id](const Flow &flow) { return flow.id == id; }))
+    {
+        allocate_rates();
+        return true;
+    }
+    return std::erase(completed_, id) != 0;
+}
+
 void NetworkConditions::sample_background_load(BackgroundLoad &bg_load)
 {
     if (!flows_.empty())

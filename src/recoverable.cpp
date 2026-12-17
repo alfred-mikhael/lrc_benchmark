@@ -183,8 +183,8 @@ MachineLocation Recoverable::find_reconstruction_node(
     return select_machine(std::move(candidates), selection);
 }
 
-bool Recoverable::schedule_repair_request(
-    ExtentId extent_number, RepairRequest request,
+std::optional<OperationId> Recoverable::schedule_repair_request(
+    ExtentId extent_number, RequestParameters request,
     const StorageConditions &conditions, DeliveryScheduler &scheduler,
     MachineLocation reconstruction, MachineSelectionPolicy &selection) const
 {
@@ -208,13 +208,12 @@ bool Recoverable::schedule_repair_request(
         sources.push_back(location);
     }
     if (!available)
-        return false;
-    std::optional<MachineLocation> aggregation;
-    if (request.mode == RepairMode::aggregated)
-        aggregation = select_machine(sources, selection);
-    scheduler.schedule_rack_request(std::move(request), std::move(sources),
-                                    reconstruction, aggregation);
-    return true;
+        return std::nullopt;
+    if (request.mode == RequestMode::aggregated)
+        request.aggregation = select_machine(sources, selection);
+    request.sources = std::move(sources);
+    request.reconstruction = reconstruction;
+    return scheduler.request(std::move(request));
 }
 
 std::span<const std::byte> Recoverable::read_shard(
@@ -244,7 +243,7 @@ std::span<const std::byte> Recoverable::read_shard(
     {
         const ShardLocator locate_shard = [&](ShardId source)
             { return conditions.get_shard_location({extent_number, source}); };
-        const RackRequestScheduler schedule_rack_request = [&](const RepairRequest &request)
+        const RackRequestScheduler schedule_rack_request = [&](const RequestParameters &request)
             { return schedule_repair_request(extent_number, request,
                                               conditions, scheduler, reconstruction, selection); };
         const auto is_shard_available = [&](ShardId source)

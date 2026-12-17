@@ -1,50 +1,68 @@
 #pragma once
 
 #include "identifiers.h"
-#include "network_conditions/network_conditions.h"
+#include "network_conditions/common.h"
+#include "time.h"
 #include "shard_queue.h"
 #include <exception>
+#include <functional>
 #include <optional>
 #include <variant>
 #include <vector>
 
-// Shared state of one accepted repair. Transfers and queued work hold a
-// reference until they no longer need the request's buffers.
+// The scheduler owns active repairs and computations. Transfer handlers
+// retain the operation until delivery or cancellation. Queued events borrow it.
 struct Operation
 {
     enum class Phase
     {
-        inputs,
-        computation,
-        computed,
-        output,
-        delivered
+        waiting_for_inputs,
+        ready_to_publish,
+        ready_to_compute,
+        computing,
+        awaiting_completion,
+        waiting_for_output,
+        succeeded,
+        failed,
+        cancelled
     };
 
-    OperationId operation_id;
-    RepairRequest request;
-    std::vector<MachineLocation> sources;
-    MachineLocation reconstruction;
-    std::optional<MachineLocation> aggregation;
-    size_t inputs_pending = 0;
-    Phase phase = Phase::inputs;
+    using CompletionCallback = std::function<void(const Operation &, std::exception_ptr)>;
+    Operation(OperationId id, RequestParameters request,
+              std::optional<sim_time::Duration> fixed_duration, CompletionCallback on_complete);
+
+    Phase phase() const noexcept { return phase_; }
+    void input_received();
+    void track_transfer(FlowId flow) { transfers_.push_back(flow); }
+    const auto &transfers() const noexcept { return transfers_; }
+    void begin_computation();
+    void await_completion();
+    void await_output();
+    void complete();
+    void fail(std::exception_ptr error = {});
+    void cancel();
+
+    const OperationId id;
+    const RequestParameters request;
+    const std::optional<sim_time::Duration> fixed_duration;
+
+private:
+    std::vector<FlowId> transfers_;
+    size_t inputs_pending_;
+    CompletionCallback on_complete_;
+    Phase phase_ = Phase::waiting_for_inputs;
+
+    Phase ready_phase() const noexcept;
+    void finish(Phase terminal, std::exception_ptr error = {});
+    void transition(Phase expected, Phase next);
 };
 
-enum class OperationStatus
-{
-    pending,
-    succeeded,
-    failed,
-    cancelled
-};
-
-// Retain terminal records for the session, independently of response consumption.
-// A failed outcome carries its exception; pending outcomes have no completion time.
+// Expected computation failures can have no exception.
 struct OperationOutcome
 {
     OperationId id;
-    OperationStatus status = OperationStatus::pending;
-    std::optional<NetworkConditions::TimePoint> completed_at;
+    Operation::Phase phase;
+    std::optional<sim_time::TimePoint> completed_at;
     std::exception_ptr error;
 };
 

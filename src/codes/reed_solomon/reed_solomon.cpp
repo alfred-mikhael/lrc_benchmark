@@ -72,9 +72,10 @@ decode_status ReedSolomonCode::repair(
         return repair_from_shards(*this, target_shard,
             std::move(requests), *arrivals, output, schedule_rack_request);
 
-    const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> RepairComputation {
+    const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> Computation {
         return [factors = std::move(factors), threads](auto inputs, auto outputs) {
             GF256::fma_avx2(outputs.front(), inputs, factors, threads);
+            return true;
         };
     };
     return repair_from_racks(k, enc, make_computation,

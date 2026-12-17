@@ -1,7 +1,6 @@
 #include "src/codes/lrc/azure_lrc.h"
 #include <algorithm>
 #include <array>
-#include <set>
 #include <gtest/gtest.h>
 
 namespace
@@ -35,26 +34,26 @@ protected:
     {
         auto queue = std::make_shared<ShardQueue>();
         std::vector<RepairResponse> pending;
-        std::set<RequestId> ids;
         std::array<std::byte, 33> output{};
-        auto schedule = [&](RepairRequest request) {
+        size_t next_id = 50;
+        auto schedule = [&](RequestParameters request) {
             EXPECT_TRUE(request.outputs.empty());
             EXPECT_FALSE(request.compute);
-            EXPECT_TRUE(ids.insert(request.id).second);
             EXPECT_EQ(request.shard_ids.size(), 1u);
             const auto source = request.shard_ids.front();
             EXPECT_NE(source, ShardId{target});
             EXPECT_EQ(request.rack_id, locate(source).rack_id);
             request.inputs.emplace_back(storage, buffers[source.id].data());
             request.shard_size = buffers[source.id].size();
-            auto response = make_repair_response(request);
+            const OperationId id{next_id++};
+            auto response = make_repair_response(id, request);
             const auto &helper = std::get<DirectShardResponse>(response.payload).data.front();
             EXPECT_EQ(helper.data.get(), buffers[source.id].data());
             pending.push_back(std::move(response));
             if (pending.size() == expected)
                 for (auto it = pending.rbegin(); it != pending.rend(); ++it)
                     queue->push(std::move(*it));
-            return true;
+            return id;
         };
         auto available = [&](ShardId id) {
             // Deliberately report the target available: repair must exclude it.
@@ -81,17 +80,19 @@ TEST_F(AzureRepairTest, RejectsMismatchedIdsKindsAndDuplicateArrivals)
     {
         auto queue = std::make_shared<ShardQueue>();
         std::array<std::byte, 33> output{};
-        auto schedule = [&](RepairRequest request) {
+        size_t next_id = 50;
+        auto schedule = [&](RequestParameters request) {
             const auto source = request.shard_ids.front();
             request.inputs.emplace_back(storage, buffers[source.id].data());
             request.shard_size = buffers[source.id].size();
-            auto response = make_repair_response(request);
-            if (invalid == 0) response.id = RequestId{99};
+            const OperationId id{next_id++};
+            auto response = make_repair_response(id, request);
+            if (invalid == 0) response.id = OperationId{99};
             if (invalid == 1) response.payload = AggregateResponse{};
             if (invalid == 2) std::get<DirectShardResponse>(response.payload).data.front().shard_id = ShardId{0};
             queue->push(response);
             if (invalid == 3) queue->push(response);
-            return true;
+            return id;
         };
         EXPECT_EQ(code.repair({0}, queue, output, schedule, locate, [](ShardId) { return true; }), decode_status::failure);
     }
@@ -104,7 +105,7 @@ TEST_F(AzureRepairTest, RejectionAndEarlyClosureReturnFailure)
         auto queue = std::make_shared<ShardQueue>();
         queue->close();
         std::array<std::byte, 33> output{};
-        EXPECT_EQ(code.repair({0}, queue, output, [reject](const auto &) { return !reject; },
+        EXPECT_EQ(code.repair({0}, queue, output, [reject](const auto &) { return reject ? std::nullopt : std::optional{OperationId{50}}; },
                               locate, [](ShardId) { return true; }), decode_status::failure);
     }
 }

@@ -6,45 +6,41 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <optional>
+#include <utility>
 #include <vector>
 
-using RepairComputation = std::function<void(
+// Return false for an expected failure. Exceptions are reported at the
+// same simulated completion time. Capture deferred dependencies by value.
+using Computation = std::function<bool(
     std::span<const std::span<const uint8_t>> inputs,
     std::span<const std::span<uint8_t>> outputs)>;
 
 // Direct requests compute at reconstruction. Aggregated requests compute on a
 // helper in the source rack, then send their outputs to reconstruction.
-enum class RepairMode
+enum class RequestMode
 {
     direct,
-    aggregated
+    aggregated,
+    computation
 };
 
-struct RepairRequest
+struct RequestParameters
 {
-    RepairMode mode;
-    RackId rack_id;
+    RequestMode mode = RequestMode::direct;
+    RackId rack_id{};
     // Helper shards in rack_id, in the order compute() expects its inputs.
     // Do not repeat a shard or include the shard being reconstructed.
     std::vector<ShardId> shard_ids;
     // Each output owns at least shard_size writable bytes. Outputs must not
     // overlap pending buffers. Only compute may write them before publication.
     std::vector<std::shared_ptr<uint8_t[]>> outputs;
-    // Called by the repair worker once all inputs arrive. Cancellation can skip
-    // computations that have not started. Copy needed metadata into the callback;
-    // keep any referenced objects alive until scheduler cleanup finishes.
-    // Finish all computation before returning, without retaining the views or
-    // resizing their storage. Exceptions are reported by the scheduler.
-    //
-    // Aggregation requires a computation. A direct request may omit it to deliver
-    // its input views unchanged as DirectShardResponse; outputs must then be empty.
-    // Any request with a computation publishes AggregateResponse, since computed
-    // outputs need not correspond to individual source shards.
-    RepairComputation compute;
+    // Direct delivery may omit computation. Aggregation and standalone work require it.
+    Computation compute;
 
-    // Assigned by the caller; unique among requests within one repair operation.
-    // The completion echoes this ID regardless of response payload or order.
-    RequestId id{};
+    std::vector<MachineLocation> sources{};
+    std::optional<MachineLocation> reconstruction{};
+    std::optional<MachineLocation> aggregation{};
 
     // Resolved before scheduler submission, in shard_ids order. Every pointer
     // must keep at least shard_size bytes alive, including for aliased slices.
@@ -62,20 +58,27 @@ struct RepairRequest
         return result;
     }
 
-    static RepairRequest direct(RackId rack_id, ShardId shard_id)
+    static RequestParameters direct(RackId rack, ShardId shard)
     {
-        RepairRequest req;
-        req.mode = RepairMode::direct;
-        req.shard_ids = {shard_id};
-        req.rack_id = rack_id;
-        return req;
+        return {RequestMode::direct, rack, {shard}, {}, {}};
+    }
+
+    static RequestParameters aggregated(RackId rack, std::vector<ShardId> helpers,
+                                        size_t bytes, Computation callback)
+    {
+        RequestParameters result{RequestMode::aggregated, rack, std::move(helpers),
+                                 {std::make_shared<uint8_t[]>(bytes)}, std::move(callback)};
+        result.shard_size = bytes;
+        return result;
+    }
+
+    // Inputs are already local. No placements or disk reads are required.
+    static RequestParameters computation(Computation callback)
+    {
+        return {RequestMode::computation, {}, {}, {}, std::move(callback)};
     }
 };
 
-// Used by a code implementation to submit a request during repair. Do not call
-// concurrently. False means the required helpers are unavailable and no work was
-// scheduled. True means accepted, not finished: the scheduler copies the request
-// and later performs its computation. wait()/cancel_and_wait() report execution
-// errors after cleanup; validation or submission errors may throw immediately.
-using RackRequestScheduler = std::function<bool(const RepairRequest &)>;
+// An unavailable helper rejects submission without allocating an ID.
+using RackRequestScheduler = std::function<std::optional<OperationId>(const RequestParameters &)>;
 using ShardLocator = std::function<MachineLocation(ShardId)>;

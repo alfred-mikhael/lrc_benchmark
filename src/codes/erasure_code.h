@@ -63,10 +63,9 @@ public:
     // Reconstructs target_shard into zero-initialized output. locate_shard exposes
     // placement for grouping helpers by rack. schedule_rack_request checks availability,
     // accepts a copy of the request, then computes after modeled input arrival.
-    // False means at least one source is unavailable and nothing was scheduled.
-    // True means accepted, not computed. Requests must meet RepairRequest's
-    // preconditions. Validation/submission errors may throw immediately; worker
-    // failures close arrivals and are reported by scheduler cleanup.
+    // An operation ID means the scheduler accepted the request. An empty
+    // result means at least one helper was unavailable and nothing was
+    // scheduled. Invalid parameters can throw at submission time.
     // Each accepted request produces one arrival unless delivery fails or is
     // cancelled. Requests use valid shard IDs other than the target.
     // is_shard_available checks availability without scheduling. Placement and

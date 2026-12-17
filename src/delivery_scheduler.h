@@ -25,19 +25,18 @@ public:
     void start(NetworkConditions, const StorageConditions &&) = delete;
     sim_time::TimePoint now() const noexcept { return simulation_.now(); }
 
-    // Sources match the resolved inputs in shard_ids order. The caller checks
-    // availability before submission. Disk delays are sampled here, once per
-    // input, and all reads start at the same simulated acceptance time.
-    OperationId schedule_rack_request(RepairRequest request,
-                                      std::vector<MachineLocation> sources,
-                                      MachineLocation reconstruction,
-                                      std::optional<MachineLocation> aggregation = std::nullopt);
+    // Resolved repair inputs require one source each. Standalone computations
+    // use local buffers and produce only an operation outcome.
+    OperationId request(RequestParameters parameters);
+    // Stop one operation without disturbing unrelated transfers.
+    void cancel(OperationId id);
 
+    // Neither network_wait overload may be called from an event or computation callback.
     // Consume one response, or return empty when no further work is pending.
     std::optional<RepairReception> network_wait();
     // Consume only an already published response without processing events.
     std::optional<RepairReception> network_try();
-    // Operation-specific completion is implemented in stage 3.
+    // Observe the terminal phase without consuming a repair response.
     OperationOutcome network_wait(OperationId id);
 
 private:
@@ -46,6 +45,7 @@ private:
     const StorageConditions *storage_ = nullptr;
     size_t next_operation_id_ = 0;
     std::map<OperationId, std::shared_ptr<Operation>> operations_;
+    std::map<OperationId, OperationOutcome> outcomes_;
     std::deque<RepairReception> ready_;
     Simulation simulation_;
 };

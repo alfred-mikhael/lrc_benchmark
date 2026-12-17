@@ -22,29 +22,29 @@ TEST(CodeUtilsTest, ReceiveCountsResponsesAndPreservesPayloadsAndExtraEntries)
     auto bytes = std::make_shared<uint8_t[]>(1, 42);
     const DeliveredShard helper{ShardId{3}, bytes};
     ShardQueue queue;
-    queue.push({RequestId{7}, DirectShardResponse{{helper, helper}, 1}});
-    queue.push({RequestId{7}, AggregateResponse{{bytes}, 1}});
-    queue.push({RequestId{9}, DirectShardResponse{}});
+    queue.push({OperationId{7}, DirectShardResponse{{helper, helper}, 1}});
+    queue.push({OperationId{7}, AggregateResponse{{bytes}, 1}});
+    queue.push({OperationId{9}, DirectShardResponse{}});
     queue.close();
     auto responses = receive_n(queue, 2);
     ASSERT_TRUE(responses);
     ASSERT_EQ(responses->size(), 2u);
-    EXPECT_EQ((*responses)[0].id, RequestId{7});
-    EXPECT_EQ((*responses)[1].id, RequestId{7});
+    EXPECT_EQ((*responses)[0].id, OperationId{7});
+    EXPECT_EQ((*responses)[1].id, OperationId{7});
     const auto &direct = std::get<DirectShardResponse>((*responses)[0].payload).data;
     EXPECT_EQ(direct.size(), 2u);
     EXPECT_EQ(direct.front().data, helper.data);
     EXPECT_EQ(std::get<AggregateResponse>((*responses)[1].payload).data.front(), bytes);
     auto remaining = receive_n(queue, 1);
     ASSERT_TRUE(remaining);
-    EXPECT_EQ(remaining->front().id, RequestId{9});
+    EXPECT_EQ(remaining->front().id, OperationId{9});
     EXPECT_FALSE(receive_n(queue, 1));
 }
 
 TEST(CodeUtilsTest, ZeroReceivesDoNotConsumeAndEarlyClosureDiscardsPartialResults)
 {
     ShardQueue queue;
-    queue.push({RequestId{1}, DirectShardResponse{}});
+    queue.push({OperationId{1}, DirectShardResponse{}});
     auto empty = receive_n(queue, 0);
     ASSERT_TRUE(empty);
     EXPECT_TRUE(empty->empty());
@@ -57,11 +57,11 @@ TEST(CodeUtilsTest, ZeroReceivesDoNotConsumeAndEarlyClosureDiscardsPartialResult
 TEST(CodeUtilsTest, ReceiveReservesBeforeConsuming)
 {
     ShardQueue queue;
-    queue.push({RequestId{5}, DirectShardResponse{}});
+    queue.push({OperationId{5}, DirectShardResponse{}});
     EXPECT_THROW(receive_n(queue, std::numeric_limits<size_t>::max()), std::length_error);
     auto response = queue.try_pop();
     ASSERT_TRUE(response);
-    EXPECT_EQ(response->id, RequestId{5});
+    EXPECT_EQ(response->id, OperationId{5});
 }
 
 TEST(CodeUtilsTest, MissingIdsHandleOrderingDuplicatesAndEmptyLayouts)

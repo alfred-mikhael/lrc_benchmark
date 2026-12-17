@@ -40,9 +40,12 @@ public:
 
     // Start at now(). Even a local or empty transfer dispatches its handler
     // through process_next_event(), never inline during submission.
-    using Completion = std::function<void(Simulation &)>;
-    void initiate_transfer(MachineLocation source, MachineLocation destination,
-                           size_t bytes, Completion on_complete);
+    using CompletionCallback = std::function<void(Simulation &)>;
+    FlowId initiate_transfer(MachineLocation source, MachineLocation destination,
+                           size_t bytes, CompletionCallback on_complete);
+
+    bool cancel_transfer(FlowId id);
+    bool processing() const noexcept { return processing_; }
 
     // Dispatch one completion or queued event. Network completions win ties.
     // Returns false without advancing time when neither source has work.
@@ -53,9 +56,10 @@ public:
 
 private:
     using EventPtr = std::shared_ptr<Event>;
+    bool processing_ = false;
     bool dispatch_completion();
     NetworkConditions network_;
-    std::map<FlowId, Completion> handlers_;
+    std::map<FlowId, CompletionCallback> handlers_;
     std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
     TimePoint now_{};
     size_t next_event_id_ = 0;

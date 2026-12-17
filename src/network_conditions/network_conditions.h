@@ -35,6 +35,10 @@ public:
     // The scenario remains fixed until explicitly resampled. Without sampling,
     // all configured capacity is available.
     void sample_background_load(BackgroundLoad &bg_load);
+    // Remove an active or undelivered flow at the current simulated time.
+    // Returns false if the flow has already been consumed or cancelled.
+    bool cancel_flow(FlowId id);
+
     // Consume one completed transfer, or return empty without advancing time.
     std::optional<FlowId> pop_completed_flow();
     // Drain exactly once, in completion order (submission order for ties).

@@ -31,8 +31,8 @@ private:
     std::shared_ptr<const std::byte[]> read_available_shard(
         ExtentId extent_number, ShardId shard_number) const;
 
-    bool schedule_repair_request(
-        ExtentId extent_number, RepairRequest request,
+    std::optional<OperationId> schedule_repair_request(
+        ExtentId extent_number, RequestParameters request,
         const StorageConditions &conditions, DeliveryScheduler &scheduler,
         MachineLocation reconstruction, MachineSelectionPolicy &selection) const;
 

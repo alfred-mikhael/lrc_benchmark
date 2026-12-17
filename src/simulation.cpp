@@ -1,12 +1,20 @@
 #include "simulation.h"
 
-void Simulation::initiate_transfer(MachineLocation source, MachineLocation destination,
-                                   size_t bytes, Completion on_complete)
+FlowId Simulation::initiate_transfer(MachineLocation source, MachineLocation destination,
+                                   size_t bytes, CompletionCallback on_complete)
 {
     if (!on_complete)
         throw std::invalid_argument("A transfer requires a completion handler");
     const auto id = network_.initiate_transfer(source, destination, bytes);
     handlers_.emplace(id, std::move(on_complete));
+    return id;
+}
+
+bool Simulation::cancel_transfer(FlowId id)
+{
+    if (!handlers_.erase(id))
+        return false;
+    return network_.cancel_flow(id);
 }
 
 bool Simulation::dispatch_completion()
@@ -23,6 +31,17 @@ bool Simulation::dispatch_completion()
 
 bool Simulation::process_next_event()
 {
+    if (processing_)
+        throw std::logic_error("Recursive simulation step");
+    processing_ = true;
+    struct ResetFlag
+    {
+        bool &flag;
+        ~ResetFlag() { flag = false; }
+    } guard{processing_};
+
+    while (!events_.empty() && events_.top()->cancelled())
+        events_.pop();
     if (dispatch_completion())
         return true;
 
@@ -48,6 +67,8 @@ bool Simulation::process_next_event()
 
 void Simulation::reset(NetworkConditions network)
 {
+    if (processing_)
+        throw std::logic_error("Cannot reset during event processing");
     if (network.next_event() || network.pop_completed_flow())
         throw std::invalid_argument("Start with an idle network scenario");
     network.advance_to(TimePoint{}); // Reject a scenario whose clock already advanced.

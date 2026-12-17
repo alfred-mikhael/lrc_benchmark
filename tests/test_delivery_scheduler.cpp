@@ -8,7 +8,7 @@
 
 namespace
 {
-    using Clock = NetworkConditions::Clock;
+    using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
     constexpr MachineLocation a{RackId{1}, MachineId{1}};
     constexpr MachineLocation b{RackId{1}, MachineId{2}};
@@ -31,7 +31,7 @@ namespace
         return bytes;
     }
 
-    RepairRequest with_inputs(RepairRequest request, std::vector<std::shared_ptr<const uint8_t[]>> inputs,
+    RequestParameters with_inputs(RequestParameters request, std::vector<std::shared_ptr<const uint8_t[]>> inputs,
                               size_t size = 1)
     {
         request.inputs = std::move(inputs);
@@ -39,14 +39,14 @@ namespace
         return request;
     }
 
-    RepairRequest direct()
+    RequestParameters direct()
     {
-        return {RepairMode::direct, a.rack_id, {ShardId{0}}, {}, {}};
+        return {RequestMode::direct, a.rack_id, {ShardId{0}}, {}, {}};
     }
 
-    RepairRequest aggregate(std::shared_ptr<uint8_t[]> output, RepairComputation compute)
+    RequestParameters aggregate(std::shared_ptr<uint8_t[]> output, Computation compute)
     {
-        return {RepairMode::aggregated, a.rack_id, {ShardId{0}}, {output}, std::move(compute)};
+        return {RequestMode::aggregated, a.rack_id, {ShardId{0}}, {output}, std::move(compute)};
     }
 
     // Releases a blocked computation even if an assertion ends the test early.
@@ -128,13 +128,12 @@ TEST(DeliverySchedulerTest, DirectBatchPreservesRequestAndShardIdsWithoutCopying
     DeliveryScheduler scheduler;
     scheduler.start(arrivals, network());
     auto request = direct();
-    request.id = RequestId{73};
     request.shard_ids = {ShardId{9}, ShardId{4}};
-    scheduler.schedule_rack_request(with_inputs(request, {first, second}, 2), {a, b}, c);
+    const auto id = scheduler.schedule_rack_request(with_inputs(request, {first, second}, 2), {a, b}, c);
     scheduler.wait();
     const auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->id, request.id);
+    EXPECT_EQ(result->id, id);
     ASSERT_TRUE(std::holds_alternative<DirectShardResponse>(result->payload));
     const auto &data = std::get<DirectShardResponse>(result->payload).data;
     ASSERT_EQ(data.size(), 2u);
@@ -225,14 +224,13 @@ TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
     scheduler.start(arrivals, network());
     auto request = direct();
     request.outputs = {output};
-    request.id = RequestId{42};
     request.compute = [](auto inputs, auto outputs)
     { outputs[0][0] = inputs[0][0] + 1; };
-    scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c);
+    const auto id = scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c);
     scheduler.wait();
     auto result = arrivals->wait_pop();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->id, request.id);
+    EXPECT_EQ(result->id, id);
     EXPECT_TRUE(std::holds_alternative<AggregateResponse>(result->payload));
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().get(), output.get());
     EXPECT_EQ(output[0], 7);

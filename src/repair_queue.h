@@ -13,7 +13,7 @@ struct RepairJob
     std::vector<std::span<uint8_t>> outputs;
     // Own captured metadata by value. Workers invoke compute(inputs, outputs)
     // after popping, outside the queue lock, and report completion or failure.
-    RepairComputation compute;
+    Computation compute;
     // Supplied by the scheduler. The worker calls this exactly once after an
     // attempted computation, outside the queue lock: nullptr means success,
     // otherwise pass the captured computation exception. Must not throw.

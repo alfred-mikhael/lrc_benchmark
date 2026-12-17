@@ -31,8 +31,8 @@ TEST(ShardQueueTest, RejectsPushAfterRepeatedClosure)
 TEST(ShardQueueTest, WaitPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, single(1)});
-    queue.push({RequestId{7}, single(2)});
+    queue.push({OperationId{7}, single(1)});
+    queue.push({OperationId{7}, single(2)});
     queue.close();
     auto first = queue.wait_pop();
     ASSERT_TRUE(first.has_value());
@@ -46,8 +46,8 @@ TEST(ShardQueueTest, WaitPopDrainsPendingShards)
 TEST(ShardQueueTest, TryPopDrainsPendingShards)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, single(1)});
-    queue.push({RequestId{7}, single(2)});
+    queue.push({OperationId{7}, single(1)});
+    queue.push({OperationId{7}, single(2)});
     queue.close();
     auto first = queue.try_pop();
     ASSERT_TRUE(first.has_value());
@@ -68,7 +68,7 @@ TEST(ShardQueueTest, WaitPopCalledBeforePush)
         return queue.wait_pop(); });
     // Synchronizes consumer startup, not the exact entry into cv.wait().
     started.wait();
-    queue.push({RequestId{7}, single(3)});
+    queue.push({OperationId{7}, single(3)});
     auto result = consumer.get();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 3u);
@@ -78,7 +78,7 @@ TEST(ShardQueueTest, TryPopCalledBeforePush)
 {
     ShardQueue queue;
     EXPECT_FALSE(queue.try_pop().has_value());
-    queue.push({RequestId{7}, single(3)});
+    queue.push({OperationId{7}, single(3)});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 3u);
@@ -88,7 +88,7 @@ TEST(ShardQueueTest, TryPopCalledBeforePush)
 TEST(ShardQueueTest, TryPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, single(4)});
+    queue.push({OperationId{7}, single(4)});
     auto result = queue.try_pop();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 4u);
@@ -98,7 +98,7 @@ TEST(ShardQueueTest, TryPopUnlocked)
 TEST(ShardQueueTest, WaitPopUnlocked)
 {
     ShardQueue queue;
-    queue.push({RequestId{7}, single(5)});
+    queue.push({OperationId{7}, single(5)});
     auto result = queue.wait_pop();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 5u);
@@ -135,7 +135,7 @@ TEST(ShardQueueTest, PublishesCompletedBuffersAndDistinguishesReadinessFromClosu
         first[1] = 34;
         second[0] = 56;
         second[1] = 78;
-        queue.push({RequestId{8}, AggregateResponse{{first, second}, 2}});
+        queue.push({OperationId{8}, AggregateResponse{{first, second}, 2}});
         queue.push({});
         queue.close();
     });

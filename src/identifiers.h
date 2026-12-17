@@ -30,13 +30,7 @@ struct ShardId
     auto operator<=>(const ShardId &) const = default;
 };
 
-struct RequestId
-{
-    size_t id;
-    auto operator<=>(const RequestId &) const = default;
-};
-
-// Assigned by a scheduler, independently of caller-supplied RequestId values.
+// Assigned by the scheduler when accepting work.
 // Values must not be reused for another operation when that scheduler is reused.
 struct OperationId
 {

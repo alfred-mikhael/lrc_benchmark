@@ -88,12 +88,12 @@ decode_status ReplicaCode::repair(
     {
         if (ShardId{source} == target_shard || !is_shard_available(ShardId{source}))
             continue;
-        auto request = RepairRequest::direct(locate_shard(ShardId{source}).rack_id, ShardId{source});
-        request.id = RequestId{source};
-        if (!schedule_rack_request(request))
+        auto request = RequestParameters::direct(locate_shard(ShardId{source}).rack_id, ShardId{source});
+        const auto id = schedule_rack_request(request);
+        if (!id)
             continue;
         const auto received = arrivals->wait_pop();
-        if (!received || received->id != request.id)
+        if (!received || received->id != *id)
             return decode_status::failure;
         const auto *batch = std::get_if<DirectShardResponse>(&received->payload);
         if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != ShardId{source} ||

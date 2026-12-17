@@ -239,9 +239,10 @@ decode_status CauchyReedSolomonCode::repair(
     const auto encoding = [this](size_t parity, size_t data) {
         return GF256::inv((k + parity) ^ data);
     };
-    const auto make_computation = [width = w, strips = num_strips, threads = num_threads](std::vector<uint8_t> factors) -> RepairComputation {
+    const auto make_computation = [width = w, strips = num_strips, threads = num_threads](std::vector<uint8_t> factors) -> Computation {
         return [width, strips, threads, factors = std::move(factors)](auto inputs, auto outputs) {
             aggregate_rack(inputs, outputs.front(), factors, width, strips, threads);
+            return true;
         };
     };
     return repair_from_racks(k, encoding, make_computation,
