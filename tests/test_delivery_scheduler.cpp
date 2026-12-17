@@ -1,12 +1,10 @@
 #include "src/delivery_scheduler.h"
 #include "src/storage_conditions.h"
-#include <atomic>
 #include <stdexcept>
 #include <gtest/gtest.h>
 
 namespace
 {
-    using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
     constexpr MachineLocation a{RackId{1}, MachineId{1}};
     constexpr MachineLocation b{RackId{1}, MachineId{2}};
@@ -144,80 +142,85 @@ TEST_F(SchedulerDeliveryTest, EmptyResponseIsDistinctFromNoPendingWork)
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
 }
 
-TEST(DeliverySchedulerTest, AggregationWaitsForAllInputsAndTransfersOutputAfterComputation)
+TEST_F(SchedulerDeliveryTest, AggregationWaitsForAllInputsThenTransfersOutput)
 {
-    auto local = buffer(1, 12500), remote = buffer(2, 12500), output = buffer(0, 12500);
-    auto arrivals = std::make_shared<ShardQueue>();
-    Clock::time_point computed;
-    std::atomic<int> calls = 0;
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network(0.01));
-    auto request = aggregate(output, [&](auto inputs, auto outputs)
-                             {
-        ++calls;
-        EXPECT_EQ(inputs.size(), 2u);
-        EXPECT_EQ(inputs[0][0], 1);
-        EXPECT_EQ(inputs[1][0], 2);
-        std::fill(outputs[0].begin(), outputs[0].end(), inputs[0][0] + inputs[1][0]);
-        computed = Clock::now(); });
-    request.shard_ids.push_back(ShardId{1});
-    const auto before = Clock::now();
-    scheduler.schedule_rack_request(with_inputs(request, {local, remote}, 12500), {a, b}, c, a);
-    scheduler.finish_scheduling(); // Internal output submissions must remain possible.
-    auto result = arrivals->wait_pop();
-    ASSERT_TRUE(result);
-    EXPECT_GE(computed - before, 10ms);
-    EXPECT_GE(Clock::now() - computed, 10ms);
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front()[0], 3);
-    EXPECT_EQ(calls.load(), 1);
-    EXPECT_FALSE(arrivals->wait_pop());
-    scheduler.wait();
-}
-
-TEST(DeliverySchedulerTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
-{
-    auto input = buffer(5), first = buffer(), second = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
+    scheduler.start(network(), storage);
     int calls = 0;
-    auto request = aggregate(first, [&](auto inputs, auto outputs)
-                             {
-        ++calls;
-        EXPECT_EQ(inputs.size(), 2u);
-        outputs[0][0] = inputs[0][0];
-        outputs[1][0] = inputs[1][0] + 1; });
-    request.outputs.push_back(second);
-    request.shard_ids.push_back(ShardId{1});
-    scheduler.schedule_rack_request(with_inputs(request, {input, input}), {a, a}, a, a);
-    scheduler.wait();
-    auto result = arrivals->wait_pop();
+    auto request = RequestParameters::aggregated(a.rack_id, {{0}, {1}}, 12500,
+        [&](auto inputs, auto outputs) {
+            ++calls;
+            EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 100us);
+            EXPECT_EQ(inputs[0][0], 1);
+            EXPECT_EQ(inputs[1][0], 2);
+            std::ranges::fill(outputs[0], inputs[0][0] + inputs[1][0]);
+            return true;
+        });
+    request.inputs = {buffer(1, 12500), buffer(2, 12500)};
+    request.sources = {a, b};
+    request.aggregation = a;
+    request.reconstruction = c;
+    scheduler.request(std::move(request));
+    const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
-    ASSERT_EQ(std::get<AggregateResponse>(result->payload).data.size(), 2u);
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data[0][0], 5);
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data[1][0], 6);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 205us);
+    const auto &response = std::get<RepairResponse>(*result);
+    const auto &batch = std::get<AggregateResponse>(response.payload);
+    ASSERT_EQ(batch.data.size(), 1u);
+    ASSERT_EQ(batch.shard_size, 12500u);
+    EXPECT_EQ(batch.data.front()[batch.shard_size - 1], 3);
     EXPECT_EQ(calls, 1);
-    EXPECT_FALSE(arrivals->wait_pop());
+    EXPECT_FALSE(scheduler.network_wait());
 }
 
-TEST(DeliverySchedulerTest, DirectOutputPreparationRunsAfterInputArrival)
+TEST_F(SchedulerDeliveryTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
 {
-    auto input = buffer(6), output = buffer();
-    auto arrivals = std::make_shared<ShardQueue>();
-    DeliveryScheduler scheduler;
-    scheduler.start(arrivals, network());
-    auto request = direct();
-    request.outputs = {output};
-    request.compute = [](auto inputs, auto outputs)
-    { outputs[0][0] = inputs[0][0] + 1; };
-    const auto id = scheduler.schedule_rack_request(with_inputs(request, {input}), {a}, c);
-    scheduler.wait();
-    auto result = arrivals->wait_pop();
+    scheduler.start(network(), storage);
+    int calls = 0;
+    auto request = RequestParameters::aggregated(a.rack_id, {{0}, {1}}, 1,
+        [&](auto inputs, auto outputs) {
+            ++calls;
+            outputs[0][0] = inputs[0][0];
+            outputs[1][0] = inputs[1][0] + 1;
+            return true;
+        });
+    request.outputs.push_back(buffer());
+    request.inputs = {buffer(5), buffer(5)};
+    request.sources = {a, a};
+    request.aggregation = a;
+    request.reconstruction = a;
+    scheduler.request(std::move(request));
+    auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
-    EXPECT_EQ(result->id, id);
-    EXPECT_TRUE(std::holds_alternative<AggregateResponse>(result->payload));
-    EXPECT_EQ(std::get<AggregateResponse>(result->payload).data.front().get(), output.get());
+    const auto &batch = std::get<AggregateResponse>(std::get<RepairResponse>(*result).payload);
+    ASSERT_EQ(batch.data.size(), 2u);
+    EXPECT_EQ(batch.data[0][0], 5);
+    EXPECT_EQ(batch.data[1][0], 6);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us);
+    EXPECT_FALSE(scheduler.network_wait());
+}
+
+TEST_F(SchedulerDeliveryTest, DirectOutputPreparationRunsAfterInputArrival)
+{
+    scheduler.start(network(), storage);
+    auto output = buffer();
+    auto request = with_inputs(direct(), {buffer(6)});
+    request.sources = {a};
+    request.reconstruction = c;
+    request.outputs = {output};
+    request.compute = [&](auto inputs, auto outputs) {
+        EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8ns);
+        outputs[0][0] = inputs[0][0] + 1;
+        return true;
+    };
+    const auto id = scheduler.request(std::move(request));
+    auto result = scheduler.network_wait();
+    ASSERT_TRUE(result);
+    const auto &response = std::get<RepairResponse>(*result);
+    EXPECT_EQ(response.id, id);
+    EXPECT_EQ(std::get<AggregateResponse>(response.payload).data.front().get(), output.get());
     EXPECT_EQ(output[0], 7);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us + 8ns);
 }
 
 TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
