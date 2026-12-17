@@ -8,7 +8,7 @@
 #include <utility>
 #include "src/codes/erasure_code.h"
 #include "src/codes/utils.h"
-#include "src/shard_queue.h"
+#include "src/repair_response.h"
 #include "src/algebra/matrix.h"
 #include "src/algebra/bitwise.h"
 

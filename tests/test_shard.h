@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/shard_queue.h"
+#include "src/repair_response.h"
 #include <algorithm>
 
 // Give array and vector fixtures the same ownership guarantees as delivered shards.

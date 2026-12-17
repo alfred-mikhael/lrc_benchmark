@@ -1,8 +1,10 @@
 #pragma once
-#include "blocking_queue.h"
 #include "repair_request.h"
+#include <memory>
 #include <span>
+#include <utility>
 #include <variant>
+#include <vector>
 
 struct shard
 {
@@ -48,7 +50,3 @@ inline RepairResponse make_repair_response(OperationId id, const RequestParamete
     }
     return {id, std::move(response)};
 }
-
-// One response per completed request. An empty direct response signals readiness
-// for a healthy direct read; it is distinct from queue closure (nullopt).
-using ShardQueue = BlockingQueue<RepairResponse>;

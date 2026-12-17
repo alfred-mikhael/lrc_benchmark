@@ -94,27 +94,6 @@ inline std::optional<RepairResponse> receive_repair(DeliveryScheduler &scheduler
     return std::nullopt;
 }
 
-// Receive exactly n responses in arrival order, without validating IDs or payloads.
-// Empty payloads count. Zero returns an empty vector immediately. Pending entries
-// in a closed queue are still consumed; return nullopt if fewer than n remain.
-// On early closure, responses already consumed are not restored. If the queue
-// stays open without enough arrivals, this blocks. Extra responses remain queued.
-// Reserve metadata storage before consuming anything; allocation errors propagate.
-// Returned responses retain shared buffers. Bare spans still need an external owner.
-inline std::optional<std::vector<RepairResponse>> receive_n(ShardQueue &arrivals, size_t n)
-{
-    std::vector<RepairResponse> responses;
-    responses.reserve(n);
-    for (size_t i = 0; i < n; ++i)
-    {
-        auto response = arrivals.wait_pop();
-        if (!response)
-            return std::nullopt;
-        responses.push_back(std::move(*response));
-    }
-    return responses;
-}
-
 // Return IDs absent from [0, shard_count), in ascending order. Present IDs may
 // be unordered or repeated. An ID outside that range throws invalid_argument.
 inline std::vector<ShardId> get_missing_ids(std::span<const ShardId> present, size_t shard_count)

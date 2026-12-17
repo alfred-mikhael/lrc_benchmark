@@ -6,7 +6,7 @@
 #include <functional>
 #include <span>
 #include <vector>
-#include "src/shard_queue.h"
+#include "src/repair_response.h"
 
 struct RepairContext;
 
