@@ -1,5 +1,6 @@
 #include "src/logging.h"
 #include "replica_code.h"
+#include "src/codes/utils.h"
 #include <algorithm>
 #include <cassert>
 
@@ -73,38 +74,37 @@ decode_status ReplicaCode::decode(
     return decode_status::success;
 }
 
-decode_status ReplicaCode::repair(
-    ShardId target_shard,
-    std::shared_ptr<ShardQueue> arrivals,
-    std::span<std::byte> output,
-    RackRequestScheduler schedule_rack_request,
-    ShardLocator locate_shard,
-    std::function<bool(ShardId)> is_shard_available) const
+decode_status ReplicaCode::repair(ShardId target_shard, const RepairContext &context) const
 {
-    EC_LOG("DEBUG", "event=repair_begin code=ReplicaCode target=" << target_shard.id << " bytes=" << output.size());
-    if (target_shard.id >= num_replicas)
+    if (target_shard.id >= num_replicas || !context.output)
         return decode_status::failure;
     for (size_t source = 0; source < num_replicas; ++source)
     {
-        if (ShardId{source} == target_shard || !is_shard_available(ShardId{source}))
+        const ShardId helper{source};
+        if (helper == target_shard)
             continue;
-        auto request = RequestParameters::direct(locate_shard(ShardId{source}).rack_id, ShardId{source});
-        const auto id = schedule_rack_request(request);
+        const auto id = context.submit(RequestParameters::direct(context.locate(helper).rack_id, helper));
         if (!id)
             continue;
-        const auto received = arrivals->wait_pop();
-        if (!received || received->id != *id)
+
+        auto response = receive_repair(context.scheduler);
+        if (!response || response->id != *id)
             return decode_status::failure;
-        const auto *batch = std::get_if<DirectShardResponse>(&received->payload);
-        if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != ShardId{source} ||
-            !batch->data.front().data() ||
-            batch->data.front().shard_size != batch->shard_size || batch->shard_size != output.size())
+        const auto *batch = std::get_if<DirectShardResponse>(&response->payload);
+        if (!batch || batch->data.size() != 1 || batch->data.front().shard_id != helper ||
+            batch->shard_size != context.shard_size)
             return decode_status::failure;
-        EC_LOG("DEBUG", "event=consume_replica queue=" << arrivals.get() << " shard=" << source
-            << " buffer=" << static_cast<const void *>(batch->data.front().data())
-            << " bytes=" << batch->shard_size);
-        std::ranges::copy(batch->data.front().view(), output.begin());
-        return decode_status::success;
+
+        auto reconstruct = [this, target_shard, replica = batch->data.front(),
+                            output = context.output, bytes = context.shard_size](auto, auto) {
+            const std::span<const shard> input(&replica, 1);
+            const std::span<const shard> empty;
+            const bool is_data = replica.shard_id.id == 0;
+            return decode(target_shard, is_data ? input : empty, is_data ? empty : input,
+                          {output.get(), bytes}) == decode_status::success;
+        };
+        return run_computation(context.scheduler, std::move(reconstruct))
+            ? decode_status::success : decode_status::failure;
     }
     return decode_status::failure;
 }

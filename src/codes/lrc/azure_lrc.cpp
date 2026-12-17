@@ -221,17 +221,9 @@ decode_status AzureLRC::decode(
     return decode_status::success;
 }
 
-decode_status AzureLRC::repair(
-    ShardId target_shard,
-    std::shared_ptr<ShardQueue> arrivals,
-    std::span<std::byte> output,
-    RackRequestScheduler schedule_rack_request,
-    ShardLocator locate_shard,
-    std::function<bool(ShardId)> is_shard_available) const
+decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &context) const
 {
-    EC_LOG("DEBUG", "event=repair_begin code=AzureLRC target=" << target_shard.id
-        << " bytes=" << output.size() << " queue=" << arrivals.get());
-    if (target_shard.id >= num_data_shards() || !arrivals || output.empty())
+    if (target_shard.id >= num_data_shards() || !context.output || !context.shard_size)
     {
         EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id << " reason=invalid_arguments");
         return decode_status::failure;
@@ -241,7 +233,7 @@ decode_status AzureLRC::repair(
     {
         if (ShardId{id} == target_shard)
             continue;
-        const bool healthy = is_shard_available(ShardId{id});
+        const bool healthy = context.available(ShardId{id});
         EC_LOG("DEBUG", "event=helper_checked code=AzureLRC target=" << target_shard.id
             << " shard=" << id << " available=" << healthy);
         if (!healthy)
@@ -264,52 +256,31 @@ decode_status AzureLRC::repair(
     std::map<OperationId, ShardId> pending;
     for (auto helper : available)
     {
-        auto request = RequestParameters::direct(locate_shard(helper).rack_id, helper);
-        const auto id = schedule_rack_request(request);
-        if (!id || !pending.emplace(*id, helper).second)
+        const auto id = context.submit(RequestParameters::direct(context.locate(helper).rack_id, helper));
+        if (!id)
             return decode_status::failure;
-        EC_LOG("DEBUG", "event=repair_request code=AzureLRC target=" << target_shard.id
-            << " request=" << id->id << " shard=" << helper.id << " rack=" << request.rack_id.id);
+        pending.emplace(*id, helper);
     }
-    std::vector<shard> received_data, received_parity;
-    const auto responses = receive_n(*arrivals, available.size());
-    if (!responses)
+
+    std::vector<shard> data, parity;
+    while (!pending.empty())
     {
-        EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id << " reason=queue_closed_early");
-        return decode_status::failure;
+        auto response = receive_repair(context.scheduler);
+        if (!response)
+            return decode_status::failure;
+        auto expected = pending.extract(response->id);
+        const auto *batch = std::get_if<DirectShardResponse>(&response->payload);
+        if (expected.empty() || !batch || batch->data.size() != 1 ||
+            batch->shard_size != context.shard_size || batch->data.front().shard_id != expected.mapped())
+            return decode_status::failure;
+        auto &destination = expected.mapped().id < num_data_shards() ? data : parity;
+        destination.push_back(batch->data.front());
     }
-    for (const auto &response : *responses)
-    {
-        auto expected = pending.find(response.id);
-        if (expected == pending.end())
-        {
-            EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
-                << " reason=unknown_or_duplicate_request request=" << response.id.id);
-            return decode_status::failure;
-        }
-        const auto *batch = std::get_if<DirectShardResponse>(&response.payload);
-        if (!batch || batch->data.size() != 1 || !batch->data.front().data() ||
-            batch->data.front().shard_size != batch->shard_size || batch->shard_size != output.size())
-        {
-            EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
-                << " reason=invalid_payload request=" << response.id.id);
-            return decode_status::failure;
-        }
-        const auto &helper = batch->data.front();
-        if (helper.shard_id != expected->second)
-        {
-            EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
-                << " reason=invalid_helper request=" << response.id.id << " shard=" << helper.shard_id.id
-                << " bytes=" << helper.shard_size);
-            return decode_status::failure;
-        }
-        EC_LOG("DEBUG", "event=consume_shard code=AzureLRC target=" << target_shard.id
-            << " request=" << response.id.id << " shard=" << helper.shard_id.id << " bytes=" << helper.shard_size);
-        pending.erase(expected);
-        (helper.shard_id.id < num_data_shards() ? received_data : received_parity).push_back(helper);
-    }
-    const auto status = decode(target_shard, received_data, received_parity, output);
-    EC_LOG("DEBUG", "event=repair_end code=AzureLRC target=" << target_shard.id
-        << " success=" << (status == decode_status::success));
-    return status;
+
+    auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
+                        output = context.output, bytes = context.shard_size](auto, auto) {
+        return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
+    };
+    return run_computation(context.scheduler, std::move(reconstruct))
+        ? decode_status::success : decode_status::failure;
 }
