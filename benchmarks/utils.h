@@ -60,6 +60,7 @@
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include "src/codes/lrc/azure_lrc.h"
+#include "src/shard_placement.h"
 #include "src/storage_conditions.h"
 #include "src/network_conditions/network_conditions.h"
 #include "src/network_conditions/background_load.h"
@@ -370,8 +371,7 @@ namespace benchmark
             racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true, disk.mean, disk.variance()});
         }
         StorageConditions conditions(std::move(racks), {}, availability_seed, disk_seed);
-        for (size_t id = 0; id < machines; ++id)
-            conditions.add_shard({0, id}, {id / nodes_per_rack, id % nodes_per_rack});
+        place_extent(conditions, ExtentId{0}, machines, RoundRobinPlacement{});
         return conditions;
     }
 

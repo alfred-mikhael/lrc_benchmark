@@ -8,22 +8,12 @@
 class ReedSolomonCode : public ErasureCode
 {
 private:
-    // number of data points
-    uint8_t k;
-    // number of parity points
-    uint8_t r;
     MatrixGF256 enc;
 
     void init_enc_matrix();
 
 public:
     ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads);
-
-    [[nodiscard]] size_t num_data_shards() const noexcept override;
-
-    [[nodiscard]] size_t num_local_shards() const noexcept override;
-
-    [[nodiscard]] size_t num_global_shards() const noexcept override;
 
     layout_info get_layout_info() const noexcept override;
 

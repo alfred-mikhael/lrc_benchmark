@@ -61,7 +61,7 @@ namespace
 }
 
 AzureLRC::AzureLRC(uint16_t num_threads)
-    : enc(num_local_shards() + num_global_shards(), num_data_shards())
+    : LRC(12, 2, 2), enc(num_parity_shards(), num_data_shards())
 {
     this->num_threads = num_threads;
     // Local parities cover the two groups of six data shards.
@@ -78,24 +78,9 @@ AzureLRC::AzureLRC(uint16_t num_threads)
             enc(num_local_shards() + parity, data) = global_coefficients[parity][data];
 }
 
-size_t AzureLRC::num_data_shards() const noexcept
-{
-    return 12;
-}
-
-size_t AzureLRC::num_local_shards() const noexcept
-{
-    return 2;
-}
-
-size_t AzureLRC::num_global_shards() const noexcept
-{
-    return 2;
-}
-
 layout_info AzureLRC::get_layout_info() const noexcept
 {
-    return {.num_parity_shards = num_local_shards() + num_global_shards(),
+    return {.num_parity_shards = num_parity_shards(),
             .num_data_shards = num_data_shards(),
             .pad_to = 1};
 }
@@ -229,7 +214,7 @@ decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &contex
         return decode_status::failure;
     }
     std::vector<ShardId> available_data, available_parity, available;
-    for (size_t id = 0; id < num_data_shards() + num_local_shards() + num_global_shards(); ++id)
+    for (size_t id = 0; id < num_data_shards() + num_parity_shards(); ++id)
     {
         if (ShardId{id} == target_shard)
             continue;

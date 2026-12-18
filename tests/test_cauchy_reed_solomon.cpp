@@ -73,8 +73,10 @@ namespace
         for (size_t p = 0; p < r; ++p)
             EXPECT_EQ(buffers[k + p], reference_parity(p));
         EXPECT_EQ(code.num_data_shards(), k);
-        EXPECT_EQ(code.num_global_shards(), r);
-        EXPECT_EQ(code.num_local_shards(), 0);
+        EXPECT_EQ(code.num_parity_shards(), r);
+        ASSERT_EQ(code.get_parity_shards().size(), r);
+        for (size_t i = 0; i < r; ++i)
+            EXPECT_EQ(code.get_parity_shards()[i], ShardId{k + i});
         EXPECT_EQ(code.get_layout_info().pad_to, w * strips);
     }
 

@@ -8,9 +8,6 @@ private:
 
 public:
     ReplicaCode(uint16_t num_threads, size_t num_replicas);
-    [[nodiscard]] size_t num_data_shards() const noexcept override;
-    [[nodiscard]] size_t num_local_shards() const noexcept override;
-    [[nodiscard]] size_t num_global_shards() const noexcept override;
     layout_info get_layout_info() const noexcept override;
     void encode(
         std::vector<std::span<std::byte const>> const &data_shards,

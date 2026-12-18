@@ -20,9 +20,7 @@ public:
     mutable std::vector<std::shared_ptr<uint8_t[]>> buffers;
     std::function<decode_status(const RepairContext &)> on_repair;
 
-    size_t num_data_shards() const noexcept override { return 1; }
-    size_t num_local_shards() const noexcept override { return 3; }
-    size_t num_global_shards() const noexcept override { return 0; }
+    ControlledCode() : ErasureCode(1, 3) {}
     layout_info get_layout_info() const noexcept override { return {3, 1, 1}; }
     void encode(const std::vector<std::span<const std::byte>> &data,
                 const std::vector<std::span<std::byte>> &parity) const override
@@ -423,7 +421,7 @@ protected:
             placement->add_rack({true, {rack}, {}});
             scenario.add_rack({rack}, {0.1, 0.1});
         }
-        const size_t total = code->num_data_shards() + code->num_global_shards();
+        const size_t total = code->num_data_shards() + code->num_parity_shards();
         for (size_t id = 0; id < total; ++id)
         {
             const MachineLocation location{{id % racks}, {id / racks}};

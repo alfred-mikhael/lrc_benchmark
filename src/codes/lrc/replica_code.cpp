@@ -3,31 +3,19 @@
 #include "src/codes/utils.h"
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 ReplicaCode::ReplicaCode(uint16_t num_threads, size_t num_replicas)
+    : ErasureCode(1, num_replicas ? num_replicas - 1
+                                  : throw std::invalid_argument("At least one replica is required"))
 {
     this->num_threads = num_threads;
     this->num_replicas = num_replicas;
 }
 
-size_t ReplicaCode::num_data_shards() const noexcept
-{
-    return 1;
-}
-
-size_t ReplicaCode::num_local_shards() const noexcept
-{
-    return 0;
-}
-
-size_t ReplicaCode::num_global_shards() const noexcept
-{
-    return num_replicas - 1;
-}
-
 layout_info ReplicaCode::get_layout_info() const noexcept
 {
-    return layout_info{.num_parity_shards = num_global_shards(), .num_data_shards = 1, .pad_to = 1};
+    return layout_info{.num_parity_shards = num_parity_shards(), .num_data_shards = 1, .pad_to = 1};
 }
 
 void ReplicaCode::encode(

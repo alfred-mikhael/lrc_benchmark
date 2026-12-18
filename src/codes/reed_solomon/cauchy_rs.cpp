@@ -108,7 +108,7 @@ namespace
 
 CauchyReedSolomonCode::CauchyReedSolomonCode(
     uint8_t k, uint8_t r, uint8_t w, uint8_t num_strips, uint16_t num_threads)
-    : k(k), r(r), w(w), num_strips(num_strips), enc(size_t{r} * w, size_t{k})
+    : ErasureCode(k, r), w(w), num_strips(num_strips), enc(size_t{r} * w, size_t{k})
 {
     assert(num_strips > 0);
     assert(num_threads > 0);
@@ -121,6 +121,8 @@ CauchyReedSolomonCode::CauchyReedSolomonCode(
 
 void CauchyReedSolomonCode::init_enc_matrix()
 {
+    const auto k = num_data_shards();
+    const auto r = num_parity_shards();
     for (uint8_t i = 0; i < r; i++)
     {
         for (uint8_t j = 0; j < k; j++)
@@ -131,16 +133,10 @@ void CauchyReedSolomonCode::init_enc_matrix()
     }
 }
 
-size_t CauchyReedSolomonCode::num_data_shards() const noexcept { return k; }
-
-size_t CauchyReedSolomonCode::num_local_shards() const noexcept { return 0; }
-
-size_t CauchyReedSolomonCode::num_global_shards() const noexcept { return r; }
-
 layout_info CauchyReedSolomonCode::get_layout_info() const noexcept
 {
     // Each strip contains w equally sized byte packets.
-    return {r, k, size_t{w} * num_strips};
+    return {num_parity_shards(), num_data_shards(), size_t{w} * num_strips};
 }
 
 // encoding happens for each strip independently
@@ -150,6 +146,8 @@ void CauchyReedSolomonCode::encode(
     std::vector<std::span<std::byte const>> const &data_shards,
     std::vector<std::span<std::byte>> const &parity_shards) const
 {
+    const auto k = num_data_shards();
+    const auto r = num_parity_shards();
     assert(data_shards.size() == k && parity_shards.size() == r);
     assert(data_shards[0].size() % (size_t{w} * num_strips) == 0);
     const size_t shard_size = data_shards[0].size();
@@ -160,7 +158,7 @@ void CauchyReedSolomonCode::encode(
     {
         const size_t strip_start = s * strip_size;
         std::vector<span<const uint8_t>> inputs;
-        inputs.reserve(size_t{k} * w);
+        inputs.reserve(k * w);
         for (const auto source : data_shards)
             for (size_t col = 0; col < w; ++col)
                 inputs.push_back(to_uint8_span(source).subspan(strip_start + col * packet_size, packet_size));
@@ -197,6 +195,7 @@ decode_status CauchyReedSolomonCode::decode(
         return decode_status::failure;
     if (output.empty())
         return decode_status::success;
+    const auto k = num_data_shards();
     // Prefer available data, then select only the parity equations needed.
     received_parity = received_parity.first(k - received_data.size());
     std::vector<ShardId> helpers;
@@ -209,7 +208,7 @@ decode_status CauchyReedSolomonCode::decode(
             helpers.push_back(source.shard_id);
             inputs.push_back(to_uint8_span(source.view()));
         }
-    const auto encoding = [this](size_t parity, size_t data) {
+    const auto encoding = [k](size_t parity, size_t data) {
         return GF256::inv((k + parity) ^ data);
     };
     const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, encoding);
@@ -220,8 +219,9 @@ decode_status CauchyReedSolomonCode::decode(
 decode_status CauchyReedSolomonCode::repair(ShardId target_shard, const RepairContext &context) const
 {
     EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << context.shard_size);
-    auto requests = select_repair_requests(target_shard, size_t{k} + r,
-        size_t{k} + CRS_REDUNDANCY, context);
+    const auto k = num_data_shards();
+    auto requests = select_repair_requests(target_shard, k + num_parity_shards(),
+        k + CRS_REDUNDANCY, context);
     if (validate_repair_inputs(target_shard, context.shard_size, get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
     if (!context.shard_size)
@@ -241,7 +241,7 @@ decode_status CauchyReedSolomonCode::repair(ShardId target_shard, const RepairCo
             ? decode_status::success : decode_status::failure;
     }
 
-    const auto encoding = [this](size_t parity, size_t data) {
+    const auto encoding = [k](size_t parity, size_t data) {
         return GF256::inv((k + parity) ^ data);
     };
     const auto make_computation = [width = w, strips = num_strips, threads = num_threads](std::vector<uint8_t> factors) -> Computation {

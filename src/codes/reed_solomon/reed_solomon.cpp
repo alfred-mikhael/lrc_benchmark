@@ -12,6 +12,8 @@ using std::span;
 
 void ReedSolomonCode::init_enc_matrix()
 {
+    const auto k = num_data_shards();
+    const auto r = num_parity_shards();
     for (uint8_t i = 0; i < r; i++)
     {
         for (uint8_t j = 0; j < k; j++)
@@ -22,7 +24,7 @@ void ReedSolomonCode::init_enc_matrix()
 }
 
 ReedSolomonCode::ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads)
-    : k(k), r(r), enc(r, k)
+    : ErasureCode(k, r), enc(r, k)
 {
     assert(k > 0);
     assert(size_t{k} + r <= 256);
@@ -30,21 +32,16 @@ ReedSolomonCode::ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads)
     init_enc_matrix();
 }
 
-size_t ReedSolomonCode::num_data_shards() const noexcept { return k; }
-
-size_t ReedSolomonCode::num_local_shards() const noexcept { return 0; }
-
-size_t ReedSolomonCode::num_global_shards() const noexcept { return r; }
-
 layout_info ReedSolomonCode::get_layout_info() const noexcept
 {
-    return {r, k, sizeof(uint8_t)};
+    return {num_parity_shards(), num_data_shards(), sizeof(uint8_t)};
 }
 
 void ReedSolomonCode::encode(
     std::vector<span<std::byte const>> const &data_shards,
     std::vector<span<std::byte>> const &parity_shards) const
 {
+    const auto r = num_parity_shards();
     std::vector<span<const uint8_t>> inputs;
     inputs.reserve(data_shards.size());
     for (const auto source : data_shards)
@@ -56,8 +53,9 @@ void ReedSolomonCode::encode(
 decode_status ReedSolomonCode::repair(ShardId target_shard, const RepairContext &context) const
 {
     EC_LOG("DEBUG", "event=repair_begin code=ReedSolomonCode target=" << target_shard.id << " bytes=" << context.shard_size);
-    auto requests = select_repair_requests(target_shard, size_t{k} + r,
-        size_t{k} + CRS_REDUNDANCY, context);
+    const auto k = num_data_shards();
+    auto requests = select_repair_requests(target_shard, k + num_parity_shards(),
+        k + CRS_REDUNDANCY, context);
     if (validate_repair_inputs(target_shard, context.shard_size, get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
     if (!context.shard_size)
@@ -102,6 +100,7 @@ decode_status ReedSolomonCode::decode(
     if (validate_decode_inputs(target_shard, received_data, received_parity,
                                output.size(), get_layout_info()) == decode_status::failure)
         return decode_status::failure;
+    const auto k = num_data_shards();
     // Prefer available data, then select only the parity equations needed.
     received_parity = received_parity.first(k - received_data.size());
     std::vector<ShardId> helpers;

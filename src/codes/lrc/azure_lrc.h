@@ -1,20 +1,17 @@
 #pragma once
-#include "src/codes/erasure_code.h"
+#include "lrc.h"
 #include "src/algebra/matrix.h"
 
 /**
  * The (12, 2, 2) LRC introduced in "Erasure Coding in Windows Azure Storage".
  */
-class AzureLRC : public ErasureCode
+class AzureLRC : public LRC
 {
 private:
     MatrixGF256 enc;
 
 public:
     AzureLRC(uint16_t num_threads);
-    [[nodiscard]] size_t num_data_shards() const noexcept override;
-    [[nodiscard]] size_t num_local_shards() const noexcept override;
-    [[nodiscard]] size_t num_global_shards() const noexcept override;
     layout_info get_layout_info() const noexcept override;
     void encode(
         std::vector<std::span<std::byte const>> const &data_shards,

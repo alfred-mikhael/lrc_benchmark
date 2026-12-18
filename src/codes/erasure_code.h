@@ -30,17 +30,37 @@ typedef struct layout_info
  */
 class ErasureCode
 {
+    size_t data_count;
+    std::vector<ShardId> shard_ids;
+
 protected:
     uint16_t num_threads;
+
+    ErasureCode(size_t data, size_t parity) : data_count(data), shard_ids(data + parity)
+    {
+        for (size_t i = 0; i < shard_ids.size(); ++i)
+            shard_ids[i] = ShardId{i};
+    }
 
 public:
     virtual ~ErasureCode() = default;
 
-    [[nodiscard]] virtual size_t num_data_shards() const noexcept = 0;
-    [[nodiscard]] virtual size_t num_local_shards() const noexcept = 0;
-    [[nodiscard]] virtual size_t num_global_shards() const noexcept = 0;
+    [[nodiscard]] virtual size_t num_data_shards() const noexcept { return data_count; }
+    [[nodiscard]] virtual size_t num_parity_shards() const noexcept { return shard_ids.size() - data_count; }
 
-    // Counts agree with the shard-count getters; total parity is local + global.
+    // IDs are in encoding order, with data first and parity immediately after.
+    // Both views borrow storage from this code until assignment or destruction.
+    [[nodiscard]] virtual std::span<const ShardId> get_data_shards() const noexcept
+    {
+        return std::span(shard_ids).first(data_count);
+    }
+
+    [[nodiscard]] virtual std::span<const ShardId> get_parity_shards() const noexcept
+    {
+        return std::span(shard_ids).subspan(data_count);
+    }
+
+    // Counts agree with the shard-count getters.
     virtual layout_info get_layout_info() const noexcept = 0;
 
     // Requires the code's data/parity shard counts, equally sized shard buffers,
@@ -50,7 +70,7 @@ public:
     virtual void encode(std::vector<std::span<std::byte const>> const &data_shards, std::vector<std::span<std::byte>> const &parity_shards) const = 0;
 
     // Reconstruct from available helpers without requesting or waiting for data.
-    // IDs use the layout's data-first numbering (local and global parity follow).
+    // IDs use the layout's data-first numbering followed by parity.
     // Helpers must be distinct, exclude the target, and have output-sized buffers.
     // Output must be zero initialized and must not overlap helper storage.
     // Implementations select sufficient helpers; extra helpers are allowed.

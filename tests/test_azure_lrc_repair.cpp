@@ -6,6 +6,20 @@
 
 namespace
 {
+TEST(AzureLayoutTest, LocalAndGlobalIdsPartitionParity)
+{
+    AzureLRC azure(1);
+    const LRC &lrc = azure;
+    const ErasureCode &code = lrc;
+    EXPECT_EQ(code.num_parity_shards(), 4u);
+    EXPECT_EQ(lrc.num_local_shards(), 2u);
+    EXPECT_EQ(lrc.num_global_shards(), 2u);
+    const std::array<ShardId, 4> parity{{{12}, {13}, {14}, {15}}};
+    EXPECT_TRUE(std::ranges::equal(code.get_parity_shards(), parity));
+    EXPECT_TRUE(std::ranges::equal(lrc.get_local_shards(), std::span(parity).first(2)));
+    EXPECT_TRUE(std::ranges::equal(lrc.get_global_shards(), std::span(parity).last(2)));
+}
+
 class AzureRepairTest : public ::testing::Test
 {
 protected:

@@ -111,20 +111,22 @@ TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
     EXPECT_EQ(output.str(), "Decode: n=4, mean=2.5 ms, median=2.5 ms, variance=1.25 ms^2, p90=3.7 ms, p99=3.97 ms\n");
 }
 
-TEST(BenchmarkTopologyTest, GroupsNodesIntoRacksIncludingPartialLastRack)
+TEST(BenchmarkTopologyTest, PlacesShardsRoundRobinAcrossRacksIncludingPartialLastRack)
 {
     auto conditions = benchmark::make_conditions(7, 3);
+    const std::array<MachineLocation, 7> expected{{
+        {0, 0}, {1, 0}, {2, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}}};
     for (size_t id = 0; id < 7; ++id)
     {
         const auto location = conditions.get_shard_location({0, id});
-        EXPECT_EQ(location, (MachineLocation{id / 3, id % 3}));
+        EXPECT_EQ(location, expected[id]);
         EXPECT_TRUE(conditions.get_machine_status(location));
     }
     conditions.change_rack_status(RackId{1}, false);
     conditions.change_machine_status({0, 1}, false);
     for (size_t id = 0; id < 7; ++id)
         EXPECT_EQ(conditions.get_machine_status(conditions.get_shard_location({0, id})),
-                  id != 1 && (id < 3 || id >= 6));
+                  id == 0 || id == 2 || id == 5);
     conditions.change_rack_status(RackId{1}, true);
     EXPECT_TRUE(conditions.get_machine_status({1, 1}));
     EXPECT_FALSE(conditions.get_machine_status({0, 1}));
