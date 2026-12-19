@@ -23,7 +23,7 @@ void DiskReadEvent::execute(Simulation &simulation)
     if (!op)
         return;
     const auto &request = op->request;
-    const auto destination = request.aggregation.value_or(*request.reconstruction);
+    const auto destination = op->input_destination();
     try
     {
         auto flow = simulation.initiate_transfer(request.sources.at(helper_index_), destination,

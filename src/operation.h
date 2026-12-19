@@ -10,6 +10,12 @@
 #include <variant>
 #include <vector>
 
+struct OperationOutcome;
+// Successful requests carry a response. Failed or cancelled requests carry their
+// outcome instead. An optional<RepairReception> with no value means no ready work
+// (try) or no pending work (wait), never successful completion of an operation.
+using RepairReception = std::variant<RepairResponse, OperationOutcome>;
+
 // The scheduler owns active repairs and computations. Transfer handlers
 // retain the operation until delivery or cancellation. Queued events borrow it.
 struct Operation
@@ -32,6 +38,13 @@ struct Operation
               std::optional<sim_time::Duration> fixed_duration, CompletionCallback on_complete);
 
     Phase phase() const noexcept { return phase_; }
+    // Standalone computations have no transfer destination.
+    MachineLocation input_destination() const;
+
+    // Called on completion. Standalone computations have an outcome only.
+    OperationOutcome make_outcome(sim_time::TimePoint now, std::exception_ptr error) const;
+    std::optional<RepairReception> make_reception(const OperationOutcome &outcome) const;
+
     void input_received();
     void track_transfer(FlowId flow) { transfers_.push_back(flow); }
     const auto &transfers() const noexcept { return transfers_; }
@@ -52,6 +65,7 @@ private:
     CompletionCallback on_complete_;
     Phase phase_ = Phase::waiting_for_inputs;
 
+    void validate_request() const;
     Phase ready_phase() const noexcept;
     void finish(Phase terminal, std::exception_ptr error = {});
     void transition(Phase expected, Phase next);
@@ -65,8 +79,3 @@ struct OperationOutcome
     std::optional<sim_time::TimePoint> completed_at;
     std::exception_ptr error;
 };
-
-// Successful requests carry a response. Failed or cancelled requests carry their
-// outcome instead. An optional<RepairReception> with no value means no ready work
-// (try) or no pending work (wait), never successful completion of an operation.
-using RepairReception = std::variant<RepairResponse, OperationOutcome>;

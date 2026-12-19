@@ -1,50 +1,8 @@
 #include "delivery_scheduler.h"
 #include "storage_conditions.h"
-#include <algorithm>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <utility>
-
-namespace
-{
-    void validate_request(const RequestParameters &request)
-    {
-        const auto &sources = request.sources;
-        const auto &aggregation = request.aggregation;
-        const auto input_count = request.inputs.size();
-        auto invalid = [](const auto &buffer) { return !buffer || buffer.use_count() == 0; };
-        if (std::ranges::any_of(request.inputs, invalid) || std::ranges::any_of(request.outputs, invalid))
-            throw std::invalid_argument("Buffers require shared storage");
-        if (!request.outputs.empty() && !request.shard_size)
-            throw std::invalid_argument("Output buffers must be nonempty");
-        if (request.mode == RequestMode::computation)
-        {
-            if (!request.compute || !sources.empty() || !request.shard_ids.empty() ||
-                aggregation || request.reconstruction)
-                throw std::invalid_argument("Standalone computation requires a callback and local inputs");
-            return;
-        }
-        if (!request.reconstruction)
-            throw std::invalid_argument("A repair needs a reconstruction machine");
-        if (sources.size() != input_count || input_count != request.shard_ids.size())
-            throw std::invalid_argument("Sources, inputs and shard IDs must have equal lengths");
-        if (request.mode != RequestMode::direct && request.mode != RequestMode::aggregated)
-            throw std::invalid_argument("Unknown repair mode");
-        if ((request.mode == RequestMode::aggregated) != aggregation.has_value())
-            throw std::invalid_argument("Only aggregated requests require an aggregation machine");
-        if (aggregation && (aggregation->rack_id != request.rack_id || !request.compute || request.outputs.empty()))
-            throw std::invalid_argument("Aggregation requires a rack-local helper, computation and outputs");
-        if (!request.compute && !request.outputs.empty())
-            throw std::invalid_argument("Output preparation requires a computation");
-        std::set<ShardId> distinct(request.shard_ids.begin(), request.shard_ids.end());
-        if (distinct.size() != input_count)
-            throw std::invalid_argument("Helpers must have distinct shard IDs");
-        for (auto source : sources)
-            if (source.rack_id != request.rack_id)
-                throw std::invalid_argument("Helper source is outside the request rack");
-    }
-}
 
 DeliveryScheduler::DeliveryScheduler(std::optional<sim_time::Duration> computation_duration)
     : computation_duration_(computation_duration)
@@ -67,26 +25,25 @@ OperationId DeliveryScheduler::request(RequestParameters request)
 {
     if (!storage_)
         throw std::logic_error("Start a session before submitting requests");
-    validate_request(request);
-    if (request.shard_size && request.outputs.size() > std::numeric_limits<size_t>::max() / request.shard_size)
-        throw std::overflow_error("Output byte count overflow");
     if (next_operation_id_ == std::numeric_limits<size_t>::max())
         throw std::overflow_error("Operation IDs exhausted");
+
+    const OperationId id{next_operation_id_};
+    auto operation = std::make_shared<Operation>(id, std::move(request), computation_duration_,
+        [this](const Operation &op, std::exception_ptr error) { complete(op, error); });
 
     // Resolve every deadline before publishing any part of the request.
     const auto accepted = now();
     std::vector<sim_time::TimePoint> deadlines;
-    deadlines.reserve(request.sources.size());
-    for (auto source : request.sources)
+    deadlines.reserve(operation->request.sources.size());
+    for (auto source : operation->request.sources)
     {
-        const auto delay = storage_->get_disk_read_delay(source, request.shard_size);
+        const auto delay = storage_->get_disk_read_delay(source, operation->request.shard_size);
         deadlines.push_back(sim_time::after_microseconds(accepted, delay.count()));
     }
 
-    const OperationId id{next_operation_id_++};
-    auto operation = std::make_shared<Operation>(id, std::move(request), computation_duration_,
-        [this](const Operation &op, std::exception_ptr error) { complete(op, error); });
     operations_.emplace(id, operation);
+    ++next_operation_id_;
     dispatch_ready(simulation_, operation);
     for (size_t i = 0; i < deadlines.size(); ++i)
         simulation_.schedule_event<DiskReadEvent>(deadlines[i], operation, i);
@@ -95,18 +52,13 @@ OperationId DeliveryScheduler::request(RequestParameters request)
 
 void DeliveryScheduler::complete(const Operation &operation, std::exception_ptr error)
 {
-    const OperationOutcome outcome{operation.id, operation.phase(), now(), error};
+    const auto outcome = operation.make_outcome(now(), error);
     outcomes_.emplace(operation.id, outcome);
     if (operation.phase() != Operation::Phase::succeeded)
         for (auto flow : operation.transfers())
             simulation_.cancel_transfer(flow);
-    if (operation.request.mode != RequestMode::computation)
-    {
-        if (operation.phase() == Operation::Phase::succeeded)
-            ready_.emplace_back(make_repair_response(operation.id, operation.request));
-        else
-            ready_.emplace_back(outcome);
-    }
+    if (auto reception = operation.make_reception(outcome))
+        ready_.push_back(std::move(*reception));
     operations_.erase(operation.id);
 }
 
