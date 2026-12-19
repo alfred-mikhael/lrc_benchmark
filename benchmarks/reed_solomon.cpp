@@ -82,7 +82,8 @@ namespace
         const auto &code = *implementation;
         const size_t data_count = code.num_data_shards();
         const auto buffers = make_shards(code, options.extent_size, options.data_seed);
-        auto conditions = make_conditions(buffers.size(), options.nodes_per_rack, options.availability_seed);
+        const auto layout = make_topology(buffers.size(), options.nodes_per_rack);
+        auto conditions = make_conditions(layout, options.availability_seed);
         std::mt19937_64 target_generator(options.target_seed);
         Measurements measurements(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)

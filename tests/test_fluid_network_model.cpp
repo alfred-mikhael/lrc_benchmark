@@ -22,10 +22,9 @@ sim_time::TimePoint at(std::chrono::nanoseconds elapsed)
 Network network(LinkCapacity rack_one = {}, LinkCapacity rack_two = {},
                 LinkCapacity machines = {})
 {
-    Network result;
-    result.add_rack(a.rack_id, rack_one);
-    result.add_rack(c.rack_id, rack_two);
-    for (auto location : {a, b, c, d}) result.add_machine(location, machines);
+    static const ClusterTopology layout{a, b, c, d};
+    Network result(layout, rack_one, machines);
+    result.set_rack_capacity(c.rack_id, rack_two);
     return result;
 }
 }
@@ -123,12 +122,10 @@ TEST(FluidNetworkModelTest, MachineAndRackDirectionsAreIndependent)
 
 TEST(FluidNetworkModelTest, RedistributesCapacityWhenOneFlowIsLimitedElsewhere)
 {
-    Network net;
-    net.add_rack(a.rack_id);
-    net.add_machine(a);
-    net.add_machine(b, {1, 0.25});
     const MachineLocation fast_receiver{a.rack_id, MachineId{3}};
-    net.add_machine(fast_receiver);
+    const ClusterTopology layout{a, b, fast_receiver};
+    Network net(layout);
+    net.set_machine_capacity(b, {1, 0.25});
     // The slow receiver takes 0.25 kb/us; the other flow gets the remaining 0.75.
     const auto slow = net.initiate_transfer(a, b, 3125);
     const auto fast = net.initiate_transfer(a, fast_receiver, 9375);
@@ -139,11 +136,8 @@ TEST(FluidNetworkModelTest, RedistributesCapacityWhenOneFlowIsLimitedElsewhere)
 
 TEST(FluidNetworkModelTest, ResolvesOverlappingSenderAndReceiverBottlenecks)
 {
-    Network net;
-    net.add_rack(a.rack_id, {10, 10});
-    net.add_rack(c.rack_id, {10, 10});
-    for (auto location : {a, b, d}) net.add_machine(location);
-    net.add_machine(c, {1, 0.25});
+    auto net = network({10, 10}, {10, 10});
+    net.set_machine_capacity(c, {1, 0.25});
     // x <= .25, x+y <= 1, y+z <= 1: max-min rates are .25, .5, .5.
     const auto x = net.initiate_transfer(a, c, 3125);
     const auto y = net.initiate_transfer(a, d, 6250);
@@ -253,11 +247,12 @@ TEST(FluidNetworkModelTest, BackgroundResamplingUsesOriginalCapacities)
 
 TEST(FluidNetworkModelTest, BackgroundSamplesEachDirectionAndAppliesThePathBottleneck)
 {
-    Network net;
-    net.add_rack(a.rack_id, {1, 10});
-    net.add_rack(c.rack_id, {10, 1});
-    net.add_machine(a, {1, 10});
-    net.add_machine(c, {10, 1});
+    const ClusterTopology layout{a, c};
+    Network net(layout);
+    net.set_rack_capacity(a.rack_id, {1, 10});
+    net.set_rack_capacity(c.rack_id, {10, 1});
+    net.set_machine_capacity(a, {1, 10});
+    net.set_machine_capacity(c, {10, 1});
     BackgroundLoad sampled(0.1, 0.8, 17);
     auto replay = sampled;
     const auto reservations = replay.sample_loads({{1, 10}, {10, 1}, {1, 10}, {10, 1}});
@@ -276,10 +271,8 @@ TEST(FluidNetworkModelTest, BackgroundSamplesEachDirectionAndAppliesThePathBottl
 TEST(FluidNetworkModelTest, BackgroundAssignmentDoesNotDependOnRegistrationOrder)
 {
     auto first = network();
-    Network second;
-    second.add_rack(c.rack_id);
-    second.add_rack(a.rack_id);
-    for (auto location : {d, c, b, a}) second.add_machine(location);
+    const ClusterTopology reversed{d, c, b, a};
+    Network second(reversed);
     BackgroundLoad first_load(0, 0.9, 123);
     BackgroundLoad second_load(0, 0.9, 123);
     first.sample_background_load(first_load);
@@ -303,24 +296,22 @@ TEST(FluidNetworkModelTest, BackgroundAssignmentDoesNotDependOnRegistrationOrder
 
 TEST(FluidNetworkModelTest, RejectsInvalidConfigurationAndEndpoints)
 {
-    Network net;
+    const ClusterTopology layout{a};
+    Network net(layout);
     const auto infinity = std::numeric_limits<double>::infinity();
     const auto nan = std::numeric_limits<double>::quiet_NaN();
     for (double invalid : {0.0, -1.0, infinity, nan})
     {
-        EXPECT_THROW(net.add_rack(a.rack_id, {invalid, 1}), std::invalid_argument);
-        EXPECT_THROW(net.add_rack(a.rack_id, {1, invalid}), std::invalid_argument);
+        EXPECT_THROW(net.set_rack_capacity(a.rack_id, {invalid, 1}), std::invalid_argument);
+        EXPECT_THROW(net.set_rack_capacity(a.rack_id, {1, invalid}), std::invalid_argument);
     }
-    EXPECT_THROW(net.add_machine(a), std::invalid_argument);
-    net.add_rack(a.rack_id);
-    EXPECT_THROW(net.add_rack(a.rack_id), std::invalid_argument);
-    EXPECT_THROW(net.add_machine(a, {0, 1}), std::invalid_argument);
-    net.add_machine(a);
-    EXPECT_THROW(net.add_machine(a), std::invalid_argument);
+    EXPECT_THROW(net.set_machine_capacity(b), std::out_of_range);
+    EXPECT_THROW(net.set_rack_capacity(c.rack_id), std::out_of_range);
+    EXPECT_THROW(net.set_machine_capacity(a, {0, 1}), std::invalid_argument);
     EXPECT_THROW(net.initiate_transfer(a, b, 1), std::invalid_argument);
     EXPECT_THROW(net.initiate_transfer(b, a, 0), std::invalid_argument);
     EXPECT_THROW(net.initiate_transfer(b, b, 0), std::invalid_argument);
-    net.add_machine(b); // Failed transfers do not lock configuration.
+    net.set_machine_capacity(a); // Failed transfers do not lock configuration.
 }
 
 TEST(FluidNetworkModelTest, ConfigurationLocksAtFirstSampleOrTransfer)
@@ -331,8 +322,8 @@ TEST(FluidNetworkModelTest, ConfigurationLocksAtFirstSampleOrTransfer)
         BackgroundLoad load;
         if (sample_first) net.sample_background_load(load);
         else net.initiate_transfer(a, a, 0);
-        EXPECT_THROW(net.add_rack(RackId{3}), std::logic_error);
-        EXPECT_THROW(net.add_machine({RackId{1}, MachineId{3}}), std::logic_error);
+        EXPECT_THROW(net.set_rack_capacity(RackId{3}), std::logic_error);
+        EXPECT_THROW(net.set_machine_capacity({RackId{1}, MachineId{3}}), std::logic_error);
     }
 }
 

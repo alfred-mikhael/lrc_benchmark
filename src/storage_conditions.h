@@ -1,5 +1,5 @@
 #pragma once
-#include "identifiers.h"
+#include "cluster_topology.h"
 #include <map>
 #include <cstddef>
 #include <cmath>
@@ -64,12 +64,12 @@ inline sim_time::Microseconds get_disk_read_delay(
 struct rack_info
 {
     bool alive;
-    RackId rack_id;
     std::map<MachineId, machine_info> nodes;
 };
 
 class StorageConditions
 {
+    const ClusterTopology &topology_;
     std::map<RackId, rack_info> cluster_info;
     std::mt19937_64 availability_generator;
     mutable std::mt19937_64 disk_read_generator;
@@ -82,39 +82,38 @@ class StorageConditions
     }
 
 public:
-    StorageConditions(
-        std::vector<rack_info> racks,
-        std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash> locations,
-        std::uint64_t availability_seed = 42,
-        std::uint64_t disk_read_seed = 47)
-        : availability_generator(availability_seed),
-          disk_read_generator(disk_read_seed),
-          shard_locations(std::move(locations))
+    using Locations = std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash>;
+
+    // The layout must outlive these conditions and all copies. All racks
+    // start online. Use set_machine_info for per-machine overrides.
+    explicit StorageConditions(const ClusterTopology &topology, Locations locations = {},
+                               std::uint64_t availability_seed = 42,
+                               std::uint64_t disk_read_seed = 47,
+                               machine_info defaults = {true})
+        : topology_(topology), availability_generator(availability_seed),
+          disk_read_generator(disk_read_seed), shard_locations(std::move(locations))
     {
-        for (auto &rack : racks)
-            add_rack(std::move(rack));
+        validate_disk_read_profile(defaults);
+        for (const auto &[id, nodes] : topology_.racks())
+        {
+            auto &rack = cluster_info[id];
+            rack.alive = true;
+            for (auto node : nodes)
+                rack.nodes.emplace(node, defaults);
+        }
         for (const auto &[shard, location] : shard_locations)
             get_machine_info(location);
     }
 
-    // IDs are explicit and stable. All mutations must not overlap reads/repairs.
-    RackId add_rack(rack_info rack)
-    {
-        for (const auto &[id, machine] : rack.nodes)
-            validate_disk_read_profile(machine);
-        const auto id = rack.rack_id;
-        if (!cluster_info.emplace(id, std::move(rack)).second)
-            throw std::invalid_argument("Rack ID already exists");
-        return id;
-    }
+    StorageConditions(const ClusterTopology &&, Locations = {}, std::uint64_t = 42,
+                      std::uint64_t = 47, machine_info = {true}) = delete;
 
-    MachineLocation add_machine(MachineLocation location, const machine_info &machine)
+    const ClusterTopology &topology() const noexcept { return topology_; }
+
+    void set_machine_info(MachineLocation location, const machine_info &machine)
     {
         validate_disk_read_profile(machine);
-        auto &nodes = cluster_info.at(location.rack_id).nodes;
-        if (!nodes.emplace(location.machine_id, machine).second)
-            throw std::invalid_argument("Machine ID already exists in rack");
-        return location;
+        cluster_info.at(location.rack_id).nodes.at(location.machine_id) = machine;
     }
 
     // Adds or updates a shard location. Requires an existing rack and node.
@@ -183,7 +182,7 @@ public:
         const auto &machine = get_machine_info(location);
         return get_rack_status(location.rack_id) && machine.alive;
     }
-    // Read-only views for network configuration and reconstruction selection.
+    // Read-only views of storage state and shard placement.
     // Availability remains queried through get_machine_status (rack masking).
     // Do not retain iterators across mutations or access concurrently with them.
     const std::map<RackId, rack_info> &get_racks() const { return cluster_info; }

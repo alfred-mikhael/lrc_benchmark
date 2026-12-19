@@ -5,14 +5,14 @@
 
 namespace
 {
-std::vector<rack_info> topology()
+ClusterTopology topology(std::initializer_list<size_t> ids = {7, 42, 99})
 {
-    std::vector<rack_info> racks;
-    for (size_t id : {7u, 42u, 99u})
+    ClusterTopology racks;
+    for (auto id : ids)
     {
-        rack_info rack{true, id, {}};
-        for (size_t node = 0; node < 16; ++node) rack.nodes.emplace(MachineId{node}, machine_info{node % 2 == 0});
-        racks.push_back(std::move(rack));
+        racks.add_rack({id});
+        for (size_t node = 0; node < 16; ++node)
+            racks.add_machine({id, node});
     }
     return racks;
 }
@@ -20,7 +20,8 @@ std::vector<rack_info> topology()
 
 TEST(StorageAvailabilityTest, ProbabilityEndpointsAndNodesInsideOfflineRacks)
 {
-    StorageConditions conditions(topology(), {{{0, 0}, {42, 3}}});
+    const auto layout = topology();
+    StorageConditions conditions(layout, {{{0, 0}, {42, 3}}});
     for (double node_p : {0.0, 1.0})
         for (double rack_p : {0.0, 1.0})
         {
@@ -36,7 +37,8 @@ TEST(StorageAvailabilityTest, ProbabilityEndpointsAndNodesInsideOfflineRacks)
             }
             EXPECT_EQ(conditions.get_shard_location({0, 0}), (MachineLocation{42, 3}));
         }
-    StorageConditions empty({}, {});
+    const ClusterTopology no_racks;
+    StorageConditions empty(no_racks);
     EXPECT_NO_THROW(empty.advance_availability(1, 1));
 }
 
@@ -44,8 +46,8 @@ TEST(StorageAvailabilityTest, SeedAndIdOrderReproduceBothLevels)
 {
     auto racks = topology();
     StorageConditions defaults(racks, {});
-    std::reverse(racks.begin(), racks.end());
-    StorageConditions same_seed(racks, {}, 42);
+    const auto reversed = topology({99, 42, 7});
+    StorageConditions same_seed(reversed, {}, 42);
     StorageConditions other_seed(racks, {}, 123);
     bool differs = false, saw_up = false, saw_down = false, saw_mixed_nodes = false;
     for (size_t step = 0; step < 30; ++step)
@@ -79,8 +81,10 @@ TEST(StorageAvailabilityTest, SeedAndIdOrderReproduceBothLevels)
 
 TEST(StorageAvailabilityTest, InvalidProbabilityDoesNotChangeStateOrRandomSequence)
 {
-    StorageConditions conditions(topology(), {}, 123);
-    StorageConditions reference(topology(), {}, 123);
+    const auto layout = topology();
+    StorageConditions conditions(layout, {}, 123);
+    conditions.change_machine_status({7, 1}, false);
+    StorageConditions reference = conditions;
     for (double p : {-0.1, 1.1, std::numeric_limits<double>::infinity(),
                      std::numeric_limits<double>::quiet_NaN()})
     {

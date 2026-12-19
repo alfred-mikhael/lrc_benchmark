@@ -49,9 +49,10 @@ namespace
     void run_benchmark(const ErasureCode &code, const Options &options)
     {
         Recoverable storage(options.extent_size, options.extent_size);
-        auto conditions = make_conditions(machine_count(code), options.nodes_per_rack, options.availability_seed,
+        const auto layout = make_topology(machine_count(code), options.nodes_per_rack);
+        auto conditions = make_conditions(layout, options.availability_seed,
                                           options.disk, options.disk_seed);
-        const auto topology = make_network(conditions, options);
+        const auto baseline_network = make_network(layout, options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
         UniformMachineSelection selection(options.selection_seed);
         DeliveryScheduler scheduler;
@@ -61,7 +62,7 @@ namespace
             // Healthy reads during verification setup must not consume trial disk samples.
             auto setup = conditions;
             for (size_t id = 0; id < code.num_data_shards(); ++id)
-                originals.push_back(storage.read_shard({0}, {id}, code, setup, scheduler, topology, selection));
+                originals.push_back(storage.read_shard({0}, {id}, code, setup, scheduler, baseline_network, selection));
         }
 
         std::mt19937_64 target_generator(options.target_seed);
@@ -70,7 +71,7 @@ namespace
         {
             const auto target = choose_offline_target(conditions, code.num_data_shards(), options.node_failure,
                 target_generator, wall_clock.time_steps, options.rack_failure);
-            auto scenario = topology;
+            auto scenario = baseline_network;
             scenario.sample_background_load(background);
             measure_repair(storage, code, conditions, scheduler, std::move(scenario), selection,
                            target, originals[target.id], wall_clock, simulated);

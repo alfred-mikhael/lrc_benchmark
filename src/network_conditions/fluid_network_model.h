@@ -1,6 +1,6 @@
 #pragma once
 #include "common.h"
-#include "src/identifiers.h"
+#include "src/cluster_topology.h"
 #include "src/time.h"
 #include <deque>
 #include <map>
@@ -16,11 +16,17 @@ class FluidNetworkModel
 {
 public:
 
-    FluidNetworkModel() = default;
+    // The default model has no endpoints. Borrowed layouts must outlive all copies.
+    FluidNetworkModel();
+    explicit FluidNetworkModel(const ClusterTopology &topology, LinkCapacity rack = {},
+                               LinkCapacity machine = {});
+    FluidNetworkModel(const ClusterTopology &&, LinkCapacity = {}, LinkCapacity = {}) = delete;
+    const ClusterTopology &topology() const noexcept { return topology_; }
+
     // Configuration is fixed after the first sample or transfer. Rack outgoing
     // means toward the fabric; machine outgoing means toward its ToR.
-    void add_rack(RackId rack_id, LinkCapacity link = {});
-    void add_machine(MachineLocation location, LinkCapacity link = {});
+    void set_rack_capacity(RackId rack_id, LinkCapacity link = {});
+    void set_machine_capacity(MachineLocation location, LinkCapacity link = {});
 
     // Uses current simulated time (initially sim_time::TimePoint{}). Validate even local
     // and zero-byte transfers; these complete immediately through the same API.
@@ -76,6 +82,7 @@ private:
     void progress_flows(long double elapsed_us);
     void complete_next_flows(long double delay_us);
 
+    const ClusterTopology &topology_;
     std::map<RackId, Link> racks_;
     std::map<MachineLocation, Link> machines_;
     std::vector<Flow> flows_;

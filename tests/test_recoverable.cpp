@@ -65,9 +65,8 @@ class RecoverableTest : public ::testing::Test
 protected:
     ControlledCode code;
     Recoverable data{13, 8};
-    StorageConditions conditions{
-        {{true, {7}, {{{0}, {true}}, {{1}, {true}}, {{2}, {true}}}},
-         {true, {8}, {{{0}, {true}}}}}, {}};
+    const ClusterTopology layout{{7, 0}, {7, 1}, {7, 2}, {8, 0}, {8, 9}};
+    StorageConditions conditions{layout};
     RecordingSelection selection;
     DeliveryScheduler scheduler{5us};
 
@@ -84,13 +83,9 @@ protected:
     }
     FluidNetworkModel network(double rack_speed = 1, double helper_speed = 1)
     {
-        FluidNetworkModel result;
-        result.add_rack({7}, {rack_speed, rack_speed});
-        result.add_rack({8});
-        result.add_machine({{7}, {0}});
-        result.add_machine({{7}, {1}});
-        result.add_machine({{7}, {2}}, {helper_speed, helper_speed});
-        result.add_machine({{8}, {0}});
+        FluidNetworkModel result(layout);
+        result.set_rack_capacity({7}, {rack_speed, rack_speed});
+        result.set_machine_capacity({7, 2}, {helper_speed, helper_speed});
         return result;
     }
     std::span<const std::byte> read(FluidNetworkModel scenario = {})
@@ -129,7 +124,8 @@ TEST_F(RecoverableTest, HealthyReadsUseLocalTransfersWithoutSelection)
 
 TEST_F(RecoverableTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
 {
-    StorageConditions disks{{{true, {7}, {{{0}, {true, 0.001L}}}}}, {}};
+    StorageConditions disks(layout);
+    disks.set_machine_info({7, 0}, {true, 0.001L});
     for (size_t id = 0; id < 4; ++id)
         disks.add_shard({{0}, {id}}, {{7}, {0}});
     for (size_t id : {0u, 1u})
@@ -143,7 +139,6 @@ TEST_F(RecoverableTest, ReconstructionCandidatesAreDistinctHealthyExtentHolders)
 {
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.move_shard({{0}, {2}}, {{7}, {1}});
-    conditions.add_machine({{8}, {9}}, {true});
     EXPECT_EQ(data.find_reconstruction_node({0}, {0}, conditions, selection), (MachineLocation{{7}, {1}}));
     ASSERT_EQ(selection.calls.size(), 1u);
     EXPECT_EQ(selection.calls.front(), (std::vector<MachineLocation>{{{7}, {1}}, {{8}, {0}}}));
@@ -158,7 +153,7 @@ TEST_F(RecoverableTest, ValidatesIndicesAndCompletePlacementBeforeSelection)
 {
     EXPECT_THROW(data.find_reconstruction_node({2}, {0}, conditions, selection), std::out_of_range);
     EXPECT_THROW(data.find_reconstruction_node({0}, {4}, conditions, selection), std::out_of_range);
-    StorageConditions incomplete{{{true, {7}, {{{0}, {true}}}}}, {}};
+    StorageConditions incomplete(layout);
     incomplete.add_shard({{0}, {0}}, {{7}, {0}});
     EXPECT_THROW(data.read_shard({0}, {0}, code, incomplete, scheduler, network(), selection), std::out_of_range);
     EXPECT_TRUE(selection.calls.empty());
@@ -239,9 +234,8 @@ TEST_F(RecoverableTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreR
         if (!context.submit(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
         return receive(context);
     };
-    FluidNetworkModel local;
-    local.add_rack({7});
-    local.add_machine({{7}, {1}}); // Accidental remote routing fails.
+    static const ClusterTopology single{{7, 1}};
+    FluidNetworkModel local(single); // Accidental remote routing fails.
     expect_contents(read(local));
     ASSERT_EQ(selection.calls.size(), 2u);
     EXPECT_EQ(selection.calls.back(), (std::vector<MachineLocation>{{{7}, {1}}}));
@@ -397,9 +391,9 @@ class RealCodeRecoveryTest : public ::testing::TestWithParam<int>
 protected:
     std::unique_ptr<ErasureCode> code;
     std::unique_ptr<Recoverable> storage;
+    ClusterTopology layout;
     std::unique_ptr<StorageConditions> placement;
-    FluidNetworkModel scenario;
-    DeliveryScheduler scheduler;
+    std::optional<DeliveryScheduler> scheduler;
     UniformMachineSelection selection{123};
     std::vector<std::vector<std::byte>> originals;
 
@@ -413,22 +407,18 @@ protected:
         for (size_t i = 0; i < extent_size; ++i) storage->write(std::byte((i * 13 + 71) % 256), i);
         storage->set_layout(code->get_layout_info());
         storage->encode(*code);
-        placement = std::make_unique<StorageConditions>(std::vector<rack_info>{},
-            std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash>{});
-        scenario = FluidNetworkModel{};
-        for (size_t rack = 0; rack < racks; ++rack)
-        {
-            placement->add_rack({true, {rack}, {}});
-            scenario.add_rack({rack}, {0.1, 0.1});
-        }
         const size_t total = code->num_data_shards() + code->num_parity_shards();
+        scheduler.reset();
+        placement.reset();
+        layout = {};
+        for (size_t rack = 0; rack < racks; ++rack)
+            layout.add_rack({rack});
         for (size_t id = 0; id < total; ++id)
-        {
-            const MachineLocation location{{id % racks}, {id / racks}};
-            placement->add_machine(location, {true});
-            placement->add_shard({{0}, {id}}, location);
-            scenario.add_machine(location, {0.1, 0.1});
-        }
+            layout.add_machine({id % racks, id / racks});
+        placement = std::make_unique<StorageConditions>(layout);
+        scheduler.emplace();
+        for (size_t id = 0; id < total; ++id)
+            placement->add_shard({0, id}, {id % racks, id / racks});
         originals.clear();
         for (size_t id = 0; id < total; ++id)
         {
@@ -439,7 +429,8 @@ protected:
 
     std::span<const std::byte> read(size_t id)
     {
-        return storage->read_shard({0}, {id}, *code, *placement, scheduler, scenario, selection);
+        FluidNetworkModel scenario(layout, {0.1, 0.1}, {0.1, 0.1});
+        return storage->read_shard({0}, {id}, *code, *placement, *scheduler, std::move(scenario), selection);
     }
 
     void expect_repaired(size_t target)

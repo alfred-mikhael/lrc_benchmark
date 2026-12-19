@@ -94,20 +94,19 @@ namespace
 {
 constexpr MachineLocation a{{0}, {0}}, b{{0}, {1}}, c{{0}, {2}};
 
+const ClusterTopology layout{a, b, c};
+
 FluidNetworkModel network()
 {
-    FluidNetworkModel net;
-    net.add_rack(a.rack_id);
-    for (auto machine : {a, b, c})
-        net.add_machine(machine);
-    return net;
+    return FluidNetworkModel(layout);
 }
 
 StorageConditions disks(double first = 0, double second = 0)
 {
-    rack_info rack{true, a.rack_id, {{a.machine_id, {true, first}},
-                                    {b.machine_id, {true, second}}, {c.machine_id, {true}}}};
-    return StorageConditions({rack}, {});
+    StorageConditions storage(layout);
+    storage.set_machine_info(a, {true, first});
+    storage.set_machine_info(b, {true, second});
+    return storage;
 }
 
 RequestParameters placed(RequestParameters request, std::vector<MachineLocation> sources,
@@ -244,11 +243,9 @@ TEST(DeliveryOperationTest, SubtickDiskDelayRoundsUpAndOverflowRejectsSubmission
 TEST(DeliveryOperationTest, FailedInputCannotPublishAgainWhenOtherTransfersFinish)
 {
     auto storage = disks();
+    const ClusterTopology partial{a, c};
     DeliveryScheduler scheduler;
-    FluidNetworkModel net;
-    net.add_rack(a.rack_id);
-    net.add_machine(a);
-    net.add_machine(c);
+    FluidNetworkModel net(partial);
     scheduler.start(std::move(net), storage);
     auto request = direct(1);
     request.shard_ids.push_back({2});

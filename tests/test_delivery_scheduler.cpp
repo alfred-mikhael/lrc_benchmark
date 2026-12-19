@@ -12,14 +12,11 @@ namespace
     constexpr MachineLocation b{RackId{1}, MachineId{2}};
     constexpr MachineLocation c{RackId{2}, MachineId{1}};
 
+    const ClusterTopology layout{a, b, c};
+
     FluidNetworkModel network(double speed = 1)
     {
-        FluidNetworkModel net;
-        net.add_rack(a.rack_id, {speed, speed});
-        net.add_rack(c.rack_id, {speed, speed});
-        for (auto machine : {a, b, c})
-            net.add_machine(machine, {speed, speed});
-        return net;
+        return FluidNetworkModel(layout, {speed, speed}, {speed, speed});
     }
 
     auto buffer(uint8_t value = 0, size_t size = 1)
@@ -47,9 +44,7 @@ namespace
 class SchedulerDeliveryTest : public ::testing::Test
 {
 protected:
-    StorageConditions storage{
-        {{true, a.rack_id, {{a.machine_id, {true}}, {b.machine_id, {true}}}},
-         {true, c.rack_id, {{c.machine_id, {true}}}}}, {}};
+    StorageConditions storage{layout};
     DeliveryScheduler scheduler{5us};
 };
 
@@ -222,9 +217,8 @@ TEST_F(SchedulerDeliveryTest, DirectOutputPreparationRunsAfterInputArrival)
 
 TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 {
-    StorageConditions disks{
-        {{true, a.rack_id, {{a.machine_id, {true}}, {b.machine_id, {true, 0.25L}}}},
-         {true, c.rack_id, {{c.machine_id, {true}}}}}, {}};
+    StorageConditions disks(layout);
+    disks.set_machine_info(b, {true, 0.25L});
     scheduler.start(network(), disks);
     auto request = with_inputs(direct(), {buffer(1, 1000)}, 1000);
     request.sources = {a};
@@ -287,9 +281,8 @@ TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSess
 
 TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 {
-    FluidNetworkModel incomplete;
-    incomplete.add_rack(a.rack_id);
-    incomplete.add_machine(a);
+    static const ClusterTopology partial{a};
+    FluidNetworkModel incomplete(partial);
     scheduler.start(std::move(incomplete), storage);
     auto request = with_inputs(direct(), {buffer()});
     request.sources = {a};
@@ -371,7 +364,7 @@ TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 TEST(DeliverySchedulerLifetimeTest, DestructionReleasesPendingComputationWithoutExecutingIt)
 {
     std::weak_ptr<int> observed;
-    StorageConditions storage{{}, {}};
+    StorageConditions storage{layout};
     {
         DeliveryScheduler scheduler;
         scheduler.start({}, storage);

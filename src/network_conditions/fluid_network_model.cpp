@@ -9,6 +9,12 @@
 
 namespace
 {
+    const ClusterTopology &empty_topology()
+    {
+        static const ClusterTopology empty;
+        return empty;
+    }
+
     constexpr long double relative_tolerance = 64 * std::numeric_limits<long double>::epsilon();
 
     long double bytes_per_microsecond(long double capacity)
@@ -34,26 +40,38 @@ FluidNetworkModel::Link FluidNetworkModel::add_link(LinkCapacity capacity)
     return {capacity, capacity};
 }
 
-void FluidNetworkModel::add_rack(RackId rack_id, LinkCapacity link)
+FluidNetworkModel::FluidNetworkModel() : FluidNetworkModel(empty_topology()) {}
+
+FluidNetworkModel::FluidNetworkModel(const ClusterTopology &topology, LinkCapacity rack,
+                                     LinkCapacity machine)
+    : topology_(topology)
 {
-    require_configuration_open();
-    if (racks_.contains(rack_id))
-        throw std::invalid_argument("Duplicate rack");
-    racks_.emplace(rack_id, add_link(link));
-    EC_LOG("DEBUG", "event=rack_added network=" << this << " rack=" << rack_id.id
-        << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
+    const auto rack_link = add_link(rack);
+    const auto machine_link = add_link(machine);
+    for (const auto &[id, nodes] : topology_.racks())
+    {
+        racks_.emplace(id, rack_link);
+        EC_LOG("DEBUG", "event=rack_added network=" << this << " rack=" << id.id
+            << " outgoing_kb_us=" << rack.outgoing_capacity << " incoming_kb_us=" << rack.incoming_capacity);
+        for (auto node : nodes)
+        {
+            machines_.emplace(MachineLocation{id, node}, machine_link);
+            EC_LOG("DEBUG", "event=machine_added network=" << this << " machine=" << id.id << ':' << node.id
+                << " outgoing_kb_us=" << machine.outgoing_capacity << " incoming_kb_us=" << machine.incoming_capacity);
+        }
+    }
 }
 
-void FluidNetworkModel::add_machine(MachineLocation location, LinkCapacity link)
+void FluidNetworkModel::set_rack_capacity(RackId rack_id, LinkCapacity link)
 {
     require_configuration_open();
-    if (!racks_.contains(location.rack_id))
-        throw std::invalid_argument("Unknown rack");
-    if (machines_.contains(location))
-        throw std::invalid_argument("Duplicate machine");
-    machines_.emplace(location, add_link(link));
-    EC_LOG("DEBUG", "event=machine_added network=" << this << " machine=" << location.rack_id.id << ':' << location.machine_id.id
-        << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
+    racks_.at(rack_id) = add_link(link);
+}
+
+void FluidNetworkModel::set_machine_capacity(MachineLocation location, LinkCapacity link)
+{
+    require_configuration_open();
+    machines_.at(location) = add_link(link);
 }
 
 std::vector<FluidNetworkModel::LinkDirection> FluidNetworkModel::route(MachineLocation src, MachineLocation dest)

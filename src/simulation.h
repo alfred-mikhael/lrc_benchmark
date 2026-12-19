@@ -7,6 +7,7 @@
 #include <map>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <utility>
@@ -60,7 +61,7 @@ private:
     using EventPtr = std::shared_ptr<Event>;
     bool processing_ = false;
     bool dispatch_completion();
-    FluidNetworkModel network_;
+    std::optional<FluidNetworkModel> network_{std::in_place};
     std::map<FlowId, CompletionCallback> handlers_;
     std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
     TimePoint now_{};

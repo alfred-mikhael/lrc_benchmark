@@ -111,9 +111,29 @@ TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
     EXPECT_EQ(output.str(), "Decode: n=4, mean=2.5 ms, median=2.5 ms, variance=1.25 ms^2, p90=3.7 ms, p99=3.97 ms\n");
 }
 
+TEST(BenchmarkTopologyTest, ModelsAndCopiesBorrowTheSameLayout)
+{
+    static_assert(!std::is_constructible_v<StorageConditions, ClusterTopology &&>);
+    static_assert(!std::is_constructible_v<FluidNetworkModel, ClusterTopology &&>);
+    const ClusterTopology layout{{7, 9}, {42, 9}};
+    StorageConditions storage(layout);
+    FluidNetworkModel network(layout);
+    auto other_storage = storage;
+    auto other_network = network;
+    EXPECT_EQ(&storage.topology(), &layout);
+    EXPECT_EQ(&network.topology(), &layout);
+    EXPECT_EQ(&other_storage.topology(), &layout);
+    EXPECT_EQ(&other_network.topology(), &layout);
+    other_storage.change_machine_status({7, 9}, false);
+    EXPECT_TRUE(storage.get_machine_status({7, 9}));
+    other_network.initiate_transfer({7, 9}, {42, 9}, 1000);
+    EXPECT_FALSE(network.next_event());
+}
+
 TEST(BenchmarkTopologyTest, PlacesShardsRoundRobinAcrossRacksIncludingPartialLastRack)
 {
-    auto conditions = benchmark::make_conditions(7, 3);
+    const auto layout = benchmark::make_topology(7, 3);
+    auto conditions = benchmark::make_conditions(layout);
     const std::array<MachineLocation, 7> expected{{
         {0, 0}, {1, 0}, {2, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}}};
     for (size_t id = 0; id < 7; ++id)
@@ -136,8 +156,9 @@ TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
 {
     for (bool rack_failures : {false, true})
     {
-        auto first = benchmark::make_conditions(7, 2);
-        auto second = benchmark::make_conditions(7, 2);
+        const auto layout = benchmark::make_topology(7, 2);
+        auto first = benchmark::make_conditions(layout);
+        auto second = benchmark::make_conditions(layout);
         std::mt19937_64 generator(123), reference(123);
         size_t steps = 0, reference_steps = 0;
         for (size_t trial = 0; trial < 20; ++trial)
@@ -207,8 +228,8 @@ TEST(BenchmarkTopologyTest, ConfiguresNetworkSeparatelyAndCopiesSampledScenarios
 {
     auto options = parse_arguments({"--machine-speed", "2", "--rack-speed", "1",
         "--background-min", "0.5", "--background-max", "0.5"});
-    auto storage = benchmark::make_conditions(2, 1);
-    auto baseline = benchmark::make_network(storage, options);
+    const auto layout = benchmark::make_topology(2, 1);
+    auto baseline = benchmark::make_network(layout, options);
     auto sampled = baseline;
     BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
     sampled.sample_background_load(background);
@@ -219,14 +240,15 @@ TEST(BenchmarkTopologyTest, ConfiguresNetworkSeparatelyAndCopiesSampledScenarios
     ASSERT_TRUE(sampled.next_event());
     EXPECT_EQ(*sampled.next_event(), *paired.next_event());
     EXPECT_EQ(sampled.next_event()->time_since_epoch(), 2 * baseline.next_event()->time_since_epoch());
-    EXPECT_THROW(benchmark::make_conditions(1, 0), std::invalid_argument);
-    EXPECT_THROW(benchmark::make_conditions(0, 1), std::invalid_argument);
+    EXPECT_THROW(benchmark::make_topology(1, 0), std::invalid_argument);
+    EXPECT_THROW(benchmark::make_topology(0, 1), std::invalid_argument);
 }
 
 TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStreams)
 {
     const auto options = parse_arguments({});
-    auto storage = benchmark::make_conditions(4, 2, options.availability_seed);
+    const auto layout = benchmark::make_topology(4, 2);
+    auto storage = benchmark::make_conditions(layout, options.availability_seed);
     auto reference = storage;
     BackgroundLoad background(0, 0.5, options.background_seed), expected(0, 0.5, options.background_seed);
     UniformMachineSelection selection(options.selection_seed);
@@ -234,7 +256,7 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
     for (size_t trial = 0; trial < 10; ++trial)
     {
         for (size_t i = 0; i <= trial; ++i) selection.select(candidates);
-        auto network = benchmark::make_network(storage, options);
+        auto network = benchmark::make_network(layout, options);
         auto paired = network;
         network.sample_background_load(background);
         paired.sample_background_load(expected);
@@ -259,7 +281,8 @@ TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
         const auto options = parse_arguments({"--disk-read", name, "--disk-seed", "0"}, true);
         EXPECT_EQ(options.disk.name, name);
         EXPECT_EQ(options.disk_seed, 0u);
-        auto storage = benchmark::make_conditions(3, 2, options.availability_seed, options.disk, options.disk_seed);
+        const auto layout = benchmark::make_topology(3, 2);
+        auto storage = benchmark::make_conditions(layout, options.availability_seed, options.disk, options.disk_seed);
         for (const auto &[rack_id, rack] : storage.get_racks())
             for (const auto &[id, machine] : rack.nodes)
             {
@@ -291,9 +314,10 @@ TEST(BenchmarkOptionsTest, OneMiBReadLatencyMatchesFittedPercentiles)
 TEST(BenchmarkOptionsTest, DiskSeedReplaysSamplesAndIsReported)
 {
     const auto options = parse_arguments({"--disk-read", "med", "--disk-seed", "987"}, true);
-    auto first = benchmark::make_conditions(1, 1, 42, options.disk, options.disk_seed);
-    auto replay = benchmark::make_conditions(1, 1, 21, options.disk, options.disk_seed);
-    auto other = benchmark::make_conditions(1, 1, 42, options.disk, 988);
+    const auto layout = benchmark::make_topology(1, 1);
+    auto first = benchmark::make_conditions(layout, 42, options.disk, options.disk_seed);
+    auto replay = benchmark::make_conditions(layout, 21, options.disk, options.disk_seed);
+    auto other = benchmark::make_conditions(layout, 42, options.disk, 988);
     const auto delay = first.get_disk_read_delay({{0}, {0}}, 1000);
     EXPECT_GT(delay.count(), 0);
     EXPECT_EQ(delay, replay.get_disk_read_delay({{0}, {0}}, 1000));

@@ -356,36 +356,44 @@ namespace benchmark
         return layout.num_data_shards + layout.num_parity_shards;
     }
 
-    inline StorageConditions make_conditions(size_t machines, size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK,
+    inline ClusterTopology make_topology(size_t machines, size_t nodes_per_rack)
+    {
+        if (machines == 0 || nodes_per_rack == 0)
+            throw std::invalid_argument("Machine count and nodes per rack must be positive");
+        ClusterTopology topology;
+        for (size_t id = 0; id < machines; ++id)
+        {
+            if (id % nodes_per_rack == 0)
+                topology.add_rack({id / nodes_per_rack});
+            topology.add_machine({id / nodes_per_rack, id % nodes_per_rack});
+        }
+        return topology;
+    }
+
+    inline StorageConditions make_conditions(const ClusterTopology &topology,
                                              uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED,
                                              DiskProfile disk = disk_profiles[0],
                                              uint64_t disk_seed = BENCHMARK_DISK_SEED)
     {
-        if (machines == 0 || nodes_per_rack == 0)
-            throw std::invalid_argument("Machine count and nodes per rack must be positive");
-        std::vector<rack_info> racks;
-        for (size_t id = 0; id < machines; ++id)
-        {
-            if (id % nodes_per_rack == 0)
-                racks.push_back({true, id / nodes_per_rack, {}});
-            racks.back().nodes.emplace(MachineId{id % nodes_per_rack}, machine_info{true, disk.mean, disk.variance()});
-        }
-        StorageConditions conditions(std::move(racks), {}, availability_seed, disk_seed);
+        StorageConditions conditions(topology, {}, availability_seed, disk_seed,
+                                     {true, disk.mean, disk.variance()});
+        size_t machines = 0;
+        for (const auto &[id, nodes] : topology.racks())
+            machines += nodes.size();
         place_extent(conditions, ExtentId{0}, machines, RoundRobinPlacement{});
         return conditions;
     }
 
-    inline FluidNetworkModel make_network(const StorageConditions &conditions, const Options &options)
+    inline FluidNetworkModel make_network(const ClusterTopology &topology, const Options &options)
     {
-        FluidNetworkModel network;
-        for (const auto &[rack_id, rack] : conditions.get_racks())
-        {
-            network.add_rack(rack_id, {options.rack_speed, options.rack_speed});
-            for (const auto &[machine_id, machine] : rack.nodes)
-                network.add_machine({rack_id, machine_id}, {options.machine_speed, options.machine_speed});
-        }
-        return network;
+        return FluidNetworkModel(topology, {options.rack_speed, options.rack_speed},
+                                 {options.machine_speed, options.machine_speed});
     }
+
+    // Returned models borrow the layout, so it must survive the factory call.
+    StorageConditions make_conditions(const ClusterTopology &&, uint64_t = BENCHMARK_AVAILABILITY_SEED,
+                                      DiskProfile = disk_profiles[0], uint64_t = BENCHMARK_DISK_SEED) = delete;
+    FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
 
     inline ShardId choose_offline_target(StorageConditions &conditions,
                                          size_t data_count, double p,

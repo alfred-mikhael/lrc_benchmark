@@ -5,7 +5,7 @@ FlowId Simulation::initiate_transfer(MachineLocation source, MachineLocation des
 {
     if (!on_complete)
         throw std::invalid_argument("A transfer requires a completion handler");
-    const auto id = network_.initiate_transfer(source, destination, bytes);
+    const auto id = network_->initiate_transfer(source, destination, bytes);
     handlers_.emplace(id, std::move(on_complete));
     return id;
 }
@@ -14,7 +14,7 @@ bool Simulation::cancel_transfer(FlowId id)
 {
     if (!handlers_.erase(id))
         return false;
-    return network_.cancel_flow(id);
+    return network_->cancel_flow(id);
 }
 
 void Simulation::cancel_pending()
@@ -26,7 +26,7 @@ void Simulation::cancel_pending()
 
 bool Simulation::dispatch_completion()
 {
-    const auto id = network_.pop_completed_flow();
+    const auto id = network_->pop_completed_flow();
     if (!id)
         return false;
     auto handler = handlers_.extract(*id);
@@ -53,13 +53,13 @@ bool Simulation::process_next_event()
         return true;
 
     // Recompute after every arrival or completion that can change bandwidth.
-    auto next = network_.next_event();
+    auto next = network_->next_event();
     if (!events_.empty() && (!next || events_.top()->time < *next))
         next = events_.top()->time;
     if (!next)
         return false;
 
-    network_.advance_to(*next);
+    network_->advance_to(*next);
     now_ = *next;
     if (dispatch_completion())
         return true;
@@ -79,7 +79,7 @@ void Simulation::reset(FluidNetworkModel network)
     if (network.next_event() || network.pop_completed_flow())
         throw std::invalid_argument("Start with an idle network scenario");
     network.advance_to(TimePoint{}); // Reject a scenario whose clock already advanced.
-    network_ = std::move(network);
+    network_.emplace(std::move(network));
     handlers_.clear();
     events_ = {};
     now_ = {};

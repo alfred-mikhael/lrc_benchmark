@@ -21,6 +21,18 @@ each erasure code owns its request-output workspace.
 
 ## Placement, network, and availability
 
+Build a `ClusterTopology` once and pass it to both models. They and their
+copies borrow the layout by const reference. Keep it alive and unchanged
+until all copies, including the scheduler's network model, are gone.
+
+```cpp
+const ClusterTopology layout{{7, 0}, {7, 1}, {42, 0}};
+StorageConditions storage(layout);
+FluidNetworkModel network(layout);
+storage.set_machine_info({7, 0}, {true, 0.5, 0});
+network.set_rack_capacity({7}, {10, 10});
+```
+
 `StorageConditions` owns rack/node availability and maps `ShardAddress` to
 `MachineLocation`. IDs need not be contiguous; machine IDs are local to a rack.
 A shard is available only when both its rack and machine are alive. Rack outages
