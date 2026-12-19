@@ -94,9 +94,9 @@ namespace
 {
 constexpr MachineLocation a{{0}, {0}}, b{{0}, {1}}, c{{0}, {2}};
 
-NetworkConditions network()
+FluidNetworkModel network()
 {
-    NetworkConditions net;
+    FluidNetworkModel net;
     net.add_rack(a.rack_id);
     for (auto machine : {a, b, c})
         net.add_machine(machine);
@@ -245,7 +245,7 @@ TEST(DeliveryOperationTest, FailedInputCannotPublishAgainWhenOtherTransfersFinis
 {
     auto storage = disks();
     DeliveryScheduler scheduler;
-    NetworkConditions net;
+    FluidNetworkModel net;
     net.add_rack(a.rack_id);
     net.add_machine(a);
     net.add_machine(c);

@@ -19,7 +19,7 @@ namespace
 
     void measure_repair(Recoverable &storage, const ErasureCode &code,
                         const StorageConditions &conditions, DeliveryScheduler &scheduler,
-                        NetworkConditions scenario, MachineSelectionPolicy &selection,
+                        FluidNetworkModel scenario, MachineSelectionPolicy &selection,
                         ShardId target, std::span<const std::byte> expected,
                         Measurements &wall_clock, Measurements &simulated)
     {

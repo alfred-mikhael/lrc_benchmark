@@ -11,7 +11,7 @@ struct RepairScenario
 
     RepairScenario(size_t count, size_t racks, bool reverse = false)
     {
-        NetworkConditions network;
+        FluidNetworkModel network;
         for (size_t i = 0; i < racks; ++i)
         {
             storage.add_rack({true, {i}, {}});

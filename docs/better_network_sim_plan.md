@@ -79,7 +79,7 @@ Local inputs are immediately ready. An aggregator's output transfer may be
 cross-rack, same-rack, or local. Enqueue computation only when all inputs are
 ready; repair workers must not wait for network arrivals inside a job.
 
-`NetworkConditions` owns deterministic transfer progress and allocations, with
+`FluidNetworkModel` owns deterministic transfer progress and allocations, with
 no threads or application callbacks. `DeliveryScheduler` owns the session,
 operation dependencies, network-event processing, and publication. Repair
 workers execute callbacks outside scheduler locks and send completion/error
@@ -90,16 +90,16 @@ consumers. The decoder continues to receive complete requests through its own
 `ShardQueue`. Per-machine bandwidth accounting does not require a ShardQueue per
 machine.
 
-## Stage 1: NetworkConditions, background load, and engine tests
+## Stage 1: FluidNetworkModel, background load, and engine tests
 
 ### Changes
 
-Add a `src/network_conditions/` module with network types, `NetworkConditions`,
+Add a `src/network_conditions/` module with network types, `FluidNetworkModel`,
 and a configurable uniform `BackgroundLoad` sampler (`[0, 0]` gives no load). Keep new topology
 configuration compatible with the rack/machine identities already present on
 `main`; do not change storage behavior in this stage.
 
-- Keep rack/machine link configuration in `NetworkConditions`, using shared
+- Keep rack/machine link configuration in `FluidNetworkModel`, using shared
   `RackId`/`MachineLocation` identities and private directed resource indices.
   Do not introduce a separate topology class.
 - Implement background sampling as a separate component. Return reservation
@@ -247,7 +247,7 @@ RepairRequest:
 
 DeliveryScheduler:
 
-- Inject/configure NetworkConditions and coordinate a reusable repair worker.
+- Inject/configure FluidNetworkModel and coordinate a reusable repair worker.
 - Replace caller-supplied completion delays in the repair path with operation
   and transfer submissions. Transfer completion predictions are internal.
 - Register all input dependencies before processing immediate local completions,
@@ -318,7 +318,7 @@ input/output transfer paths, callback failures, and buffer-safe cleanup.
 Acceptance: Recoverable uses the new lifecycle and selection interface. Real code
 implementations and their end-to-end tests are migrated in stage 6.
 
-Stage 5 implementation: `read_shard` now takes a `NetworkConditions` scenario
+Stage 5 implementation: `read_shard` now takes a `FluidNetworkModel` scenario
 and a `MachineSelectionPolicy` after the scheduler argument. Healthy reads
 validate placement and return stored bytes without starting a network session.
 Failed reads select a reconstruction endpoint, submit asynchronous requests,
@@ -339,11 +339,11 @@ implementations. Build the migrated suites with:
 ```sh
 g++ -I. -std=c++23 -Wall -Wextra -O0 -g \
     src/recoverable.cpp src/delivery_scheduler.cpp \
-    src/network_conditions/network_conditions.cpp \
+    src/network_conditions/fluid_network_model.cpp \
     src/network_conditions/background_load.cpp \
     tests/test_recoverable.cpp tests/test_delivery_scheduler.cpp \
     tests/test_repair_queue.cpp tests/test_shard_queue.cpp \
-    tests/test_network_conditions.cpp tests/test_background_load.cpp \
+    tests/test_fluid_network_model.cpp tests/test_background_load.cpp \
     tests/test_identifiers.cpp \
     tests/test_storage_conditions/test_storage_conditions.cpp \
     tests/test_storage_conditions/test_availability.cpp \
@@ -357,7 +357,7 @@ because LeakSanitizer cannot operate under this environment's tracing setup.
 The combined binary passes 84 tests with these two existing tests excluded:
 
 ```sh
-/tmp/lrc-stage5-tests --gtest_filter=-NetworkConditionsTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities
+/tmp/lrc-stage5-tests --gtest_filter=-FluidNetworkModelTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities
 ```
 
 Those tests expect invalid capacities to throw, but `LinkCapacity::validate()`
@@ -425,7 +425,7 @@ scheduler, and storage suites:
 ```sh
 g++ -I. -std=c++23 -Wall -Wextra -O0 -g -mpclmul -mavx2 -fopenmp \
     src/recoverable.cpp src/delivery_scheduler.cpp \
-    src/network_conditions/network_conditions.cpp \
+    src/network_conditions/fluid_network_model.cpp \
     src/network_conditions/background_load.cpp \
     src/codes/lrc/replica_code.cpp \
     src/codes/reed_solomon/reed_solomon.cpp src/codes/reed_solomon/cauchy_rs.cpp \
@@ -532,7 +532,7 @@ The remaining validation limitation is the capacity assertion/exception mismatch
 not an unmigrated caller. To reproduce the passing suite while that is pending:
 
 ```sh
-make test TEST_ARGS='--gtest_filter=-NetworkConditionsTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities'
+make test TEST_ARGS='--gtest_filter=-FluidNetworkModelTest.RejectsInvalidConfigurationAndEndpoints:BackgroundLoadTest.RejectsInvalidBoundsAndCapacities'
 ```
 
 ## Staging, build, and completion rules

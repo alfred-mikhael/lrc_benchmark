@@ -186,7 +186,7 @@ MachineLocation Recoverable::find_reconstruction_node(
 std::span<const std::byte> Recoverable::read_shard(
     ExtentId extent_number, ShardId shard_number,
     const ErasureCode &code, const StorageConditions &conditions,
-    DeliveryScheduler &scheduler, NetworkConditions network,
+    DeliveryScheduler &scheduler, FluidNetworkModel network,
     MachineSelectionPolicy &selection)
 {
     EC_LOG("DEBUG", "event=read_start recoverable=" << this << " scheduler=" << &scheduler

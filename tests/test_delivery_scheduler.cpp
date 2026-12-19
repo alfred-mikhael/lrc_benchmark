@@ -12,9 +12,9 @@ namespace
     constexpr MachineLocation b{RackId{1}, MachineId{2}};
     constexpr MachineLocation c{RackId{2}, MachineId{1}};
 
-    NetworkConditions network(double speed = 1)
+    FluidNetworkModel network(double speed = 1)
     {
-        NetworkConditions net;
+        FluidNetworkModel net;
         net.add_rack(a.rack_id, {speed, speed});
         net.add_rack(c.rack_id, {speed, speed});
         for (auto machine : {a, b, c})
@@ -287,7 +287,7 @@ TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSess
 
 TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 {
-    NetworkConditions incomplete;
+    FluidNetworkModel incomplete;
     incomplete.add_rack(a.rack_id);
     incomplete.add_machine(a);
     scheduler.start(std::move(incomplete), storage);

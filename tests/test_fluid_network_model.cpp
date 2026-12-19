@@ -1,4 +1,4 @@
-#include "src/network_conditions/network_conditions.h"
+#include "src/network_conditions/fluid_network_model.h"
 #include "src/network_conditions/background_load.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -7,7 +7,7 @@
 
 namespace
 {
-using Network = NetworkConditions;
+using Network = FluidNetworkModel;
 using namespace std::chrono_literals;
 constexpr MachineLocation a{RackId{1}, MachineId{1}};
 constexpr MachineLocation b{RackId{1}, MachineId{2}};
@@ -30,7 +30,7 @@ Network network(LinkCapacity rack_one = {}, LinkCapacity rack_two = {},
 }
 }
 
-TEST(NetworkConditionsTest, SingleTransferConvertsKilobitsPerMicrosecond)
+TEST(FluidNetworkModelTest, SingleTransferConvertsKilobitsPerMicrosecond)
 {
     auto net = network();
     EXPECT_FALSE(net.next_event());
@@ -46,7 +46,7 @@ TEST(NetworkConditionsTest, SingleTransferConvertsKilobitsPerMicrosecond)
     EXPECT_FALSE(net.next_event());
 }
 
-TEST(NetworkConditionsTest, SharesSenderAndReceiverCapacity)
+TEST(FluidNetworkModelTest, SharesSenderAndReceiverCapacity)
 {
     for (bool shared_sender : {true, false})
     {
@@ -60,7 +60,7 @@ TEST(NetworkConditionsTest, SharesSenderAndReceiverCapacity)
     }
 }
 
-TEST(NetworkConditionsTest, SharesRackEgressAndIngressAcrossDifferentMachines)
+TEST(FluidNetworkModelTest, SharesRackEgressAndIngressAcrossDifferentMachines)
 {
     for (bool shared_egress : {true, false})
     {
@@ -74,7 +74,7 @@ TEST(NetworkConditionsTest, SharesRackEgressAndIngressAcrossDifferentMachines)
     }
 }
 
-TEST(NetworkConditionsTest, IntrarackTransfersBypassRackUplinks)
+TEST(FluidNetworkModelTest, IntrarackTransfersBypassRackUplinks)
 {
     auto net = network({0.001, 0.001});
     const auto flow = net.initiate_transfer(a, b, 12500);
@@ -83,7 +83,7 @@ TEST(NetworkConditionsTest, IntrarackTransfersBypassRackUplinks)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{flow}));
 }
 
-TEST(NetworkConditionsTest, IntrarackAndCrossRackTransfersShareMachineLink)
+TEST(FluidNetworkModelTest, IntrarackAndCrossRackTransfersShareMachineLink)
 {
     auto net = network();
     const auto local_rack = net.initiate_transfer(a, b, 12500);
@@ -93,7 +93,7 @@ TEST(NetworkConditionsTest, IntrarackAndCrossRackTransfersShareMachineLink)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{local_rack, cross_rack}));
 }
 
-TEST(NetworkConditionsTest, SameMachineAndZeroByteFlowsCompleteWithoutConsumingBandwidth)
+TEST(FluidNetworkModelTest, SameMachineAndZeroByteFlowsCompleteWithoutConsumingBandwidth)
 {
     auto net = network();
     const auto remote = net.initiate_transfer(a, c, 12500);
@@ -108,7 +108,7 @@ TEST(NetworkConditionsTest, SameMachineAndZeroByteFlowsCompleteWithoutConsumingB
     EXPECT_EQ(net.get_completed_flows(), (std::vector{remote}));
 }
 
-TEST(NetworkConditionsTest, MachineAndRackDirectionsAreIndependent)
+TEST(FluidNetworkModelTest, MachineAndRackDirectionsAreIndependent)
 {
     for (auto destination : {b, c})
     {
@@ -121,7 +121,7 @@ TEST(NetworkConditionsTest, MachineAndRackDirectionsAreIndependent)
     }
 }
 
-TEST(NetworkConditionsTest, RedistributesCapacityWhenOneFlowIsLimitedElsewhere)
+TEST(FluidNetworkModelTest, RedistributesCapacityWhenOneFlowIsLimitedElsewhere)
 {
     Network net;
     net.add_rack(a.rack_id);
@@ -137,7 +137,7 @@ TEST(NetworkConditionsTest, RedistributesCapacityWhenOneFlowIsLimitedElsewhere)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{slow, fast}));
 }
 
-TEST(NetworkConditionsTest, ResolvesOverlappingSenderAndReceiverBottlenecks)
+TEST(FluidNetworkModelTest, ResolvesOverlappingSenderAndReceiverBottlenecks)
 {
     Network net;
     net.add_rack(a.rack_id, {10, 10});
@@ -153,7 +153,7 @@ TEST(NetworkConditionsTest, ResolvesOverlappingSenderAndReceiverBottlenecks)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{x, y, z}));
 }
 
-TEST(NetworkConditionsTest, ArrivalDecreasesRatesAfterAccountingForPreviousProgress)
+TEST(FluidNetworkModelTest, ArrivalDecreasesRatesAfterAccountingForPreviousProgress)
 {
     auto net = network();
     const auto first = net.initiate_transfer(a, c, 12500);
@@ -167,7 +167,7 @@ TEST(NetworkConditionsTest, ArrivalDecreasesRatesAfterAccountingForPreviousProgr
     EXPECT_EQ(net.get_completed_flows(), (std::vector{second}));
 }
 
-TEST(NetworkConditionsTest, CompletionImmediatelyIncreasesRemainingRates)
+TEST(FluidNetworkModelTest, CompletionImmediatelyIncreasesRemainingRates)
 {
     auto net = network();
     const auto short_flow = net.initiate_transfer(a, c, 12500);
@@ -180,7 +180,7 @@ TEST(NetworkConditionsTest, CompletionImmediatelyIncreasesRemainingRates)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{long_flow}));
 }
 
-TEST(NetworkConditionsTest, LongAdvanceProcessesIntermediateEventsInCompletionOrder)
+TEST(FluidNetworkModelTest, LongAdvanceProcessesIntermediateEventsInCompletionOrder)
 {
     auto net = network();
     const auto longest = net.initiate_transfer(a, c, 37500);
@@ -198,7 +198,7 @@ TEST(NetworkConditionsTest, LongAdvanceProcessesIntermediateEventsInCompletionOr
     EXPECT_EQ(net.get_completed_flows(), (std::vector{subsequent}));
 }
 
-TEST(NetworkConditionsTest, SimultaneousCompletionsPreserveSubmissionOrder)
+TEST(FluidNetworkModelTest, SimultaneousCompletionsPreserveSubmissionOrder)
 {
     auto net = network();
     std::vector<FlowId> flows;
@@ -208,7 +208,7 @@ TEST(NetworkConditionsTest, SimultaneousCompletionsPreserveSubmissionOrder)
     EXPECT_FALSE(net.next_event());
 }
 
-TEST(NetworkConditionsTest, SubTickEventsRedistributeCapacityBeforeTheNextClockTick)
+TEST(FluidNetworkModelTest, SubTickEventsRedistributeCapacityBeforeTheNextClockTick)
 {
     auto net = network({64, 64}, {64, 64}, {64, 64});
     const auto first = net.initiate_transfer(a, c, 1);
@@ -221,7 +221,7 @@ TEST(NetworkConditionsTest, SubTickEventsRedistributeCapacityBeforeTheNextClockT
     EXPECT_FALSE(net.next_event());
 }
 
-TEST(NetworkConditionsTest, TinyTransfersAtHighCapacityStillMakeProgress)
+TEST(FluidNetworkModelTest, TinyTransfersAtHighCapacityStillMakeProgress)
 {
     auto net = network({1e20, 1e20}, {1e20, 1e20}, {1e20, 1e20});
     const auto flow = net.initiate_transfer(a, c, 1);
@@ -230,7 +230,7 @@ TEST(NetworkConditionsTest, TinyTransfersAtHighCapacityStillMakeProgress)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{flow}));
 }
 
-TEST(NetworkConditionsTest, BackgroundResamplingUsesOriginalCapacities)
+TEST(FluidNetworkModelTest, BackgroundResamplingUsesOriginalCapacities)
 {
     auto net = network();
     BackgroundLoad half(0.5, 0.5);
@@ -251,7 +251,7 @@ TEST(NetworkConditionsTest, BackgroundResamplingUsesOriginalCapacities)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{flow}));
 }
 
-TEST(NetworkConditionsTest, BackgroundSamplesEachDirectionAndAppliesThePathBottleneck)
+TEST(FluidNetworkModelTest, BackgroundSamplesEachDirectionAndAppliesThePathBottleneck)
 {
     Network net;
     net.add_rack(a.rack_id, {1, 10});
@@ -273,7 +273,7 @@ TEST(NetworkConditionsTest, BackgroundSamplesEachDirectionAndAppliesThePathBottl
     EXPECT_EQ(net.get_completed_flows(), (std::vector{flow}));
 }
 
-TEST(NetworkConditionsTest, BackgroundAssignmentDoesNotDependOnRegistrationOrder)
+TEST(FluidNetworkModelTest, BackgroundAssignmentDoesNotDependOnRegistrationOrder)
 {
     auto first = network();
     Network second;
@@ -301,7 +301,7 @@ TEST(NetworkConditionsTest, BackgroundAssignmentDoesNotDependOnRegistrationOrder
     EXPECT_FALSE(second.next_event());
 }
 
-TEST(NetworkConditionsTest, RejectsInvalidConfigurationAndEndpoints)
+TEST(FluidNetworkModelTest, RejectsInvalidConfigurationAndEndpoints)
 {
     Network net;
     const auto infinity = std::numeric_limits<double>::infinity();
@@ -323,7 +323,7 @@ TEST(NetworkConditionsTest, RejectsInvalidConfigurationAndEndpoints)
     net.add_machine(b); // Failed transfers do not lock configuration.
 }
 
-TEST(NetworkConditionsTest, ConfigurationLocksAtFirstSampleOrTransfer)
+TEST(FluidNetworkModelTest, ConfigurationLocksAtFirstSampleOrTransfer)
 {
     for (bool sample_first : {true, false})
     {
@@ -336,7 +336,7 @@ TEST(NetworkConditionsTest, ConfigurationLocksAtFirstSampleOrTransfer)
     }
 }
 
-TEST(NetworkConditionsTest, RejectsBackwardTimeWithoutChangingProgress)
+TEST(FluidNetworkModelTest, RejectsBackwardTimeWithoutChangingProgress)
 {
     auto net = network();
     const auto flow = net.initiate_transfer(a, c, 12500);
@@ -348,7 +348,7 @@ TEST(NetworkConditionsTest, RejectsBackwardTimeWithoutChangingProgress)
     EXPECT_EQ(net.get_completed_flows(), (std::vector{flow}));
 }
 
-TEST(NetworkConditionsTest, ReportsCompletionBeyondClockRangeWithoutIntegerOverflow)
+TEST(FluidNetworkModelTest, ReportsCompletionBeyondClockRangeWithoutIntegerOverflow)
 {
     auto net = network();
     net.advance_to(sim_time::TimePoint::max() - 1ns);

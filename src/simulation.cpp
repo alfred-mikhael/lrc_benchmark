@@ -72,7 +72,7 @@ bool Simulation::process_next_event()
     return true;
 }
 
-void Simulation::reset(NetworkConditions network)
+void Simulation::reset(FluidNetworkModel network)
 {
     if (processing_)
         throw std::logic_error("Cannot reset during event processing");

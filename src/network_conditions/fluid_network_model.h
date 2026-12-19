@@ -12,11 +12,11 @@ class BackgroundLoad;
 
 // A single-threaded fluid model: advance time before submitting arrivals at that
 // time. No wall-clock reads, threads, callbacks, or shard buffers are owned here.
-class NetworkConditions
+class FluidNetworkModel
 {
 public:
 
-    NetworkConditions() = default;
+    FluidNetworkModel() = default;
     // Configuration is fixed after the first sample or transfer. Rack outgoing
     // means toward the fabric; machine outgoing means toward its ToR.
     void add_rack(RackId rack_id, LinkCapacity link = {});

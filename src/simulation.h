@@ -1,7 +1,7 @@
 #pragma once
 
 #include "event.h"
-#include "network_conditions/network_conditions.h"
+#include "network_conditions/fluid_network_model.h"
 #include <concepts>
 #include <functional>
 #include <map>
@@ -54,13 +54,13 @@ public:
     bool process_next_event();
 
     // Discard pending events and restart the clock without reusing event IDs.
-    void reset(NetworkConditions network = {});
+    void reset(FluidNetworkModel network = {});
 
 private:
     using EventPtr = std::shared_ptr<Event>;
     bool processing_ = false;
     bool dispatch_completion();
-    NetworkConditions network_;
+    FluidNetworkModel network_;
     std::map<FlowId, CompletionCallback> handlers_;
     std::priority_queue<EventPtr, std::vector<EventPtr>, Event::Later> events_;
     TimePoint now_{};

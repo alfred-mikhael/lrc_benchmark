@@ -21,8 +21,8 @@ public:
 
     // Use a fresh, idle network. Storage must outlive the session. Starting a
     // new session clears previous responses and resets time, but preserves IDs.
-    void start(NetworkConditions network, const StorageConditions &storage);
-    void start(NetworkConditions, const StorageConditions &&) = delete;
+    void start(FluidNetworkModel network, const StorageConditions &storage);
+    void start(FluidNetworkModel, const StorageConditions &&) = delete;
     sim_time::TimePoint now() const noexcept { return simulation_.now(); }
 
     // Resolved repair inputs require one source each. Standalone computations

@@ -5,7 +5,7 @@ As we add disk-read events, and if we add more substantial modelling of backgrou
 
 Code implementations will use `DeliveryScheduler` to submit `RequestParameters` and receive responses through `network_wait()` and `network_try()`. Codes should be responsible for choosing helpers and aggregation machines. Shared utilities for checking availability, resolving input buffers and machine locations, and selecting aggregation machines can go in `src/codes/utils.h`. `DeliveryScheduler` creates the operation and schedules its initial events through `Simulation`. Events inspect the operation phase to schedule follow-up work.
 
-`network_wait()` will return a ready repair response if there is one. Otherwise, it will drive the main event loop, advancing to either `NetworkConditions.next_event()` or the next queued event, whichever comes first. Disk-read completions initiate network transfers. Network completions may make a response ready or allow a computation to start. At a given timestamp, we will complete network events before processing queued events, and use `EventId` to order tied events within the queue. Network predictions must be reconsidered whenever active transfers change.
+`network_wait()` will return a ready repair response if there is one. Otherwise, it will drive the main event loop, advancing to either `FluidNetworkModel.next_event()` or the next queued event, whichever comes first. Disk-read completions initiate network transfers. Network completions may make a response ready or allow a computation to start. At a given timestamp, we will complete network events before processing queued events, and use `EventId` to order tied events within the queue. Network predictions must be reconsidered whenever active transfers change.
 
 `network_wait()` can return without a response when there are no queued events and no pending network events. This means there is no pending work, not that the session is closed; the caller may submit more requests afterward. `network_try()` will only check for ready repair responses. It will not process events or advance simulated time.
 
@@ -63,7 +63,7 @@ How do we distinguish “nothing ready,” “no pending work,” and “submiss
 ### Answer
 `network_wait` will process internal events until a repair response is ready, if there is not already a ready repair response. `network_try` should only check if there are pending repair responses, and return if there are any.
 
-We need to check both the event queue and `NetworkConditions.next_event()`. If neither has pending work, `network_wait` can return without a response. This does not close the session, since the caller may submit another request afterward.
+We need to check both the event queue and `FluidNetworkModel.next_event()`. If neither has pending work, `network_wait` can return without a response. This does not close the session, since the caller may submit another request afterward.
 
 ### 5. Who resolves repair requests and owns the session?
 
@@ -76,7 +76,7 @@ We can put these utilities (checking source availability, resolving input buffer
 
 ### 6. How do network predictions and background traffic interact with events?
 
-`NetworkConditions` already supports explicit time advancement without reading the wall clock. Taking the minimum of its next predicted completion and the next queued event fits that model. The prediction must be reconsidered whenever active transfers change, since a new transfer can change bandwidth sharing and completion times.
+`FluidNetworkModel` already supports explicit time advancement without reading the wall clock. Taking the minimum of its next predicted completion and the next queued event fits that model. The prediction must be reconsidered whenever active transfers change, since a new transfer can change bandwidth sharing and completion times.
 
 What ordering should apply when a network completion and a scheduler event have the same timestamp? How should immediate local or zero-byte transfers be handled? Dynamic background traffic also needs an explicit model: the current background-load sampling API only permits sampling while no transfers are active.
 
@@ -149,7 +149,7 @@ Failed computations reach the caller through failure events. Enforcing dependenc
 
 Processing a failure event records a failed outcome for its operation. An ID wait returns that failure instead of waiting for a success event which will never arrive. Receiving the next repair response must also surface repair failures, so a caller using only the response interface does not lose them. `RepairReception` holds a successful `RepairResponse` or the failed or cancelled `OperationOutcome`. An empty optional from `network_wait()` means the queue is empty and no work remains.
 
-On individual failure or cancellation, record the terminal phase once. Cancel that operation's flows through `Simulation` and `NetworkConditions`, remove their handlers, and recalculate bandwidth for surviving flows at the current time. Suppress undelivered completions belonging to that operation. Before selecting the next timestamp, discard invalid events at the queue head. A discarded disk event at time 500 must never advance the clock after failure at time 20. Expired events retain no operation buffers.
+On individual failure or cancellation, record the terminal phase once. Cancel that operation's flows through `Simulation` and `FluidNetworkModel`, remove their handlers, and recalculate bandwidth for surviving flows at the current time. Suppress undelivered completions belonging to that operation. Before selecting the next timestamp, discard invalid events at the queue head. A discarded disk event at time 500 must never advance the clock after failure at time 20. Expired events retain no operation buffers.
 
 Session cancellation discards pending events and transfers and marks unfinished operations as cancelled. Already published responses remain readable, matching the existing scheduler behavior. There are no scheduler workers to join. Discarding pending events and callbacks releases their references. Published responses may outlive the scheduler. If an ID remains pending but neither the event queue nor the network has work, report an inconsistent operation state instead of treating it as success.
 
@@ -159,7 +159,7 @@ For deterministic tests, we will allow fixed computation durations to be supplie
 
 | Component | Responsibilities |
 |---|---|
-| `Simulation` | Own the clock, event sequence, future-event queue and `NetworkConditions`. Advance time, execute events and dispatch completed transfers. |
+| `Simulation` | Own the clock, event sequence, future-event queue and `FluidNetworkModel`. Advance time, execute events and dispatch completed transfers. |
 | `DeliveryScheduler` | Own the session and its `Simulation`. Accept requests, sample disk delays, assign operation IDs, track active operations, retain terminal outcomes and publish ready responses. |
 | `Operation` | Own immutable request metadata and buffers. Track pending inputs and enforce phase transitions. Remain independent of simulation and event types. |
 
@@ -172,7 +172,7 @@ flowchart TD
     Scheduler -->|Create and track| Op[Operation]
     Scheduler -->|Schedule initial events and drive waits| Sim[Simulation]
     Sim --> Queue[Future events ordered by time and ID]
-    Sim --> Network[NetworkConditions]
+    Sim --> Network[FluidNetworkModel]
     Queue -->|Next event| Sim
     Network -->|Completed flow IDs| Sim
     Sim -->|Execute due event or transfer completion| Event[Event]
@@ -202,7 +202,7 @@ An operation reports its terminal result once to its owning scheduler. The sched
 
 ### Session lifecycle and healthy reads
 
-`DeliveryScheduler::start(NetworkConditions network, const StorageConditions &storage)` takes an idle network at its initial simulated time. The scheduler borrows `storage` for the session, so the caller must keep it alive until the session ends. Sampling through the original object preserves the disk random generator's state across sessions.
+`DeliveryScheduler::start(FluidNetworkModel network, const StorageConditions &storage)` takes an idle network at its initial simulated time. The scheduler borrows `storage` for the session, so the caller must keep it alive until the session ends. Sampling through the original object preserves the disk random generator's state across sessions.
 
 Each successful `start()` resets the simulation clock to `TimePoint{}` and expires the previous session's operation outcomes. Event and operation IDs continue increasing across sessions. The final simulated time remains available after completion or cancellation until the next successful start.
 
@@ -214,17 +214,17 @@ Each queued `Event` carries an immutable timestamp and ID. `Simulation` advances
 
 | Event | Action at its scheduled time |
 |---|---|
-| `DiskReadEvent` | Complete one input read and initiate its transfer through `NetworkConditions`. |
+| `DiskReadEvent` | Complete one input read and initiate its transfer through `FluidNetworkModel`. |
 | `ComputationEvent` | Run the computation using the operation’s measured or fixed duration and schedule its completion, including any exception. |
 | `ComputationCompletionEvent` | Record failure or make the result available. For a successful repair, initiate any required output transfer or publish the response. |
 
 At request acceptance, `DeliveryScheduler` calls `StorageConditions::get_disk_read_delay` once per helper read, in request order, using its source machine and byte count. Code implementations select helpers and supply input locations and shared pointers. They never sample disk delays. The scheduler schedules each `DiskReadEvent` at the same request acceptance time plus that input's delay. A zero delay makes the event due immediately.
 
-Transfers start directly from the events above. There is no `NetworkRequestEvent`. The event loop uses `NetworkConditions::next_event()` to predict the next transfer completion and drains completed flows before executing another queued event.
+Transfers start directly from the events above. There is no `NetworkRequestEvent`. The event loop uses `FluidNetworkModel::next_event()` to predict the next transfer completion and drains completed flows before executing another queued event.
 
 ### Event ordering and waits
 
-Before advancing time, dispatch any already completed flows. Otherwise, compare `NetworkConditions::next_event()` with the earliest queued timestamp and advance the clock and network together to the earlier time. Dispatch network completions first on ties. Process a single queued event when no network completions take precedence. Drain immediate transfers before the next queued event, and recompute predictions after every change to active flows.
+Before advancing time, dispatch any already completed flows. Otherwise, compare `FluidNetworkModel::next_event()` with the earliest queued timestamp and advance the clock and network together to the earlier time. Dispatch network completions first on ties. Process a single queued event when no network completions take precedence. Drain immediate transfers before the next queued event, and recompute predictions after every change to active flows.
 
 Both waits check their return condition before calling `process_next_event()` and again after each step. If no work remains, a response wait returns empty. An ID wait for a still-pending operation reports inconsistent state.
 
@@ -269,7 +269,7 @@ stateDiagram-v2
 
    **Stage 1.5.** Extract the clock, event queue and event ID generation into `Simulation`. Change event dispatch to `execute(Simulation&)` and extract `Operation`.
 
-2. **Integrate network progression.** Replace scheduler workers and blocking deadlines with `process_next_event()`. Consume one completion at a time through `NetworkConditions::pop_completed_flow()`. Have `DeliveryScheduler` sample delays and schedule one `DiskReadEvent` per input. Have disk events initiate transfers and completion handlers update the operation phase. Test ordering, changing bandwidth predictions and immediate transfers through the public engine interface.
+2. **Integrate network progression.** Replace scheduler workers and blocking deadlines with `process_next_event()`. Consume one completion at a time through `FluidNetworkModel::pop_completed_flow()`. Have `DeliveryScheduler` sample delays and schedule one `DiskReadEvent` per input. Have disk events initiate transfers and completion handlers update the operation phase. Test ordering, changing bandwidth predictions and immediate transfers through the public engine interface.
 
    **Stage 2.5. Unify operation state, submission and cancellation.**
 

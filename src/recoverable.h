@@ -6,7 +6,7 @@
 #include <optional>
 #include "src/codes/erasure_code.h"
 #include "machine_selection.h"
-#include "network_conditions/network_conditions.h"
+#include "network_conditions/fluid_network_model.h"
 
 class StorageConditions;
 class DeliveryScheduler;
@@ -80,7 +80,7 @@ public:
     std::span<const std::byte> read_shard(
         ExtentId extent_number, ShardId shard_number,
         const ErasureCode &code, const StorageConditions &conditions,
-        DeliveryScheduler &scheduler, NetworkConditions network,
+        DeliveryScheduler &scheduler, FluidNetworkModel network,
         MachineSelectionPolicy &selection);
 
     // Validates the target indices and placement of every shard in the extent.

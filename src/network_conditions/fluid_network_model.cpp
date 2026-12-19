@@ -1,4 +1,4 @@
-#include "network_conditions.h"
+#include "fluid_network_model.h"
 #include "background_load.h"
 #include "src/logging.h"
 #include <algorithm>
@@ -22,19 +22,19 @@ namespace
     }
 }
 
-void NetworkConditions::require_configuration_open() const
+void FluidNetworkModel::require_configuration_open() const
 {
     if (configuration_locked_)
         throw std::logic_error("Configure links before sampling load or submitting transfers");
 }
 
-NetworkConditions::Link NetworkConditions::add_link(LinkCapacity capacity)
+FluidNetworkModel::Link FluidNetworkModel::add_link(LinkCapacity capacity)
 {
     capacity.validate();
     return {capacity, capacity};
 }
 
-void NetworkConditions::add_rack(RackId rack_id, LinkCapacity link)
+void FluidNetworkModel::add_rack(RackId rack_id, LinkCapacity link)
 {
     require_configuration_open();
     if (racks_.contains(rack_id))
@@ -44,7 +44,7 @@ void NetworkConditions::add_rack(RackId rack_id, LinkCapacity link)
         << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
 }
 
-void NetworkConditions::add_machine(MachineLocation location, LinkCapacity link)
+void FluidNetworkModel::add_machine(MachineLocation location, LinkCapacity link)
 {
     require_configuration_open();
     if (!racks_.contains(location.rack_id))
@@ -56,7 +56,7 @@ void NetworkConditions::add_machine(MachineLocation location, LinkCapacity link)
         << " outgoing_kb_us=" << link.outgoing_capacity << " incoming_kb_us=" << link.incoming_capacity);
 }
 
-std::vector<NetworkConditions::LinkDirection> NetworkConditions::route(MachineLocation src, MachineLocation dest)
+std::vector<FluidNetworkModel::LinkDirection> FluidNetworkModel::route(MachineLocation src, MachineLocation dest)
 {
     const auto source = machines_.find(src);
     const auto destination = machines_.find(dest);
@@ -79,7 +79,7 @@ std::vector<NetworkConditions::LinkDirection> NetworkConditions::route(MachineLo
     return directions;
 }
 
-FlowId NetworkConditions::initiate_transfer(MachineLocation src, MachineLocation dest, size_t byte_size)
+FlowId FluidNetworkModel::initiate_transfer(MachineLocation src, MachineLocation dest, size_t byte_size)
 {
     route(src, dest); // Validate endpoints, including local and empty transfers.
     if (next_flow_id_ == std::numeric_limits<uint64_t>::max())
@@ -112,7 +112,7 @@ FlowId NetworkConditions::initiate_transfer(MachineLocation src, MachineLocation
     return id;
 }
 
-bool NetworkConditions::cancel_flow(FlowId id)
+bool FluidNetworkModel::cancel_flow(FlowId id)
 {
     if (std::erase_if(flows_, [id](const Flow &flow) { return flow.id == id; }))
     {
@@ -122,7 +122,7 @@ bool NetworkConditions::cancel_flow(FlowId id)
     return std::erase(completed_, id) != 0;
 }
 
-void NetworkConditions::sample_background_load(BackgroundLoad &bg_load)
+void FluidNetworkModel::sample_background_load(BackgroundLoad &bg_load)
 {
     if (!flows_.empty())
         throw std::logic_error("Cannot resample background during transfers");
@@ -146,7 +146,7 @@ void NetworkConditions::sample_background_load(BackgroundLoad &bg_load)
     configuration_locked_ = true;
 }
 
-void NetworkConditions::allocate_rates()
+void FluidNetworkModel::allocate_rates()
 {
     // Temporary progressive-filling bookkeeping, keyed by each link's usage
     // field. Flows retain only endpoints; no link indices or pointers persist.
@@ -224,7 +224,7 @@ void NetworkConditions::allocate_rates()
 #endif
 }
 
-long double NetworkConditions::next_completion_delay() const
+long double FluidNetworkModel::next_completion_delay() const
 {
     long double delay = std::numeric_limits<long double>::infinity();
     for (const auto &flow : flows_)
@@ -232,20 +232,20 @@ long double NetworkConditions::next_completion_delay() const
     return delay;
 }
 
-std::optional<sim_time::TimePoint> NetworkConditions::next_event() const
+std::optional<sim_time::TimePoint> FluidNetworkModel::next_event() const
 {
     if (flows_.empty())
         return std::nullopt;
     return sim_time::after_microseconds(now_, next_completion_delay());
 }
 
-void NetworkConditions::progress_flows(long double elapsed_us)
+void FluidNetworkModel::progress_flows(long double elapsed_us)
 {
     for (auto &flow : flows_)
         flow.remaining_bytes = std::max(0.L, flow.remaining_bytes - bytes_per_microsecond(flow.rate) * elapsed_us);
 }
 
-void NetworkConditions::complete_next_flows(long double delay_us)
+void FluidNetworkModel::complete_next_flows(long double delay_us)
 {
     // Remove at least the earliest flow each iteration, including zero-delay
     // events caused by rounding. Relative tolerance only groups numerical ties;
@@ -263,7 +263,7 @@ void NetworkConditions::complete_next_flows(long double delay_us)
     allocate_rates();
 }
 
-void NetworkConditions::advance_to(sim_time::TimePoint time)
+void FluidNetworkModel::advance_to(sim_time::TimePoint time)
 {
     if (time < now_)
         throw std::invalid_argument("Network time must be monotonic");
@@ -284,7 +284,7 @@ void NetworkConditions::advance_to(sim_time::TimePoint time)
     now_ = time;
 }
 
-std::optional<FlowId> NetworkConditions::pop_completed_flow()
+std::optional<FlowId> FluidNetworkModel::pop_completed_flow()
 {
     if (completed_.empty())
         return std::nullopt;
@@ -293,7 +293,7 @@ std::optional<FlowId> NetworkConditions::pop_completed_flow()
     return id;
 }
 
-std::vector<FlowId> NetworkConditions::get_completed_flows()
+std::vector<FlowId> FluidNetworkModel::get_completed_flows()
 {
     std::vector<FlowId> result(completed_.begin(), completed_.end());
     completed_.clear();

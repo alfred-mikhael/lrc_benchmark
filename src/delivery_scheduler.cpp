@@ -53,7 +53,7 @@ DeliveryScheduler::DeliveryScheduler(std::optional<sim_time::Duration> computati
         throw std::invalid_argument("Computation duration must be nonnegative");
 }
 
-void DeliveryScheduler::start(NetworkConditions network, const StorageConditions &storage)
+void DeliveryScheduler::start(FluidNetworkModel network, const StorageConditions &storage)
 {
     if (!operations_.empty())
         throw std::logic_error("Previous session still has pending work");

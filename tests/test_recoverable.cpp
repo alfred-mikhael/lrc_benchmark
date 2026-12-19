@@ -82,9 +82,9 @@ protected:
             conditions.add_shard({{extent}, {3}}, {{8}, {0}});
         }
     }
-    NetworkConditions network(double rack_speed = 1, double helper_speed = 1)
+    FluidNetworkModel network(double rack_speed = 1, double helper_speed = 1)
     {
-        NetworkConditions result;
+        FluidNetworkModel result;
         result.add_rack({7}, {rack_speed, rack_speed});
         result.add_rack({8});
         result.add_machine({{7}, {0}});
@@ -93,7 +93,7 @@ protected:
         result.add_machine({{8}, {0}});
         return result;
     }
-    std::span<const std::byte> read(NetworkConditions scenario = {})
+    std::span<const std::byte> read(FluidNetworkModel scenario = {})
     {
         return data.read_shard({0}, {0}, code, conditions, scheduler, std::move(scenario), selection);
     }
@@ -239,7 +239,7 @@ TEST_F(RecoverableTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreR
         if (!context.submit(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
         return receive(context);
     };
-    NetworkConditions local;
+    FluidNetworkModel local;
     local.add_rack({7});
     local.add_machine({{7}, {1}}); // Accidental remote routing fails.
     expect_contents(read(local));
@@ -398,7 +398,7 @@ protected:
     std::unique_ptr<ErasureCode> code;
     std::unique_ptr<Recoverable> storage;
     std::unique_ptr<StorageConditions> placement;
-    NetworkConditions scenario;
+    FluidNetworkModel scenario;
     DeliveryScheduler scheduler;
     UniformMachineSelection selection{123};
     std::vector<std::vector<std::byte>> originals;
@@ -415,7 +415,7 @@ protected:
         storage->encode(*code);
         placement = std::make_unique<StorageConditions>(std::vector<rack_info>{},
             std::unordered_map<ShardAddress, MachineLocation, ShardAddressHash>{});
-        scenario = NetworkConditions{};
+        scenario = FluidNetworkModel{};
         for (size_t rack = 0; rack < racks; ++rack)
         {
             placement->add_rack({true, {rack}, {}});

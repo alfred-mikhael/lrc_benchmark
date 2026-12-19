@@ -62,7 +62,7 @@
 #include "src/codes/lrc/azure_lrc.h"
 #include "src/shard_placement.h"
 #include "src/storage_conditions.h"
-#include "src/network_conditions/network_conditions.h"
+#include "src/network_conditions/fluid_network_model.h"
 #include "src/network_conditions/background_load.h"
 #include <algorithm>
 #include <chrono>
@@ -375,9 +375,9 @@ namespace benchmark
         return conditions;
     }
 
-    inline NetworkConditions make_network(const StorageConditions &conditions, const Options &options)
+    inline FluidNetworkModel make_network(const StorageConditions &conditions, const Options &options)
     {
-        NetworkConditions network;
+        FluidNetworkModel network;
         for (const auto &[rack_id, rack] : conditions.get_racks())
         {
             network.add_rack(rack_id, {options.rack_speed, options.rack_speed});

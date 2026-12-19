@@ -32,7 +32,7 @@ node and rack failures between trials. These are per-step probabilities, not
 rates per second. Sampling follows rack-ID order, then node-ID order within each
 rack; nodes are sampled even when their rack is down.
 
-`NetworkConditions` separately configures incoming and outgoing capacities for
+`FluidNetworkModel` separately configures incoming and outgoing capacities for
 each machine and rack uplink. Units are decimal **kilobits per microsecond**:
 `1 kb/us = 1 Gb/s`. The defaults are 1 kb/us for both machine and rack links.
 Same-machine transfers complete immediately. Same-rack transfers share machine
@@ -182,7 +182,7 @@ percentiles. Failures from insufficient helpers or no healthy reconstruction
 machine are expected samples; unexpected execution errors fail the benchmark.
 
 To make paired comparisons with identical topology, copy the same already
-sampled `NetworkConditions` scenario for each repair; each copy tracks its own
+sampled `FluidNetworkModel` scenario for each repair; each copy tracks its own
 flows. These executables measure one code per run, not paired trials. Equal seeds
 alone do not give identical scenarios across different topologies: the number
 and order of draws depend on links and machines. Replay also requires the same
