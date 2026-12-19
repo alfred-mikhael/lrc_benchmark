@@ -1,36 +1,29 @@
 #include "utils.h"
 #include "src/codes/reed_solomon/utils.h"
 #include "src/delivery_scheduler.h"
-#include "src/recoverable.h"
+#include "src/repair_session.h"
 #include <omp.h>
 
 namespace
 {
     using namespace benchmark;
 
-    void initialize_data(Recoverable &storage, const ErasureCode &code, const Options &options)
-    {
-        std::mt19937_64 generator(options.data_seed);
-        for (size_t offset = 0; offset < options.extent_size; ++offset)
-            storage.write(static_cast<std::byte>(generator() & 255), offset);
-        storage.set_layout(code.get_layout_info());
-        storage.encode(code);
-    }
-
-    void measure_repair(Recoverable &storage, const ErasureCode &code,
-                        const StorageConditions &conditions, DeliveryScheduler &scheduler,
+    void measure_repair(const EncodedExtent &storage, const ErasureCode &code,
+                        const StorageConditions &conditions,
                         FluidNetworkModel scenario, MachineSelectionPolicy &selection,
-                        ShardId target, std::span<const std::byte> expected,
+                        ShardId target,
                         Measurements &wall_clock, Measurements &simulated)
     {
+        DeliveryScheduler scheduler;
         const auto simulated_ms = [&scheduler] {
             return std::chrono::duration<double, std::milli>(scheduler.now().time_since_epoch()).count();
         };
-        std::span<const std::byte> result;
+        std::shared_ptr<const std::byte[]> result;
         const auto start = Clock::now();
         try
         {
-            result = storage.read_shard({0}, target, code, conditions, scheduler, std::move(scenario), selection);
+            RepairSession session(storage, {0}, target, conditions, scheduler, std::move(scenario), selection);
+            result = session.read(code);
         }
         catch (const std::runtime_error &error)
         {
@@ -43,28 +36,21 @@ namespace
         }
         wall_clock.success.push_back(elapsed_ms(start));
         simulated.success.push_back(simulated_ms());
-        verify_output(result, expected);
+        verify_output({result.get(), storage.shard_size()}, {storage.shard(target).get(), storage.shard_size()});
     }
 
     void run_benchmark(const ErasureCode &code, const Options &options)
     {
-        Recoverable storage(options.extent_size, options.extent_size);
+        std::mt19937_64 generator(options.data_seed);
+        EncodedExtent storage(code, options.extent_size, [&](auto bytes) {
+            for (auto &byte : bytes) byte = static_cast<std::byte>(generator() & 255);
+        });
         const auto layout = make_topology(machine_count(code), options.nodes_per_rack);
         auto conditions = make_conditions(layout, options.availability_seed,
                                           options.disk, options.disk_seed);
         const auto baseline_network = make_network(layout, options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
         UniformMachineSelection selection(options.selection_seed);
-        DeliveryScheduler scheduler;
-        initialize_data(storage, code, options);
-        std::vector<std::span<const std::byte>> originals;
-        {
-            // Healthy reads during verification setup must not consume trial disk samples.
-            auto setup = conditions;
-            for (size_t id = 0; id < code.num_data_shards(); ++id)
-                originals.push_back(storage.read_shard({0}, {id}, code, setup, scheduler, baseline_network, selection));
-        }
-
         std::mt19937_64 target_generator(options.target_seed);
         Measurements wall_clock(options.repetitions), simulated(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
@@ -73,11 +59,11 @@ namespace
                 target_generator, wall_clock.time_steps, options.rack_failure);
             auto scenario = baseline_network;
             scenario.sample_background_load(background);
-            measure_repair(storage, code, conditions, scheduler, std::move(scenario), selection,
-                           target, originals[target.id], wall_clock, simulated);
+            measure_repair(storage, code, conditions, std::move(scenario), selection,
+                           target, wall_clock, simulated);
         }
         std::cout << "End-to-end repair (" << options.code << "): wall-clock time includes endpoint selection,"
-                     " output clearing, event processing, computation, decoding, and scheduler cleanup.\n"
+                     " output allocation and zeroing, event processing, computation, decoding, and scheduler cleanup.\n"
                      "Encoding, failure/background sampling, scenario copying, and verification excluded.\n"
                   << "CRS_REDUNDANCY=" << CRS_REDUNDANCY << ", Cauchy strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
         print_network_configuration(options);

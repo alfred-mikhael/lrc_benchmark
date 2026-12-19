@@ -8,6 +8,7 @@
 #include <utility>
 #include "src/codes/erasure_code.h"
 #include "src/codes/utils.h"
+#include "src/repair_session.h"
 #include "src/repair_response.h"
 #include "src/algebra/matrix.h"
 #include "src/algebra/bitwise.h"
@@ -43,30 +44,30 @@ inline decode_status validate_decode_inputs(
 
 // With redundant requests, decode as soon as the first k helpers arrive.
 // Remaining transfers may progress during decode and are cancelled at session end.
-inline bool receive_shards(const RepairContext &context, std::vector<RequestParameters> requests,
+inline bool receive_shards(const RepairSession &session, std::vector<RequestParameters> requests,
                            size_t k, std::vector<shard> &data, std::vector<shard> &parity)
 {
     std::set<OperationId> pending;
     for (auto &request : requests)
     {
-        const auto id = context.submit(std::move(request));
+        const auto id = session.submit(std::move(request));
         if (!id)
             return false;
         pending.insert(*id);
     }
     while (data.size() + parity.size() < k)
     {
-        auto batch = receive_repair(context.scheduler);
+        auto batch = session.receive();
         if (!batch || !pending.erase(batch->id))
             return false;
         auto *direct = std::get_if<DirectShardResponse>(&batch->payload);
-        if (!direct || direct->data.empty() || direct->shard_size != context.shard_size)
+        if (!direct || direct->data.empty() || direct->shard_size != session.shard_size)
             return false;
         for (auto &source : direct->data)
         {
-            if (!source.data() || source.shard_size != context.shard_size)
+            if (!source.data() || source.shard_size != session.shard_size)
                 return false;
-            EC_LOG("DEBUG", "event=consume_shard scheduler=" << &context.scheduler
+            EC_LOG("DEBUG", "event=consume_shard session=" << &session
                                                              << " operation=" << batch->id.id << " shard=" << source.shard_id.id
                                                              << " buffer=" << static_cast<const void *>(source.data()) << " bytes=" << source.shard_size);
             auto &destination = source.shard_id.id < k ? data : parity;
@@ -82,12 +83,12 @@ inline bool receive_shards(const RepairContext &context, std::vector<RequestPara
 // number of racks. Within each rack, data shards precede parity shards.
 inline std::vector<RequestParameters> select_repair_requests(
     ShardId target_shard, size_t total_shards, size_t helper_count,
-    const RepairContext &context)
+    const RepairSession &session)
 {
     std::map<RackId, std::vector<ShardId>> racks;
     for (size_t source = 0; source < total_shards; ++source)
-        if (ShardId{source} != target_shard && context.available(ShardId{source}))
-            racks[context.locate(ShardId{source}).rack_id].push_back(ShardId{source});
+        if (ShardId{source} != target_shard && session.available(ShardId{source}))
+            racks[session.locate(ShardId{source}).rack_id].push_back(ShardId{source});
     std::vector<RequestParameters> requests;
     if constexpr (CRS_REDUNDANCY > 0)
     {
@@ -179,7 +180,7 @@ template <typename Encoding>
 decode_status repair_from_racks(
     size_t k, const Encoding &encoding,
     const std::function<Computation(std::vector<uint8_t>)> &make_computation,
-    ShardId target, std::vector<RequestParameters> requests, const RepairContext &context)
+    ShardId target, std::vector<RequestParameters> requests, const RepairSession &session)
 {
     std::vector<ShardId> helpers;
     for (const auto &request : requests)
@@ -190,7 +191,7 @@ decode_status repair_from_racks(
         *coefficients = compute_fused_coefficients(target, k, helpers, encoding);
         return true;
     };
-    if (!run_computation(context.scheduler, std::move(prepare)))
+    if (!session.compute(std::move(prepare)))
         return decode_status::failure;
 
     size_t offset = 0;
@@ -200,8 +201,8 @@ decode_status repair_from_racks(
         const auto first = coefficients->begin() + offset;
         std::vector<uint8_t> factors(first, first + request.shard_ids.size());
         offset += request.shard_ids.size();
-        auto id = context.submit(RequestParameters::aggregated(request.rack_id,
-                                                               std::move(request.shard_ids), context.shard_size, make_computation(std::move(factors))));
+        auto id = session.submit(RequestParameters::aggregated(request.rack_id,
+                                                               std::move(request.shard_ids), session.shard_size, make_computation(std::move(factors))));
         if (!id)
             return decode_status::failure;
         pending.insert(*id);
@@ -209,28 +210,28 @@ decode_status repair_from_racks(
     std::vector<std::shared_ptr<const uint8_t[]>> contributions;
     while (!pending.empty())
     {
-        auto batch = receive_repair(context.scheduler);
+        auto batch = session.receive();
         if (!batch || !pending.erase(batch->id))
             return decode_status::failure;
         auto *result = std::get_if<AggregateResponse>(&batch->payload);
         if (!result || result->data.size() != 1 || !result->data.front() ||
-            result->shard_size != context.shard_size)
+            result->shard_size != session.shard_size)
             return decode_status::failure;
-        EC_LOG("DEBUG", "event=consume_aggregate scheduler=" << &context.scheduler
+        EC_LOG("DEBUG", "event=consume_aggregate session=" << &session
                                                              << " operation=" << batch->id.id << " index=" << contributions.size()
                                                              << " buffer=" << static_cast<const void *>(result->data.front().get())
                                                              << " bytes=" << result->shard_size);
         contributions.push_back(std::move(result->data.front()));
     }
-    auto combine = [parts = std::move(contributions), output = context.output,
-                    bytes = context.shard_size](auto, auto)
+    auto combine = [parts = std::move(contributions), output = session.output,
+                    bytes = session.shard_size](auto, auto)
     {
         auto destination = to_uint8_span(std::span(output.get(), bytes));
         for (const auto &part : parts)
             xor_avx2(destination, std::span(part.get(), bytes));
         return true;
     };
-    return run_computation(context.scheduler, std::move(combine))
+    return session.compute(std::move(combine))
                ? decode_status::success
                : decode_status::failure;
 }

@@ -1,5 +1,6 @@
 #include "azure_lrc.h"
 #include "src/codes/utils.h"
+#include "src/repair_session.h"
 #include "src/algebra/gf256.h"
 #include "src/logging.h"
 #include <algorithm>
@@ -206,9 +207,10 @@ decode_status AzureLRC::decode(
     return decode_status::success;
 }
 
-decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &context) const
+decode_status AzureLRC::repair(const RepairSession &session) const
 {
-    if (target_shard.id >= num_data_shards() || !context.output || !context.shard_size)
+    const auto target_shard = session.target;
+    if (target_shard.id >= num_data_shards() || !session.output || !session.shard_size)
     {
         EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id << " reason=invalid_arguments");
         return decode_status::failure;
@@ -218,7 +220,7 @@ decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &contex
     {
         if (ShardId{id} == target_shard)
             continue;
-        const bool healthy = context.available(ShardId{id});
+        const bool healthy = session.available(ShardId{id});
         EC_LOG("DEBUG", "event=helper_checked code=AzureLRC target=" << target_shard.id
             << " shard=" << id << " available=" << healthy);
         if (!healthy)
@@ -241,7 +243,7 @@ decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &contex
     std::map<OperationId, ShardId> pending;
     for (auto helper : available)
     {
-        const auto id = context.submit(RequestParameters::direct(context.locate(helper).rack_id, helper));
+        const auto id = session.submit(RequestParameters::direct(session.locate(helper).rack_id, helper));
         if (!id)
             return decode_status::failure;
         pending.emplace(*id, helper);
@@ -250,22 +252,22 @@ decode_status AzureLRC::repair(ShardId target_shard, const RepairContext &contex
     std::vector<shard> data, parity;
     while (!pending.empty())
     {
-        auto response = receive_repair(context.scheduler);
+        auto response = session.receive();
         if (!response)
             return decode_status::failure;
         auto expected = pending.extract(response->id);
         const auto *batch = std::get_if<DirectShardResponse>(&response->payload);
         if (expected.empty() || !batch || batch->data.size() != 1 ||
-            batch->shard_size != context.shard_size || batch->data.front().shard_id != expected.mapped())
+            batch->shard_size != session.shard_size || batch->data.front().shard_id != expected.mapped())
             return decode_status::failure;
         auto &destination = expected.mapped().id < num_data_shards() ? data : parity;
         destination.push_back(batch->data.front());
     }
 
     auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
-                        output = context.output, bytes = context.shard_size](auto, auto) {
+                        output = session.output, bytes = session.shard_size](auto, auto) {
         return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
     };
-    return run_computation(context.scheduler, std::move(reconstruct))
+    return session.compute(std::move(reconstruct))
         ? decode_status::success : decode_status::failure;
 }

@@ -1,8 +1,6 @@
 #pragma once
 
-#include "src/delivery_scheduler.h"
-#include "src/machine_selection.h"
-#include "src/storage_conditions.h"
+#include "src/identifiers.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -22,76 +20,6 @@ inline std::span<uint8_t> to_uint8_span(std::span<std::byte> bytes)
 inline std::span<const uint8_t> to_uint8_span(std::span<const std::byte> bytes)
 {
     return {reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size_bytes()};
-}
-
-// Dependencies for one repair. The caller keeps placement and the code stable
-// throughout the session. Only shared buffers are passed on to deferred work.
-struct RepairContext
-{
-    DeliveryScheduler &scheduler;
-    const StorageConditions &storage;
-    ExtentId extent;
-    MachineLocation reconstruction;
-    MachineSelectionPolicy &selection;
-    std::function<std::shared_ptr<const std::byte[]>(ShardId)> read;
-    std::shared_ptr<std::byte[]> output;
-    size_t shard_size;
-
-    MachineLocation locate(ShardId id) const
-    {
-        return storage.get_shard_location({extent, id});
-    }
-
-    bool available(ShardId id) const
-    {
-        return storage.get_machine_status(locate(id));
-    }
-
-    // Resolve a whole rack before selecting an aggregator or submitting work.
-    std::optional<OperationId> submit(RequestParameters request) const
-    {
-        if ((request.shard_size || !request.outputs.empty()) && request.shard_size != shard_size)
-            throw std::invalid_argument("Repair shard size differs from storage");
-        request.shard_size = shard_size;
-        request.reconstruction = reconstruction;
-        for (auto id : request.shard_ids)
-        {
-            const auto source = locate(id);
-            if (source.rack_id != request.rack_id)
-                throw std::invalid_argument("Helper source is outside the request rack");
-            if (!storage.get_machine_status(source))
-                return std::nullopt;
-            auto bytes = read(id);
-            request.inputs.emplace_back(bytes, reinterpret_cast<const uint8_t *>(bytes.get()));
-            request.sources.push_back(source);
-        }
-        if (request.mode == RequestMode::aggregated)
-            request.aggregation = select_machine(request.sources, selection);
-        return scheduler.request(std::move(request));
-    }
-};
-
-// Preserve exceptions until the simulated completion time. An ordinary
-// computation failure returns false and leaves dependent work unscheduled.
-inline bool run_computation(DeliveryScheduler &scheduler, Computation compute)
-{
-    const auto id = scheduler.request(RequestParameters::computation(std::move(compute)));
-    const auto outcome = scheduler.network_wait(id);
-    if (outcome.error)
-        std::rethrow_exception(outcome.error);
-    return outcome.phase == Operation::Phase::succeeded;
-}
-
-inline std::optional<RepairResponse> receive_repair(DeliveryScheduler &scheduler)
-{
-    auto result = scheduler.network_wait();
-    if (!result)
-        return std::nullopt;
-    if (auto *response = std::get_if<RepairResponse>(&*result))
-        return std::move(*response);
-    if (auto error = std::get<OperationOutcome>(*result).error)
-        std::rethrow_exception(error);
-    return std::nullopt;
 }
 
 // Return IDs absent from [0, shard_count), in ascending order. Present IDs may

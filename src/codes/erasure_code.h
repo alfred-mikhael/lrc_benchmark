@@ -8,7 +8,7 @@
 #include <vector>
 #include "src/repair_response.h"
 
-struct RepairContext;
+class RepairSession;
 
 enum class decode_status : bool
 {
@@ -82,10 +82,7 @@ public:
         std::span<const shard> received_parity,
         std::span<std::byte> output) const = 0;
 
-    // Choose healthy helpers and submit work through the active scheduler.
-    // The caller owns the session and provides zeroed, shared output storage.
-    // Wait for the final computation before returning success. The caller
-    // cancels any redundant work when repair returns or throws.
-    [[nodiscard]] virtual decode_status repair(
-        ShardId target_shard, const RepairContext &context) const = 0;
+    // Reconstruct the session target into its zeroed output. Wait for the
+    // final computation before returning. Session teardown cancels extra work.
+    [[nodiscard]] virtual decode_status repair(const RepairSession &session) const = 0;
 };

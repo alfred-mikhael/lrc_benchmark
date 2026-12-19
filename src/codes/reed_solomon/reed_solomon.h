@@ -38,5 +38,5 @@ public:
     // aggregated requests compute at a selected rack-local helper. Each request
     // shares its output allocation with the delivered response.
     [[nodiscard]] decode_status repair(
-        ShardId target_shard, const RepairContext &context) const override;
+        const RepairSession &session) const override;
 };

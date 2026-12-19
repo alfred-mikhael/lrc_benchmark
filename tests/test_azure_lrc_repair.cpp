@@ -57,13 +57,12 @@ protected:
             return std::shared_ptr<const std::byte[]>(storage,
                 reinterpret_cast<const std::byte *>(buffers[id.id].data()));
         };
-        auto output = std::make_shared<std::byte[]>(33);
-        RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(target),
-            scenario.selection, read, output, 33};
-        ASSERT_EQ(code.repair({target}, context), decode_status::success);
+        RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {target}, scenario.locate(target),
+            scenario.selection, read, 33};
+        ASSERT_EQ(code.repair(context), decode_status::success);
         EXPECT_EQ(reads, expected);
         EXPECT_FALSE(scenario.scheduler.network_try());
-        EXPECT_TRUE(std::ranges::equal(std::span(output.get(), 33), std::as_bytes(std::span(buffers[target]))));
+        EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 33), std::as_bytes(std::span(buffers[target]))));
     }
 };
 
@@ -83,12 +82,12 @@ TEST_F(AzureRepairTest, RejectsUnrelatedArrival)
         return std::shared_ptr<const std::byte[]>(storage,
             reinterpret_cast<const std::byte *>(buffers[id.id].data()));
     };
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
-        scenario.selection, read, std::make_shared<std::byte[]>(33), 33};
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
+        scenario.selection, read, 33};
     RequestParameters unrelated;
     unrelated.reconstruction = context.reconstruction;
     scenario.scheduler.request(std::move(unrelated));
-    EXPECT_EQ(code.repair({0}, context), decode_status::failure);
+    EXPECT_EQ(code.repair(context), decode_status::failure);
 }
 
 TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
@@ -96,9 +95,9 @@ TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
     RepairScenario scenario(16, 3);
     for (size_t i = 1; i < 16; ++i)
         scenario.storage.change_machine_status(scenario.locate(i), false);
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
-        scenario.selection, {}, std::make_shared<std::byte[]>(33), 33};
-    EXPECT_EQ(code.repair({0}, context), decode_status::failure);
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
+        scenario.selection, {}, 33};
+    EXPECT_EQ(code.repair(context), decode_status::failure);
     EXPECT_FALSE(scenario.scheduler.network_wait());
 }
 }

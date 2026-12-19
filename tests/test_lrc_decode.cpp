@@ -110,11 +110,10 @@ protected:
             requested_racks.insert(scenario.locate(id.id).rack_id);
             return read_buffer(id);
         };
-        auto output = std::make_shared<std::byte[]>(bytes);
-        RepairContext context{scenario.scheduler, scenario.storage, {0},
+        RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {target},
             scenario.locate(available ? std::countr_zero(available) : 0),
-            scenario.selection, read, output, bytes};
-        const auto status = code->repair({target}, context);
+            scenario.selection, read, bytes};
+        const auto status = code->repair(context);
         ASSERT_EQ(status, helpers < k ? decode_status::failure : decode_status::success);
         if (helpers < k) { EXPECT_TRUE(requested.empty()); return; }
         EXPECT_EQ(requested.size(), helpers);
@@ -124,7 +123,7 @@ protected:
             (id.id < k ? data : parity).push_back({id, read_buffer(id), bytes});
         std::vector<std::byte> direct(bytes);
         ASSERT_EQ(code->decode(ShardId{target}, data, parity, direct), decode_status::success);
-        EXPECT_TRUE(std::ranges::equal(std::span(output.get(), bytes), direct));
+        EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), direct));
         EXPECT_EQ(direct, buffers[target]);
     }
 
@@ -173,9 +172,9 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
     for (size_t id = 2; id < k + r; ++id)
         scenario.storage.move_shard({{0}, {id}}, local);
     scenario.storage.change_machine_status(scenario.locate(1), false);
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, local, scenario.selection,
-        [this](ShardId id) { return read_buffer(id); }, std::make_shared<std::byte[]>(bytes), bytes};
-    ASSERT_EQ(code->repair({1}, context), decode_status::success);
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {1}, local, scenario.selection,
+        [this](ShardId id) { return read_buffer(id); }, bytes};
+    ASSERT_EQ(code->repair(context), decode_status::success);
     // Reads overlap at one byte per microsecond. Aggregation charges coefficient
     // preparation, one rack computation and XOR. Direct repair charges decode.
     const auto disk = scenario.storage.get_disk_read_delay(local, bytes);
@@ -189,8 +188,8 @@ TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 {
     RepairScenario scenario(10, 3);
     scenario.storage.change_machine_status(scenario.locate(1), false);
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
-        scenario.selection, {}, {}, 1};
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
+        scenario.selection, {}, 1};
     const auto requests = select_repair_requests({0}, 10, 5, context);
     const std::array<size_t, 5> expected{3, 4, 2, 6, 7};
     ASSERT_EQ(requests.size(), expected.size());
@@ -206,15 +205,15 @@ TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 TEST_P(RackRepairTest, SlowHelperDoesNotBlockEarlierArrivalsFromTheSameRack)
 {
     RepairScenario scenario(k + r, 1);
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(0),
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {k - 1}, scenario.locate(0),
         scenario.selection, [this](ShardId id) { return read_buffer(id); },
-        std::make_shared<std::byte[]>(bytes), bytes};
+        bytes};
     // With shard 3 missing, shards 0, 1, 2 and 4 arrive before shard 5's disk read.
     const auto slow_read = scenario.storage.get_disk_read_delay(scenario.locate(5), bytes);
-    ASSERT_EQ(code->repair({k - 1}, context), decode_status::success);
+    ASSERT_EQ(code->repair(context), decode_status::success);
     EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), buffers[k - 1]));
     EXPECT_LT(scenario.scheduler.now(), sim_time::after_microseconds({}, slow_read.count()));
-    auto extra = receive_repair(scenario.scheduler);
+    auto extra = context.receive();
     ASSERT_TRUE(extra);
     const auto &batch = std::get<DirectShardResponse>(extra->payload);
     ASSERT_EQ(batch.data.size(), 1u);
@@ -231,15 +230,15 @@ TEST_P(RackRepairTest, PendingRequestsOwnBuffersAfterSubmissionException)
             throw std::runtime_error("Submission failed");
         return read_buffer(id);
     };
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(1),
-        scenario.selection, read, std::make_shared<std::byte[]>(bytes), bytes};
-    EXPECT_THROW(code->repair({0}, context), std::runtime_error);
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(1),
+        scenario.selection, read, bytes};
+    EXPECT_THROW(code->repair(context), std::runtime_error);
     std::weak_ptr<Buffers> observed = storage;
     storage.reset();
     EXPECT_FALSE(observed.expired());
     for (size_t i = 0; i < 2; ++i)
     {
-        auto response = receive_repair(scenario.scheduler);
+        auto response = context.receive();
         ASSERT_TRUE(response);
         EXPECT_EQ(std::holds_alternative<AggregateResponse>(response->payload), CRS_REDUNDANCY == 0);
     }
@@ -262,13 +261,12 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeWithoutCopyBuffers)
         EXPECT_EQ(id, ShardId{2});
         return input;
     };
-    auto output = std::make_shared<std::byte[]>(2);
-    RepairContext context{scenario.scheduler, scenario.storage, {0}, scenario.locate(2),
-        scenario.selection, read, output, 2};
-    ASSERT_EQ(code.repair({0}, context), decode_status::success);
+    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(2),
+        scenario.selection, read, 2};
+    ASSERT_EQ(code.repair(context), decode_status::success);
     const std::array<shard, 1> helpers{{{2, input, 2}}};
     std::array<std::byte, 2> direct{};
     ASSERT_EQ(code.decode({0}, {}, helpers, direct), decode_status::success);
-    EXPECT_TRUE(std::ranges::equal(std::span(output.get(), 2), direct));
+    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 2), direct));
     EXPECT_EQ(scenario.scheduler.now(), sim_time::TimePoint{} + std::chrono::microseconds{11});
 }

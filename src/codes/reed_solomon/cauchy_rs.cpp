@@ -216,28 +216,29 @@ decode_status CauchyReedSolomonCode::decode(
     return decode_status::success;
 }
 
-decode_status CauchyReedSolomonCode::repair(ShardId target_shard, const RepairContext &context) const
+decode_status CauchyReedSolomonCode::repair(const RepairSession &session) const
 {
-    EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << context.shard_size);
+    const auto target_shard = session.target;
+    EC_LOG("DEBUG", "event=repair_begin code=CauchyReedSolomonCode target=" << target_shard.id << " bytes=" << session.shard_size);
     const auto k = num_data_shards();
     auto requests = select_repair_requests(target_shard, k + num_parity_shards(),
-        k + CRS_REDUNDANCY, context);
-    if (validate_repair_inputs(target_shard, context.shard_size, get_layout_info(), requests) == decode_status::failure)
+        k + CRS_REDUNDANCY, session);
+    if (validate_repair_inputs(target_shard, session.shard_size, get_layout_info(), requests) == decode_status::failure)
         return decode_status::failure;
-    if (!context.shard_size)
+    if (!session.shard_size)
         return decode_status::success;
-    if (!context.output)
+    if (!session.output)
         return decode_status::failure;
     if constexpr (CRS_REDUNDANCY > 0)
     {
         std::vector<shard> data, parity;
-        if (!receive_shards(context, std::move(requests), k, data, parity))
+        if (!receive_shards(session, std::move(requests), k, data, parity))
             return decode_status::failure;
         auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
-                            output = context.output, bytes = context.shard_size](auto, auto) {
+                            output = session.output, bytes = session.shard_size](auto, auto) {
             return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
         };
-        return run_computation(context.scheduler, std::move(reconstruct))
+        return session.compute(std::move(reconstruct))
             ? decode_status::success : decode_status::failure;
     }
 
@@ -251,5 +252,5 @@ decode_status CauchyReedSolomonCode::repair(ShardId target_shard, const RepairCo
         };
     };
     return repair_from_racks(k, encoding, make_computation,
-        target_shard, std::move(requests), context);
+        target_shard, std::move(requests), session);
 }
