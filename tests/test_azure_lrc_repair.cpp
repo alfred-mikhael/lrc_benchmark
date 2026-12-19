@@ -40,9 +40,9 @@ protected:
         auto context = scenario.start(extent, target);
         ASSERT_EQ(code.repair(context), decode_status::success);
         // One operation per helper, followed by the final decode.
-        EXPECT_EQ(scenario.scheduler.network_wait(OperationId{expected}).phase, Operation::Phase::succeeded);
-        EXPECT_THROW(scenario.scheduler.network_wait(OperationId{expected + 1}), std::out_of_range);
-        EXPECT_FALSE(scenario.scheduler.network_try());
+        EXPECT_EQ(context.network_wait(OperationId{expected}).phase, Operation::Phase::succeeded);
+        EXPECT_THROW(context.network_wait(OperationId{expected + 1}), std::out_of_range);
+        EXPECT_FALSE(context.network_try());
         EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 33), std::span(extent.shard({target}).get(), 33)));
     }
 };
@@ -73,6 +73,6 @@ TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
         scenario.storage.change_machine_status(scenario.locate(i), false);
     auto context = scenario.start(extent, 0);
     EXPECT_EQ(code.repair(context), decode_status::failure);
-    EXPECT_FALSE(scenario.scheduler.network_wait());
+    EXPECT_FALSE(context.network_wait());
 }
 }

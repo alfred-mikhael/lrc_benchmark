@@ -85,7 +85,7 @@ std::optional<OperationId> RepairSession::submit(RequestParameters request) cons
 bool RepairSession::compute(Computation compute) const
 {
     const auto id = scheduler.request(RequestParameters::computation(std::move(compute)));
-    const auto outcome = scheduler.network_wait(id);
+    const auto outcome = network_wait(id);
     if (outcome.error)
         std::rethrow_exception(outcome.error);
     return outcome.phase == Operation::Phase::succeeded;
@@ -93,7 +93,7 @@ bool RepairSession::compute(Computation compute) const
 
 std::optional<RepairResponse> RepairSession::receive() const
 {
-    auto result = scheduler.network_wait();
+    auto result = network_wait();
     if (!result)
         return std::nullopt;
     if (auto *response = std::get_if<RepairResponse>(&*result))

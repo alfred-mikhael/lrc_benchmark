@@ -104,7 +104,7 @@ protected:
         ASSERT_EQ(status, helpers < k ? decode_status::failure : decode_status::success);
         if (helpers < k)
         {
-            EXPECT_FALSE(scenario.scheduler.network_wait());
+            EXPECT_FALSE(context.network_wait());
             return;
         }
 
@@ -243,7 +243,7 @@ TEST_P(RackRepairTest, PendingRequestsOwnBuffersAfterSubmissionException)
         ASSERT_EQ(batch.data.size(), 1u);
         EXPECT_EQ(batch.data.front().storage, extent->shard({i}));
     }
-    EXPECT_FALSE(scenario.scheduler.network_wait());
+    EXPECT_FALSE(context.network_wait());
     EXPECT_EQ(observed.use_count(), owners);
 }
 

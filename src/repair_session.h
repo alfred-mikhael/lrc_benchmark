@@ -27,6 +27,18 @@ public:
 
     // Reject the entire request if any helper is unavailable.
     std::optional<OperationId> submit(RequestParameters request) const;
+
+    // Both waits advance simulated time. Do not call them from event or
+    // computation callbacks. Waiting by ID leaves queued responses untouched.
+    OperationOutcome network_wait(OperationId id) const { return scheduler.network_wait(id); }
+    // Consume the next response or failure/cancellation outcome. Returns
+    // empty when there is no more work.
+    std::optional<RepairReception> network_wait() const { return scheduler.network_wait(); }
+    // Consume only an already queued result, without advancing simulated time.
+    std::optional<RepairReception> network_try() const { return scheduler.network_try(); }
+
+    // Wait for a response, rethrowing recorded exceptions. Cancellation,
+    // ordinary failure and exhaustion all return empty.
     std::optional<RepairResponse> receive() const;
     bool compute(Computation computation) const;
     void cancel(OperationId id) const { scheduler.cancel(id); }

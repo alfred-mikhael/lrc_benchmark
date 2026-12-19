@@ -251,7 +251,7 @@ TEST_F(RepairSessionTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOr
         rejected.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Rejected request computed"; return false; };
         EXPECT_FALSE(context.submit(rejected));
         EXPECT_EQ(selection.calls.size(), 1u);
-        EXPECT_FALSE(scheduler.network_try());
+        EXPECT_FALSE(context.network_try());
         if (!context.submit(code.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
         return receive(context);
     };
@@ -355,7 +355,7 @@ TEST_F(RepairSessionTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferVi
             EXPECT_EQ(std::get<AggregateResponse>(batch->payload).data[i].get(), request.outputs[i].get());
             expect_contents(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data[i].get(), 8)));
         }
-        EXPECT_FALSE(scheduler.network_try());
+        EXPECT_FALSE(context.network_try());
         std::ranges::copy(std::as_bytes(std::span(std::get<AggregateResponse>(batch->payload).data.front().get(), 8)), context.output.get());
         return decode_status::success;
     };
