@@ -32,6 +32,11 @@ struct RepairScenario
         }
     }
 
+    RepairSession start(const EncodedExtent &data, size_t target)
+    {
+        return RepairSession(data, {0}, {target}, storage, scheduler, std::move(network), selection);
+    }
+
     MachineLocation locate(size_t id) const
     {
         return storage.get_shard_location({{0}, {id}});

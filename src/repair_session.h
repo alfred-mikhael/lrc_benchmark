@@ -10,17 +10,10 @@
 class RepairSession
 {
 public:
-    using Reader = std::function<std::shared_ptr<const std::byte[]>(ShardId)>;
-
     RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
                   const StorageConditions &storage, DeliveryScheduler &scheduler,
                   FluidNetworkModel network, MachineSelectionPolicy &selection);
 
-    // For scenarios that supply their own buffers and reconstruction node.
-    RepairSession(DeliveryScheduler &scheduler, FluidNetworkModel network,
-                  const StorageConditions &storage, ExtentId extent, ShardId target,
-                  MachineLocation reconstruction, MachineSelectionPolicy &selection,
-                  Reader reader, size_t bytes);
     ~RepairSession();
     RepairSession(const RepairSession &) = delete;
     RepairSession &operator=(const RepairSession &) = delete;
@@ -48,5 +41,5 @@ private:
     const StorageConditions &storage;
     const ExtentId extent;
     MachineSelectionPolicy &selection;
-    Reader read_buffer;
+    const EncodedExtent &data;
 };

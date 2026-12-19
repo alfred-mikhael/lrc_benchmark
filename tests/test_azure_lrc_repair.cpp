@@ -24,24 +24,11 @@ class AzureRepairTest : public ::testing::Test
 {
 protected:
     AzureLRC code{1};
-    using Buffers = std::array<std::array<uint8_t, 33>, 16>;
-    std::shared_ptr<Buffers> storage = std::make_shared<Buffers>();
-    Buffers &buffers = *storage;
-
-    void SetUp() override
-    {
-        constexpr uint8_t coefficients[2][12] = {
-            {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 1, 2, 3, 4, 5, 6},
-            {0x1D, 0x74, 0x69, 0xCD, 0xD0, 0xB9, 1, 4, 5, 0x10, 0x11, 0x14}};
-        for (size_t d = 0; d < 12; ++d)
-            for (size_t i = 0; i < 33; ++i)
-            {
-                buffers[d][i] = (d * 71 + i * 19) & 255;
-                buffers[12 + d / 6][i] ^= buffers[d][i];
-                for (size_t p = 0; p < 2; ++p)
-                    buffers[14 + p][i] ^= GF256::mult(coefficients[p][d], buffers[d][i]);
-            }
-    }
+    EncodedExtent extent{code, 12 * 33, [d = size_t{0}](auto bytes) mutable {
+        for (size_t i = 0; i < bytes.size(); ++i)
+            bytes[i] = std::byte((d * 71 + i * 19) & 255);
+        ++d;
+    }};
 
     void check_repair(size_t target, std::vector<size_t> missing, size_t expected)
     {
@@ -50,19 +37,13 @@ protected:
         for (auto id : missing)
             if (id != target)
                 scenario.storage.change_machine_status(scenario.locate(id), false);
-        size_t reads = 0;
-        auto read = [&](ShardId id) {
-            EXPECT_NE(id.id, target);
-            ++reads;
-            return std::shared_ptr<const std::byte[]>(storage,
-                reinterpret_cast<const std::byte *>(buffers[id.id].data()));
-        };
-        RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {target}, scenario.locate(target),
-            scenario.selection, read, 33};
+        auto context = scenario.start(extent, target);
         ASSERT_EQ(code.repair(context), decode_status::success);
-        EXPECT_EQ(reads, expected);
+        // One operation per helper, followed by the final decode.
+        EXPECT_EQ(scenario.scheduler.network_wait(OperationId{expected}).phase, Operation::Phase::succeeded);
+        EXPECT_THROW(scenario.scheduler.network_wait(OperationId{expected + 1}), std::out_of_range);
         EXPECT_FALSE(scenario.scheduler.network_try());
-        EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 33), std::as_bytes(std::span(buffers[target]))));
+        EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 33), std::span(extent.shard({target}).get(), 33)));
     }
 };
 
@@ -78,12 +59,7 @@ TEST_F(AzureRepairTest, LocalAndGlobalRepairsAcceptOutOfOrderArrivals)
 TEST_F(AzureRepairTest, RejectsUnrelatedArrival)
 {
     RepairScenario scenario(16, 3);
-    auto read = [&](ShardId id) {
-        return std::shared_ptr<const std::byte[]>(storage,
-            reinterpret_cast<const std::byte *>(buffers[id.id].data()));
-    };
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
-        scenario.selection, read, 33};
+    auto context = scenario.start(extent, 0);
     RequestParameters unrelated;
     unrelated.reconstruction = context.reconstruction;
     scenario.scheduler.request(std::move(unrelated));
@@ -95,8 +71,7 @@ TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
     RepairScenario scenario(16, 3);
     for (size_t i = 1; i < 16; ++i)
         scenario.storage.change_machine_status(scenario.locate(i), false);
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
-        scenario.selection, {}, 33};
+    auto context = scenario.start(extent, 0);
     EXPECT_EQ(code.repair(context), decode_status::failure);
     EXPECT_FALSE(scenario.scheduler.network_wait());
 }

@@ -70,29 +70,22 @@ protected:
     // Cauchy packets are 33 bytes: exercise vectorized XOR and its scalar tail.
     static constexpr size_t k = 4, r = 3, bytes = 792;
     std::unique_ptr<ErasureCode> code;
-    using Buffers = std::vector<std::vector<std::byte>>;
-    std::shared_ptr<Buffers> storage = std::make_shared<Buffers>(k + r, std::vector<std::byte>(bytes));
-    Buffers &buffers = *storage;
+    std::optional<EncodedExtent> extent;
 
-    std::shared_ptr<const std::byte[]> read_buffer(ShardId id) const
+    std::span<const std::byte> original(size_t id) const
     {
-        return {storage, buffers[id.id].data()};
+        return {extent->shard({id}).get(), bytes};
     }
 
     void SetUp() override
     {
         if (GetParam()) code = std::make_unique<CauchyReedSolomonCode>(k, r, 8, 3, 2);
         else code = std::make_unique<ReedSolomonCode>(k, r, 2);
-        std::vector<std::span<const std::byte>> data;
-        std::vector<std::span<std::byte>> parity;
-        for (size_t id = 0; id < k; ++id)
-        {
-            for (size_t offset = 0; offset < bytes; ++offset)
-                buffers[id][offset] = std::byte((id * 71 + offset * 13) % 256);
-            data.push_back(buffers[id]);
-        }
-        for (size_t id = k; id < k + r; ++id) parity.push_back(buffers[id]);
-        code->encode(data, parity);
+        extent.emplace(*code, k * bytes, [id = size_t{0}](auto buffer) mutable {
+            for (size_t offset = 0; offset < buffer.size(); ++offset)
+                buffer[offset] = std::byte((id * 71 + offset * 13) % 256);
+            ++id;
+        });
     }
 
     void check_repair(size_t target, unsigned available, size_t racks, bool reverse)
@@ -101,30 +94,42 @@ protected:
         RepairScenario scenario(k + r, racks, reverse);
         for (size_t id = 0; id < k + r; ++id)
             scenario.storage.change_machine_status(scenario.locate(id), available & (1u << id));
-        std::set<ShardId> requested;
-        std::set<RackId> requested_racks;
-        auto read = [&](ShardId id) {
-            EXPECT_NE(id.id, target);
-            EXPECT_TRUE(available & (1u << id.id));
-            EXPECT_TRUE(requested.insert(id).second);
-            requested_racks.insert(scenario.locate(id.id).rack_id);
-            return read_buffer(id);
-        };
-        RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {target},
-            scenario.locate(available ? std::countr_zero(available) : 0),
-            scenario.selection, read, bytes};
+        if (!available)
+        {
+            EXPECT_THROW(scenario.start(*extent, target), std::runtime_error);
+            return;
+        }
+        auto context = scenario.start(*extent, target);
         const auto status = code->repair(context);
         ASSERT_EQ(status, helpers < k ? decode_status::failure : decode_status::success);
-        if (helpers < k) { EXPECT_TRUE(requested.empty()); return; }
+        if (helpers < k)
+        {
+            EXPECT_FALSE(scenario.scheduler.network_wait());
+            return;
+        }
+
+        std::set<ShardId> requested;
+        std::set<RackId> requested_racks;
+        for (const auto &request : select_repair_requests({target}, k + r, k + CRS_REDUNDANCY, context))
+        {
+            requested_racks.insert(request.rack_id);
+            for (auto id : request.shard_ids)
+            {
+                EXPECT_NE(id.id, target);
+                EXPECT_TRUE(available & (1u << id.id));
+                EXPECT_TRUE(requested.insert(id).second);
+                EXPECT_EQ(scenario.locate(id.id).rack_id, request.rack_id);
+            }
+        }
         EXPECT_EQ(requested.size(), helpers);
         check_rack_count(available, racks, helpers, requested_racks.size());
         std::vector<shard> data, parity;
         for (const ShardId id : requested)
-            (id.id < k ? data : parity).push_back({id, read_buffer(id), bytes});
+            (id.id < k ? data : parity).push_back({id, extent->shard(id), bytes});
         std::vector<std::byte> direct(bytes);
         ASSERT_EQ(code->decode(ShardId{target}, data, parity, direct), decode_status::success);
         EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), direct));
-        EXPECT_EQ(direct, buffers[target]);
+        EXPECT_TRUE(std::ranges::equal(direct, original(target)));
     }
 
     void check_rack_count(unsigned available, size_t racks, size_t helpers, size_t actual)
@@ -172,15 +177,14 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
     for (size_t id = 2; id < k + r; ++id)
         scenario.storage.move_shard({{0}, {id}}, local);
     scenario.storage.change_machine_status(scenario.locate(1), false);
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {1}, local, scenario.selection,
-        [this](ShardId id) { return read_buffer(id); }, bytes};
+    auto context = scenario.start(*extent, 1);
     ASSERT_EQ(code->repair(context), decode_status::success);
     // Reads overlap at one byte per microsecond. Aggregation charges coefficient
     // preparation, one rack computation and XOR. Direct repair charges decode.
     const auto disk = scenario.storage.get_disk_read_delay(local, bytes);
     const auto computation = std::chrono::microseconds{CRS_REDUNDANCY == 0 ? 15 : 5};
     EXPECT_EQ(scenario.scheduler.now(), sim_time::after_microseconds({}, disk.count()) + computation);
-    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), buffers[1]));
+    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), original(1)));
 }
 
 #if CRS_REDUNDANCY > 0
@@ -188,8 +192,9 @@ TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 {
     RepairScenario scenario(10, 3);
     scenario.storage.change_machine_status(scenario.locate(1), false);
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(0),
-        scenario.selection, {}, 1};
+    ReedSolomonCode code(5, 5, 1);
+    EncodedExtent data(code, 5);
+    auto context = scenario.start(data, 0);
     const auto requests = select_repair_requests({0}, 10, 5, context);
     const std::array<size_t, 5> expected{3, 4, 2, 6, 7};
     ASSERT_EQ(requests.size(), expected.size());
@@ -205,13 +210,12 @@ TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 TEST_P(RackRepairTest, SlowHelperDoesNotBlockEarlierArrivalsFromTheSameRack)
 {
     RepairScenario scenario(k + r, 1);
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {k - 1}, scenario.locate(0),
-        scenario.selection, [this](ShardId id) { return read_buffer(id); },
-        bytes};
+    scenario.storage.change_machine_status(scenario.locate(k - 1), false);
+    auto context = scenario.start(*extent, k - 1);
     // With shard 3 missing, shards 0, 1, 2 and 4 arrive before shard 5's disk read.
     const auto slow_read = scenario.storage.get_disk_read_delay(scenario.locate(5), bytes);
     ASSERT_EQ(code->repair(context), decode_status::success);
-    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), buffers[k - 1]));
+    EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), original(k - 1)));
     EXPECT_LT(scenario.scheduler.now(), sim_time::after_microseconds({}, slow_read.count()));
     auto extra = context.receive();
     ASSERT_TRUE(extra);
@@ -224,26 +228,23 @@ TEST_P(RackRepairTest, SlowHelperDoesNotBlockEarlierArrivalsFromTheSameRack)
 TEST_P(RackRepairTest, PendingRequestsOwnBuffersAfterSubmissionException)
 {
     RepairScenario scenario(k + r, k + r);
-    size_t reads = 0;
-    auto read = [&](ShardId id) {
-        if (++reads == 3)
-            throw std::runtime_error("Submission failed");
-        return read_buffer(id);
-    };
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(1),
-        scenario.selection, read, bytes};
-    EXPECT_THROW(code->repair(context), std::runtime_error);
-    std::weak_ptr<Buffers> observed = storage;
-    storage.reset();
-    EXPECT_FALSE(observed.expired());
-    for (size_t i = 0; i < 2; ++i)
+    auto context = scenario.start(*extent, 0);
+    std::weak_ptr<const std::byte[]> observed = extent->shard({1});
+    const auto owners = observed.use_count();
+    ASSERT_TRUE(context.submit(RequestParameters::direct({1}, {1})));
+    ASSERT_TRUE(context.submit(RequestParameters::direct({2}, {2})));
+    EXPECT_THROW(context.submit(RequestParameters::direct({0}, {3})), std::invalid_argument);
+    EXPECT_GT(observed.use_count(), owners);
+    for (size_t i = 1; i <= 2; ++i)
     {
         auto response = context.receive();
         ASSERT_TRUE(response);
-        EXPECT_EQ(std::holds_alternative<AggregateResponse>(response->payload), CRS_REDUNDANCY == 0);
+        const auto &batch = std::get<DirectShardResponse>(response->payload);
+        ASSERT_EQ(batch.data.size(), 1u);
+        EXPECT_EQ(batch.data.front().storage, extent->shard({i}));
     }
     EXPECT_FALSE(scenario.scheduler.network_wait());
-    EXPECT_TRUE(observed.expired());
+    EXPECT_EQ(observed.use_count(), owners);
 }
 
 INSTANTIATE_TEST_SUITE_P(ReedSolomonVariants, RackRepairTest, ::testing::Bool());
@@ -252,19 +253,16 @@ INSTANTIATE_TEST_SUITE_P(ReedSolomonVariants, RackRepairTest, ::testing::Bool())
 TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeWithoutCopyBuffers)
 {
     ReplicaCode code(0, 3);
-    auto input = std::make_shared<std::byte[]>(2);
-    input[0] = std::byte{42};
-    input[1] = std::byte{255};
+    EncodedExtent extent(code, 2, [](auto bytes) {
+        bytes[0] = std::byte{42};
+        bytes[1] = std::byte{255};
+    });
     RepairScenario scenario(3, 1);
+    scenario.storage.change_machine_status(scenario.locate(0), false);
     scenario.storage.change_machine_status(scenario.locate(1), false);
-    auto read = [&](ShardId id) {
-        EXPECT_EQ(id, ShardId{2});
-        return input;
-    };
-    RepairSession context{scenario.scheduler, std::move(scenario.network), scenario.storage, {0}, {0}, scenario.locate(2),
-        scenario.selection, read, 2};
+    auto context = scenario.start(extent, 0);
     ASSERT_EQ(code.repair(context), decode_status::success);
-    const std::array<shard, 1> helpers{{{2, input, 2}}};
+    const std::array<shard, 1> helpers{{{2, extent.shard({2}), 2}}};
     std::array<std::byte, 2> direct{};
     ASSERT_EQ(code.decode({0}, {}, helpers, direct), decode_status::success);
     EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), 2), direct));

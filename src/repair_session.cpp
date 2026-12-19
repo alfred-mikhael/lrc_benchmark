@@ -21,19 +21,9 @@ namespace
 RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
                              const StorageConditions &storage, DeliveryScheduler &scheduler,
                              FluidNetworkModel network, MachineSelectionPolicy &selection)
-    : RepairSession(scheduler, std::move(network), storage, extent, target,
-                    select_reconstruction(data, extent, target, storage, selection), selection,
-                    [&data](ShardId id) { return data.shard(id); }, data.shard_size())
-{
-}
-
-RepairSession::RepairSession(DeliveryScheduler &scheduler, FluidNetworkModel network,
-                             const StorageConditions &storage, ExtentId extent, ShardId target,
-                             MachineLocation reconstruction, MachineSelectionPolicy &selection,
-                             Reader reader, size_t bytes)
-    : target(target), reconstruction(reconstruction), shard_size(bytes),
-      output(std::make_shared<std::byte[]>(bytes)), scheduler(scheduler), storage(storage),
-      extent(extent), selection(selection), read_buffer(std::move(reader))
+    : target(target), reconstruction(select_reconstruction(data, extent, target, storage, selection)),
+      shard_size(data.shard_size()), output(std::make_shared<std::byte[]>(shard_size)),
+      scheduler(scheduler), storage(storage), extent(extent), selection(selection), data(data)
 {
     scheduler.start(std::move(network), storage);
 }
@@ -81,7 +71,7 @@ std::optional<OperationId> RepairSession::submit(RequestParameters request) cons
             throw std::invalid_argument("Helper source is outside the request rack");
         if (!storage.get_machine_status(source))
             return std::nullopt;
-        auto bytes = read_buffer(id);
+        auto bytes = data.shard(id);
         request.inputs.emplace_back(bytes, reinterpret_cast<const uint8_t *>(bytes.get()));
         request.sources.push_back(source);
     }
