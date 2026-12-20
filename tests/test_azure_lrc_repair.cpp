@@ -1,3 +1,4 @@
+#include "src/repair/strategies/local_strategy.h"
 #include "src/codes/lrc/azure_lrc.h"
 #include "repair_scenario.h"
 #include <algorithm>
@@ -38,7 +39,7 @@ protected:
             if (id != target)
                 scenario.storage.change_machine_status(scenario.locate(id), false);
         auto context = scenario.start(extent, target);
-        ASSERT_EQ(code.repair(context), decode_status::success);
+        ASSERT_EQ(LocalStrategy(code).repair(context), decode_status::success);
         // One operation per helper, followed by the final decode.
         EXPECT_EQ(context.network_wait(OperationId{expected}).phase, Operation::Phase::succeeded);
         EXPECT_THROW(context.network_wait(OperationId{expected + 1}), std::out_of_range);
@@ -51,7 +52,7 @@ TEST_F(AzureRepairTest, LocalAndGlobalRepairsAcceptOutOfOrderArrivals)
 {
     check_repair(0, {0}, 6);
     check_repair(7, {7}, 6);
-    check_repair(0, {0, 1}, 14);
+    check_repair(0, {0, 1}, 13);
     check_repair(7, {7, 8, 9}, 13);
     check_repair(0, {0, 1, 6, 7}, 12);
 }
@@ -63,7 +64,7 @@ TEST_F(AzureRepairTest, RejectsUnrelatedArrival)
     RequestParameters unrelated;
     unrelated.reconstruction = context.reconstruction;
     scenario.scheduler.request(std::move(unrelated));
-    EXPECT_EQ(code.repair(context), decode_status::failure);
+    EXPECT_EQ(LocalStrategy(code).repair(context), decode_status::failure);
 }
 
 TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
@@ -72,7 +73,7 @@ TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
     for (size_t i = 1; i < 16; ++i)
         scenario.storage.change_machine_status(scenario.locate(i), false);
     auto context = scenario.start(extent, 0);
-    EXPECT_EQ(code.repair(context), decode_status::failure);
+    EXPECT_EQ(LocalStrategy(code).repair(context), decode_status::failure);
     EXPECT_FALSE(context.network_wait());
 }
 }

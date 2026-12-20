@@ -3,10 +3,10 @@
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/repair/common.h"
-#include "src/repair/direct_strategy.h"
-#include "src/repair/hedged_read_strategy.h"
-#include "src/repair/local_strategy.h"
-#include "src/repair/rack_aggregation_strategy.h"
+#include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/hedged_read_strategy.h"
+#include "src/repair/strategies/local_strategy.h"
+#include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/repair_session.h"
 #include <algorithm>
 #include <gtest/gtest.h>
@@ -51,7 +51,21 @@ namespace
         check_repair(code, [&](const RepairSession &session) {
             EXPECT_EQ(repair::available_helpers(code, session), (std::vector<ShardId>{{1}, {2}, {3}, {4}}));
             const ShardId helpers[] = {{4}, {2}, {1}};
-            return repair::direct(code, session, helpers);
+            repair::PendingReads pending;
+            std::vector<shard> received;
+            if (!repair::submit_reads(session, std::span(helpers).first(2), pending) ||
+                !repair::receive_shards(session, pending, received, 1))
+                return decode_status::failure;
+            EXPECT_EQ(received.size(), 1u);
+            EXPECT_EQ(pending.size(), 1u);
+            if (!repair::submit_reads(session, std::span(helpers).last(1), pending) ||
+                !repair::receive_shards(session, pending, received, 3))
+                return decode_status::failure;
+            EXPECT_TRUE(pending.empty());
+            EXPECT_EQ(received.size(), 3u);
+            EXPECT_TRUE(std::all_of(session.output.get(), session.output.get() + session.shard_size,
+                                    [](std::byte b) { return b == std::byte{}; }));
+            return repair::decode(code, session, std::move(received));
         });
     }
 
@@ -66,7 +80,20 @@ namespace
         check_repair(code, local, true);
         check_repair(code, [&](const auto &session) { return DirectStrategy(code).repair(session); }, true);
         check_repair(code, [&](const auto &session) {
-            return repair::rack_aggregate(code, session, code.local_helpers(session.target));
+            repair::PendingAggregates pending;
+            if (!repair::submit_aggregate_reads(code, session, code.local_helpers(session.target), pending))
+                return decode_status::failure;
+            EXPECT_EQ(pending.size(), 2u);
+            while (!pending.empty())
+            {
+                auto response = session.receive();
+                if (!response || !pending.erase(response->id))
+                    return decode_status::failure;
+                const auto &part = std::get<AggregateResponse>(response->payload);
+                for (size_t i = 0; i < session.shard_size; ++i)
+                    session.output[i] ^= std::byte(part.data.at(0)[i]);
+            }
+            return decode_status::success;
         });
     }
 

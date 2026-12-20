@@ -1,3 +1,5 @@
+#include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/delivery_scheduler.h"
 #include "src/repair_session.h"
 #include "src/storage_conditions.h"
@@ -14,21 +16,12 @@ namespace
 {
 using namespace std::chrono_literals;
 
-class ControlledCode : public ErasureCode
+class ControlledStrategy : public RepairStrategy
 {
 public:
     mutable std::vector<std::shared_ptr<uint8_t[]>> buffers;
     std::function<decode_status(const RepairSession &)> on_repair;
 
-    ControlledCode() : ErasureCode(1, 3) {}
-    layout_info get_layout_info() const noexcept override { return {3, 1, 1}; }
-    void encode(const std::vector<std::span<const std::byte>> &data,
-                const std::vector<std::span<std::byte>> &parity) const override
-    {
-        for (auto destination : parity) std::ranges::copy(data.front(), destination.begin());
-    }
-    decode_status decode(ShardId, std::span<const shard>, std::span<const shard>,
-                         std::span<std::byte>) const override { return decode_status::failure; }
     decode_status repair(const RepairSession &context) const override
     {
         return on_repair(context);
@@ -63,7 +56,8 @@ public:
 class RepairSessionTest : public ::testing::Test
 {
 protected:
-    ControlledCode code;
+    ReplicaCode code{1, 4};
+    ControlledStrategy strategy;
     EncodedExtent data{code, 8, [](auto bytes) {
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = std::byte(i + 1);
     }};
@@ -90,7 +84,7 @@ protected:
     }
     std::span<const std::byte> read(FluidNetworkModel scenario = {})
     {
-        result = RepairSession(data, {0}, {0}, conditions, scheduler, std::move(scenario), selection).read(code);
+        result = RepairSession(data, {0}, {0}, conditions, scheduler, std::move(scenario), selection).read(strategy);
         return {result.get(), data.shard_size()};
     }
     void expect_contents(std::span<const std::byte> actual)
@@ -116,7 +110,7 @@ TEST_F(RepairSessionTest, HealthyReadsUseLocalTransfersWithoutSelection)
         {
             EXPECT_EQ(RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).reconstruction,
                       conditions.get_shard_location({{extent}, {shard}}));
-            expect_contents({RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).read(code).get(), data.shard_size()});
+            expect_contents({RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
         }
     EXPECT_TRUE(selection.calls.empty());
     scheduler.start(network(), conditions);
@@ -131,7 +125,7 @@ TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
         disks.add_shard({{0}, {id}}, {{7}, {0}});
     for (size_t id : {0u, 1u})
     {
-        expect_contents({RepairSession(data, {0}, {id}, disks, scheduler, network(), selection).read(code).get(), data.shard_size()});
+        expect_contents({RepairSession(data, {0}, {id}, disks, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
         EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8us);
     }
 }
@@ -156,7 +150,7 @@ TEST_F(RepairSessionTest, ValidatesIndicesAndCompletePlacementBeforeSelection)
     EXPECT_THROW(RepairSession(data, {0}, {4}, conditions, scheduler, network(), selection).reconstruction, std::out_of_range);
     StorageConditions incomplete(layout);
     incomplete.add_shard({{0}, {0}}, {{7}, {0}});
-    EXPECT_THROW(RepairSession(data, {0}, {0}, incomplete, scheduler, network(), selection).read(code), std::out_of_range);
+    EXPECT_THROW(RepairSession(data, {0}, {0}, incomplete, scheduler, network(), selection).read(strategy), std::out_of_range);
     EXPECT_TRUE(selection.calls.empty());
 }
 
@@ -189,10 +183,10 @@ TEST_F(RepairSessionTest, DirectRequestsUseReconstructionAndAllowAdaptiveSubmiss
 {
     conditions.change_machine_status({{7}, {0}}, false);
     selection.choose = [](auto candidates) { return candidates.back(); };
-    code.on_repair = [&](const RepairSession &context) {
+    strategy.on_repair = [&](const RepairSession &context) {
         for (size_t id : {1u, 2u})
         {
-            if (!context.submit(code.request(RequestMode::direct, {7}, {{id}}))) return decode_status::failure;
+            if (!context.submit(strategy.request(RequestMode::direct, {7}, {{id}}))) return decode_status::failure;
             if (receive(context) != decode_status::success) return decode_status::failure;
         }
         return decode_status::success;
@@ -209,8 +203,8 @@ TEST_F(RepairSessionTest, AggregationWaitsForInputsThenTransfersOutputFromSelect
     selection.choose = [&](auto candidates) {
         return selection.calls.size() == 1 ? candidates.back() : candidates.front();
     };
-    code.on_repair = [&](const RepairSession &context) {
-        auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
+    strategy.on_repair = [&](const RepairSession &context) {
+        auto request = strategy.request(RequestMode::aggregated, {7}, {{1}, {2}});
         request.compute = [&](auto inputs, auto outputs) {
             EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 64ns);
             EXPECT_EQ(inputs.size(), 2u);
@@ -231,8 +225,8 @@ TEST_F(RepairSessionTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAr
 {
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.move_shard({{0}, {2}}, {{7}, {1}});
-    code.on_repair = [&](const RepairSession &context) {
-        if (!context.submit(code.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
+    strategy.on_repair = [&](const RepairSession &context) {
+        if (!context.submit(strategy.request(RequestMode::aggregated, {7}, {{1}, {2}}))) return decode_status::failure;
         return receive(context);
     };
     static const ClusterTopology single{{7, 1}};
@@ -246,13 +240,13 @@ TEST_F(RepairSessionTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOr
 {
     conditions.change_machine_status({{7}, {0}}, false);
     conditions.change_machine_status({{7}, {1}}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        auto rejected = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
+    strategy.on_repair = [&](const RepairSession &context) {
+        auto rejected = strategy.request(RequestMode::aggregated, {7}, {{1}, {2}});
         rejected.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Rejected request computed"; return false; };
         EXPECT_FALSE(context.submit(rejected));
         EXPECT_EQ(selection.calls.size(), 1u);
         EXPECT_FALSE(context.network_try());
-        if (!context.submit(code.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
+        if (!context.submit(strategy.request(RequestMode::direct, {7}, {{2}}))) return decode_status::failure;
         return receive(context);
     };
     expect_contents(read(network()));
@@ -261,7 +255,7 @@ TEST_F(RepairSessionTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOr
 TEST_F(RepairSessionTest, DirectRequestCanDeliverUnmodifiedInput)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &context) {
+    strategy.on_repair = [&](const RepairSession &context) {
         if (!context.submit(RequestParameters{RequestMode::direct, {7}, {{1}}, {}, {}})) return decode_status::failure;
         const auto batch = context.receive();
         if (!batch) return decode_status::failure;
@@ -276,8 +270,8 @@ TEST_F(RepairSessionTest, DirectRequestCanDeliverUnmodifiedInput)
 TEST_F(RepairSessionTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        auto request = code.request(RequestMode::direct, {7}, {{1}});
+    strategy.on_repair = [&](const RepairSession &context) {
+        auto request = strategy.request(RequestMode::direct, {7}, {{1}});
         request.compute = [](auto, auto) -> bool { throw std::runtime_error("Compute exception"); };
         context.submit(request);
         return receive(context);
@@ -285,8 +279,8 @@ TEST_F(RepairSessionTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
     try { read(network()); FAIL() << "Expected computation failure"; }
     catch (const std::runtime_error &error) { EXPECT_STREQ(error.what(), "Compute exception"); }
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us);
-    code.on_repair = [&](const RepairSession &context) {
-        context.submit(code.request(RequestMode::direct, {7}, {{1}}));
+    strategy.on_repair = [&](const RepairSession &context) {
+        context.submit(strategy.request(RequestMode::direct, {7}, {{1}}));
         return receive(context);
     };
     expect_contents(read(network()));
@@ -295,7 +289,7 @@ TEST_F(RepairSessionTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
 TEST_F(RepairSessionTest, RepairExceptionCancelsQueuedComputationAndPreservesFailure)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &) -> decode_status {
+    strategy.on_repair = [&](const RepairSession &) -> decode_status {
         scheduler.request(RequestParameters::computation([](auto, auto) {
             ADD_FAILURE() << "Discarded computation ran";
             return true;
@@ -309,8 +303,8 @@ TEST_F(RepairSessionTest, RepairExceptionCancelsQueuedComputationAndPreservesFai
 TEST_F(RepairSessionTest, FailedDecodeCancelsPendingRead)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        auto request = code.request(RequestMode::direct, {7}, {{2}});
+    strategy.on_repair = [&](const RepairSession &context) {
+        auto request = strategy.request(RequestMode::direct, {7}, {{2}});
         request.compute = [](auto, auto) -> bool { ADD_FAILURE() << "Cancelled computation ran"; return false; };
         context.submit(request);
         return decode_status::failure;
@@ -325,8 +319,8 @@ TEST_F(RepairSessionTest, FailedDecodeCancelsPendingRead)
 TEST_F(RepairSessionTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 {
     conditions.change_rack_status({7}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        if (!context.submit(code.request(RequestMode::aggregated, {8}, {{3}}))) return decode_status::failure;
+    strategy.on_repair = [&](const RepairSession &context) {
+        if (!context.submit(strategy.request(RequestMode::aggregated, {8}, {{3}}))) return decode_status::failure;
         return receive(context);
     };
     expect_contents(read(network()));
@@ -338,9 +332,9 @@ TEST_F(RepairSessionTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 TEST_F(RepairSessionTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferViews)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        auto request = code.request(RequestMode::aggregated, {7}, {{1}, {2}});
-        auto extra = code.request(RequestMode::direct, {7}, {{1}});
+    strategy.on_repair = [&](const RepairSession &context) {
+        auto request = strategy.request(RequestMode::aggregated, {7}, {{1}, {2}});
+        auto extra = strategy.request(RequestMode::direct, {7}, {{1}});
         request.outputs.push_back(extra.outputs.front());
         request.compute = [](auto inputs, auto outputs) {
             for (size_t i = 0; i < inputs.size(); ++i)
@@ -365,9 +359,9 @@ TEST_F(RepairSessionTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferVi
 TEST_F(RepairSessionTest, SubmissionExceptionFinalizesEarlierWork)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    code.on_repair = [&](const RepairSession &context) {
-        context.submit(code.request(RequestMode::direct, {7}, {{2}}));
-        context.submit(code.request(RequestMode::direct, {8}, {{1}})); // Wrong rack.
+    strategy.on_repair = [&](const RepairSession &context) {
+        context.submit(strategy.request(RequestMode::direct, {7}, {{2}}));
+        context.submit(strategy.request(RequestMode::direct, {8}, {{1}})); // Wrong rack.
         return decode_status::success;
     };
     EXPECT_THROW(read(network()), std::invalid_argument);
@@ -390,7 +384,7 @@ namespace
 class RealCodeRecoveryTest : public ::testing::TestWithParam<int>
 {
 protected:
-    std::unique_ptr<ErasureCode> code;
+    std::unique_ptr<LinearCode> code;
     std::unique_ptr<EncodedExtent> storage;
     std::shared_ptr<const std::byte[]> result;
     ClusterTopology layout;
@@ -432,7 +426,8 @@ protected:
     {
         FluidNetworkModel scenario(layout, {0.1, 0.1}, {0.1, 0.1});
         RepairSession session(*storage, {0}, {id}, *placement, *scheduler, std::move(scenario), selection);
-        result = session.read(*code);
+        result = GetParam() == 0 ? session.read(DirectStrategy(*code))
+                                 : session.read(RackAggregationStrategy(*code));
         return {result.get(), storage->shard_size()};
     }
 
