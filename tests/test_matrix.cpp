@@ -4,6 +4,20 @@
 
 namespace
 {
+    TEST(MatrixGF256Test, AugmentCopiesMatrixAndColumn)
+    {
+        auto base = MatrixGF256::identity(2);
+        const uint8_t column[] = {3, 7};
+        const auto left = base.augment(column);
+        const auto joined = left.augment(base);
+        base(0, 0) = 0;
+        ASSERT_EQ(joined.num_rows(), 2u);
+        ASSERT_EQ(joined.num_cols(), 5u);
+        const uint8_t expected[][5] = {{1, 0, 3, 1, 0}, {0, 1, 7, 0, 1}};
+        for (size_t i = 0; i < 2; ++i)
+            EXPECT_TRUE(std::ranges::equal(joined.get_row(i), expected[i]));
+    }
+
     template <typename M>
     class MatrixTest : public ::testing::Test
     {

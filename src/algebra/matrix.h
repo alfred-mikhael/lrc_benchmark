@@ -1,5 +1,6 @@
 #pragma once
 #include "gf256.h"
+#include <algorithm>
 #include <cassert>
 #include <memory>
 #include <utility>
@@ -125,6 +126,42 @@ public:
 
     constexpr explicit MatrixGF256(size_t n)
         : MatrixGF256(n, n) {}
+
+    /// Return an n by n identity matrix.
+    [[nodiscard]] static MatrixGF256 identity(size_t n)
+    {
+        MatrixGF256 result(n);
+        for (size_t i = 0; i < n; ++i)
+            result(i, i) = 1;
+        return result;
+    }
+
+    /// Return [this | rhs] without modifying either matrix. Row counts must match.
+    [[nodiscard]] MatrixGF256 augment(const MatrixGF256 &rhs) const
+    {
+        assert(row_count == rhs.row_count);
+        MatrixGF256 result(row_count, column_count + rhs.column_count);
+        for (size_t i = 0; i < row_count; ++i)
+        {
+            auto destination = result.data.get() + i * result.column_count;
+            auto next = std::ranges::copy(get_row(i), destination).out;
+            std::ranges::copy(rhs.get_row(i), next);
+        }
+        return result;
+    }
+
+    /// Append a single column with one entry per row, returning a new matrix.
+    [[nodiscard]] MatrixGF256 augment(std::span<const uint8_t> rhs) const
+    {
+        assert(row_count == rhs.size());
+        MatrixGF256 result(row_count, column_count + 1);
+        for (size_t i = 0; i < row_count; ++i)
+        {
+            std::ranges::copy(get_row(i), &result(i, 0));
+            result(i, column_count) = rhs[i];
+        }
+        return result;
+    }
 
     [[nodiscard]] constexpr size_t num_rows() const noexcept { return row_count; }
 
