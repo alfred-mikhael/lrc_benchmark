@@ -7,9 +7,7 @@
 std::vector<ShardId> RackAggregationStrategy::select_helpers(const RepairSession &session) const
 {
     const auto available = repair::available_helpers(code, session);
-    std::map<RackId, std::vector<ShardId>> racks;
-    for (auto id : available)
-        racks[session.locate(id).rack_id].push_back(id);
+    const auto racks = repair::group_by_rack(session, available);
 
     // Stable sorting preserves rack ID order on ties and encoding order within racks.
     std::vector<std::span<const ShardId>> groups;

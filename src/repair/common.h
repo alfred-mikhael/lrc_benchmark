@@ -4,6 +4,8 @@
 #include <map>
 #include <set>
 
+class RepairSession;
+
 namespace repair
 {
     using PendingReads = std::map<OperationId, ShardId>;
@@ -15,6 +17,10 @@ namespace repair
 
     // Any n - d + 1 helpers suffice. If fewer survive, try all survivors.
     [[nodiscard]] size_t recovery_count(const ErasureCode &code, size_t available);
+
+    // Rack IDs in ascending order, preserving helper order within each rack.
+    [[nodiscard]] std::map<RackId, std::vector<ShardId>> group_by_rack(
+        const RepairSession &session, std::span<const ShardId> helpers);
 
     // Submit one direct request per helper without waiting. Append accepted
     // requests to pending, including those accepted before a submission fails.

@@ -50,42 +50,6 @@ void ReedSolomonCode::encode(
         GF256::fma_avx2(to_uint8_span(parity_shards[p]), inputs, generator.get_row(num_data_shards() + p), num_threads);
 }
 
-decode_status ReedSolomonCode::repair(const RepairSession &session) const
-{
-    const auto target_shard = session.target;
-    EC_LOG("DEBUG", "event=repair_begin code=ReedSolomonCode target=" << target_shard.id << " bytes=" << session.shard_size);
-    const auto k = num_data_shards();
-    auto requests = select_repair_requests(target_shard, k + num_parity_shards(),
-        k + CRS_REDUNDANCY, session);
-    if (validate_repair_inputs(target_shard, session.shard_size, get_layout_info(), requests) == decode_status::failure)
-        return decode_status::failure;
-    if (!session.shard_size)
-        return decode_status::success;
-    if (!session.output)
-        return decode_status::failure;
-    if constexpr (CRS_REDUNDANCY > 0)
-    {
-        std::vector<shard> data, parity;
-        if (!receive_shards(session, std::move(requests), k, data, parity))
-            return decode_status::failure;
-        auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
-                            output = session.output, bytes = session.shard_size](auto, auto) {
-            return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
-        };
-        return session.compute(std::move(reconstruct))
-            ? decode_status::success : decode_status::failure;
-    }
-
-    const auto make_computation = [threads = num_threads](std::vector<uint8_t> factors) -> Computation {
-        return [factors = std::move(factors), threads](auto inputs, auto outputs) {
-            GF256::fma_avx2(outputs.front(), inputs, factors, threads);
-            return true;
-        };
-    };
-    auto encoding = [this](size_t parity, size_t data) { return generator(num_data_shards() + parity, data); };
-    return repair_from_racks(k, encoding, make_computation,
-        target_shard, std::move(requests), session);
-}
 
 decode_status ReedSolomonCode::decode(
     ShardId target_shard, span<const shard> received_data,

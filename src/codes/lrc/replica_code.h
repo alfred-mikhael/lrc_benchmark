@@ -18,6 +18,4 @@ public:
         std::span<const shard> received_data,
         std::span<const shard> received_parity,
         std::span<std::byte> output) const override;
-    [[nodiscard]] virtual decode_status repair(
-        const RepairSession &session) const override;
 };

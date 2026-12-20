@@ -12,6 +12,9 @@ public:
 
     [[nodiscard]] decode_status repair(const RepairSession &session) const override;
 
+    // Take one healthy helper per rack per round, including spare requests.
+    [[nodiscard]] std::vector<ShardId> select_helpers(const RepairSession &session) const;
+
 private:
     const ErasureCode &code;
     const size_t extra_reads;

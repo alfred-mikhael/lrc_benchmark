@@ -1,10 +1,8 @@
 #include "azure_lrc.h"
 #include "src/codes/utils.h"
-#include "src/repair_session.h"
 #include "src/algebra/gf256.h"
 #include "src/logging.h"
 #include <algorithm>
-#include <map>
 #include <vector>
 
 namespace
@@ -217,69 +215,4 @@ decode_status AzureLRC::decode(
         return decode_status::failure;
     EC_LOG("DEBUG", "event=decode_success code=AzureLRC target=" << target_shard.id << " helpers=" << inputs.size());
     return decode_status::success;
-}
-
-decode_status AzureLRC::repair(const RepairSession &session) const
-{
-    const auto target_shard = session.target;
-    if (target_shard.id >= num_data_shards() || !session.output || !session.shard_size)
-    {
-        EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id << " reason=invalid_arguments");
-        return decode_status::failure;
-    }
-    std::vector<ShardId> available_data, available_parity, available;
-    for (size_t id = 0; id < num_data_shards() + num_parity_shards(); ++id)
-    {
-        if (ShardId{id} == target_shard)
-            continue;
-        const bool healthy = session.available(ShardId{id});
-        EC_LOG("DEBUG", "event=helper_checked code=AzureLRC target=" << target_shard.id
-            << " shard=" << id << " available=" << healthy);
-        if (!healthy)
-            continue;
-        (id < num_data_shards() ? available_data : available_parity).push_back(ShardId{id});
-        available.push_back(ShardId{id});
-    }
-    const bool local = can_local_repair(target_shard, available_data, available_parity);
-    if (!local && !can_global_repair(available_data, available_parity))
-    {
-        EC_LOG("DEBUG", "event=repair_failure code=AzureLRC target=" << target_shard.id
-            << " reason=insufficient_helpers data=" << available_data.size() << " parity=" << available_parity.size());
-        return decode_status::failure;
-    }
-    if (local)
-        std::erase_if(available, [target_shard](ShardId id) { return !same_local_group(target_shard, id); });
-    EC_LOG("DEBUG", "event=repair_path code=AzureLRC target=" << target_shard.id
-        << " mode=" << (local ? "local" : "global") << " helpers=" << available.size());
-
-    std::map<OperationId, ShardId> pending;
-    for (auto helper : available)
-    {
-        const auto id = session.submit(RequestParameters::direct(session.locate(helper).rack_id, helper));
-        if (!id)
-            return decode_status::failure;
-        pending.emplace(*id, helper);
-    }
-
-    std::vector<shard> data, parity;
-    while (!pending.empty())
-    {
-        auto response = session.receive();
-        if (!response)
-            return decode_status::failure;
-        auto expected = pending.extract(response->id);
-        const auto *batch = std::get_if<DirectShardResponse>(&response->payload);
-        if (expected.empty() || !batch || batch->data.size() != 1 ||
-            batch->shard_size != session.shard_size || batch->data.front().shard_id != expected.mapped())
-            return decode_status::failure;
-        auto &destination = expected.mapped().id < num_data_shards() ? data : parity;
-        destination.push_back(batch->data.front());
-    }
-
-    auto reconstruct = [this, target_shard, data = std::move(data), parity = std::move(parity),
-                        output = session.output, bytes = session.shard_size](auto, auto) {
-        return decode(target_shard, data, parity, {output.get(), bytes}) == decode_status::success;
-    };
-    return session.compute(std::move(reconstruct))
-        ? decode_status::success : decode_status::failure;
 }

@@ -8,8 +8,6 @@
 #include <vector>
 #include "src/repair_response.h"
 
-class RepairSession;
-
 enum class decode_status : bool
 {
     success,
@@ -26,7 +24,7 @@ typedef struct layout_info
 /**
  * Common interface for erasure codes, including replication, Reed-Solomon,
  * and locally repairable codes. Implementations define their shard layout
- * and provide encoding, decoding, and repair operations on byte buffers.
+ * and provide encoding and decoding operations on byte buffers.
  */
 class ErasureCode
 {
@@ -85,8 +83,4 @@ public:
         std::span<const shard> received_data,
         std::span<const shard> received_parity,
         std::span<std::byte> output) const = 0;
-
-    // Reconstruct the session target into its zeroed output. Wait for the
-    // final computation before returning. Session teardown cancels extra work.
-    [[nodiscard]] virtual decode_status repair(const RepairSession &session) const = 0;
 };

@@ -2,13 +2,30 @@
 #include "src/repair/common.h"
 #include <algorithm>
 
-decode_status HedgedReadStrategy::repair(const RepairSession &session) const
+std::vector<ShardId> HedgedReadStrategy::select_helpers(const RepairSession &session) const
 {
-    auto candidates = repair::available_helpers(code, session);
+    const auto candidates = repair::available_helpers(code, session);
     const auto required = repair::recovery_count(code, candidates.size());
     const auto spares = std::min(extra_reads, candidates.size() - required);
-    candidates.resize(required + spares);
+    const auto racks = repair::group_by_rack(session, candidates);
+    std::vector<ShardId> helpers;
+    for (size_t round = 0; helpers.size() < required + spares; ++round)
+    {
+        for (const auto &[rack, ids] : racks)
+        {
+            if (round < ids.size())
+                helpers.push_back(ids[round]);
+            if (helpers.size() == required + spares)
+                break;
+        }
+    }
+    return helpers;
+}
 
+decode_status HedgedReadStrategy::repair(const RepairSession &session) const
+{
+    const auto candidates = select_helpers(session);
+    const auto required = repair::recovery_count(code, candidates.size());
     repair::PendingReads pending;
     std::vector<shard> received;
     if (!required || !repair::submit_reads(session, candidates, pending))

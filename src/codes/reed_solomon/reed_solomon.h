@@ -30,12 +30,4 @@ public:
         std::span<const shard> received_data,
         std::span<const shard> received_parity,
         std::span<std::byte> output) const override;
-
-    // Output must be zeroed. With redundancy, batch raw helpers by rack and
-    // decode the first k arrivals. Without redundancy, aggregate one weighted
-    // target contribution per rack. Direct requests compute at reconstruction;
-    // aggregated requests compute at a selected rack-local helper. Each request
-    // shares its output allocation with the delivered response.
-    [[nodiscard]] decode_status repair(
-        const RepairSession &session) const override;
 };

@@ -12,6 +12,15 @@ std::vector<ShardId> repair::available_helpers(const ErasureCode &code, const Re
     return helpers;
 }
 
+std::map<RackId, std::vector<ShardId>> repair::group_by_rack(
+    const RepairSession &session, std::span<const ShardId> helpers)
+{
+    std::map<RackId, std::vector<ShardId>> racks;
+    for (auto id : helpers)
+        racks[session.locate(id).rack_id].push_back(id);
+    return racks;
+}
+
 size_t repair::recovery_count(const ErasureCode &code, size_t available)
 {
     const size_t n = code.num_data_shards() + code.num_parity_shards();

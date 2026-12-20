@@ -2,6 +2,8 @@
 
 #include "src/codes/erasure_code.h"
 
+class RepairSession;
+
 // A reusable repair algorithm. Per-read state belongs to the session or the call.
 class RepairStrategy
 {
