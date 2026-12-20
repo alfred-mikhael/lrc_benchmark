@@ -86,20 +86,23 @@ outputs before publication; afterward leave them unchanged through decoding and
 cleanup. `Recoverable` finalizes outstanding work before returning. Do not run
 concurrent repairs sharing its output or a code's workspace.
 
-With the default `CRS_REDUNDANCY=0`, Reed–Solomon and Cauchy select exactly
-`k` helpers from the fewest racks and aggregate one weighted contribution per rack.
-With `CRS_REDUNDANCY > 0`, they select up to `k + CRS_REDUNDANCY` helpers
-round-robin across healthy racks, submit one request per shard, and decode
-the first `k` arrivals. Replica repair
-uses a direct request. Cauchy uses its packet/strip representation.
+The end-to-end benchmark accepts `--strategy direct|hedged|local|rack-aggregation`.
+Reed–Solomon and Cauchy default to rack aggregation, selecting `k` helpers
+from the fewest healthy racks. Replication defaults to direct reads. Azure
+defaults to local repair with direct fallback. Only Azure supports `local`.
+
+For `hedged`, set `--extra-reads N` to issue up to N additional requests
+immediately (default 1). Helpers are selected round-robin across racks.
+For Reed–Solomon and Cauchy, decoding starts after the first `k` arrivals.
 
 ## Building and running
 
 ```sh
 make test
 make benchmark
-# Separate build for redundant direct requests:
-make BUILD_DIR=build/redundant CPPFLAGS=-DCRS_REDUNDANCY=2 test benchmark
+build/benchmarks/main rs --strategy rack-aggregation
+build/benchmarks/main cauchy --strategy hedged --extra-reads 2
+build/benchmarks/main azure --strategy local
 ```
 
 `build/benchmarks/main` reports simulated repair latency and wall-clock runtime

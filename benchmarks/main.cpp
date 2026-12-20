@@ -1,5 +1,8 @@
 #include "utils.h"
-#include "src/codes/reed_solomon/utils.h"
+#include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/hedged_read_strategy.h"
+#include "src/repair/strategies/local_strategy.h"
+#include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/delivery_scheduler.h"
 #include "src/repair_session.h"
 #include <omp.h>
@@ -8,7 +11,28 @@ namespace
 {
     using namespace benchmark;
 
-    void measure_repair(const EncodedExtent &storage, const ErasureCode &code,
+    std::unique_ptr<RepairStrategy> make_strategy(const ErasureCode &code, const Options &options)
+    {
+        if (options.strategy == "direct")
+            return std::make_unique<DirectStrategy>(code);
+        if (options.strategy == "hedged")
+            return std::make_unique<HedgedReadStrategy>(code, options.extra_reads.value_or(1));
+        if (options.strategy == "local")
+        {
+            if (auto lrc = dynamic_cast<const LRC *>(&code))
+                return std::make_unique<LocalStrategy>(*lrc);
+            throw std::invalid_argument("Local repair requires an LRC");
+        }
+        if (options.strategy == "rack-aggregation")
+        {
+            if (auto linear = dynamic_cast<const LinearCode *>(&code))
+                return std::make_unique<RackAggregationStrategy>(*linear);
+            throw std::invalid_argument("Rack aggregation requires a linear code");
+        }
+        throw std::invalid_argument("Unknown repair strategy");
+    }
+
+    void measure_repair(const EncodedExtent &storage, const RepairStrategy &strategy,
                         const StorageConditions &conditions,
                         FluidNetworkModel scenario, MachineSelectionPolicy &selection,
                         ShardId target,
@@ -23,7 +47,7 @@ namespace
         try
         {
             RepairSession session(storage, {0}, target, conditions, scheduler, std::move(scenario), selection);
-            result = session.read(code);
+            result = session.read(strategy);
         }
         catch (const std::runtime_error &error)
         {
@@ -39,7 +63,7 @@ namespace
         verify_output({result.get(), storage.shard_size()}, {storage.shard(target).get(), storage.shard_size()});
     }
 
-    void run_benchmark(const ErasureCode &code, const Options &options)
+    void run_benchmark(const ErasureCode &code, const RepairStrategy &strategy, const Options &options)
     {
         std::mt19937_64 generator(options.data_seed);
         EncodedExtent storage(code, options.extent_size, [&](auto bytes) {
@@ -59,13 +83,16 @@ namespace
                 target_generator, wall_clock.time_steps, options.rack_failure);
             auto scenario = baseline_network;
             scenario.sample_background_load(background);
-            measure_repair(storage, code, conditions, std::move(scenario), selection,
+            measure_repair(storage, strategy, conditions, std::move(scenario), selection,
                            target, wall_clock, simulated);
         }
         std::cout << "End-to-end repair (" << options.code << "): wall-clock time includes endpoint selection,"
                      " output allocation and zeroing, event processing, computation, decoding, and scheduler cleanup.\n"
                      "Encoding, failure/background sampling, scenario copying, and verification excluded.\n"
-                  << "CRS_REDUNDANCY=" << CRS_REDUNDANCY << ", Cauchy strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
+                  << "Strategy=" << options.strategy;
+        if (options.strategy == "hedged")
+            std::cout << ", extra reads=" << options.extra_reads.value_or(1);
+        std::cout << ", Cauchy strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
         print_network_configuration(options);
         print_disk_configuration(options);
         print_summary("Wall-clock runtime", code, wall_clock, options);
@@ -83,7 +110,8 @@ int main(int argc, char **argv)
         omp_set_num_threads(options.thread_count);
         const auto code = benchmark::make_code(options);
         std::cout << "Threads: " << options.thread_count << '\n';
-        run_benchmark(*code, options);
+        const auto strategy = make_strategy(*code, options);
+        run_benchmark(*code, *strategy, options);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

@@ -74,6 +74,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -122,6 +123,8 @@ namespace benchmark
         size_t parity_count = BENCHMARK_PARITY_SHARDS;
         size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         std::string_view code = "rs";
+        std::string_view strategy;
+        std::optional<size_t> extra_reads;
         size_t repetitions = BENCHMARK_REPETITIONS;
         size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK;
         double machine_speed = BENCHMARK_MACHINE_SPEED;
@@ -208,7 +211,7 @@ namespace benchmark
     inline Options parse_options(int argc, char **argv, bool allow_code_selection)
     {
         const char *usage = allow_code_selection
-                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [--disk-read off|slow|med|fast] [--disk-seed N] [simulation options; see readme.md]"
+                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [--strategy direct|hedged|local|rack-aggregation] [--extra-reads N] [--disk-read off|slow|med|fast] [--disk-seed N] [simulation options; see readme.md]"
                                 : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
         Options options;
         bool code_selected = false;
@@ -247,6 +250,10 @@ namespace benchmark
                 options.code = argument;
                 code_selected = true;
             }
+            else if (allow_code_selection && argument == "--strategy" && i + 1 < argc)
+                options.strategy = argv[++i];
+            else if (allow_code_selection && argument == "--extra-reads" && i + 1 < argc)
+                options.extra_reads = parse_number<size_t>(argv[++i]);
             else if (!allow_code_selection && (argument == "--disk-read" || argument == "--disk-seed"))
                 throw std::invalid_argument("Disk options require the end-to-end benchmark");
             else if (argument.starts_with("--") && i + 1 < argc)
@@ -254,6 +261,17 @@ namespace benchmark
             else
                 throw std::invalid_argument(usage);
         }
+        if (allow_code_selection && options.strategy.empty())
+        {
+            if (options.code == "replica")
+                options.strategy = "direct";
+            else if (options.code == "azure")
+                options.strategy = "local";
+            else
+                options.strategy = "rack-aggregation";
+        }
+        if (options.extra_reads && options.strategy != "hedged")
+            throw std::invalid_argument("--extra-reads requires --strategy hedged");
         if (options.code == "replica")
         {
             if (data_selected && options.data_count != 1)
