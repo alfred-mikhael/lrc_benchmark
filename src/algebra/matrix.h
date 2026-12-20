@@ -229,37 +229,74 @@ public:
         return {data.get() + row * column_count, column_count};
     }
 
-    /// Reduce the first pivot_columns columns in place to identity, with zero
-    /// rows below it. Apply the same row operations to all remaining columns,
-    /// allowing callers to carry an augmented right-hand side or identity matrix.
-    /// Returns false if a pivot is missing; this matrix is then partially reduced.
-    /// Requires pivot_columns <= num_rows() and pivot_columns <= num_cols().
-    [[nodiscard]] bool row_reduce(size_t pivot_columns)
+private:
+    template<typename AugmentedRow>
+    size_t row_reduce_impl(size_t pivot_columns, AugmentedRow augmented_row)
     {
-        assert(pivot_columns <= row_count);
-        assert(pivot_columns <= column_count);
-        for (size_t col = 0; col < pivot_columns; ++col)
+        size_t rank = 0;
+        for (size_t col = 0; col < pivot_columns && rank < row_count; ++col)
         {
-            size_t pivot = col;
+            size_t pivot = rank;
             while (pivot < row_count && (*this)(pivot, col) == 0)
                 ++pivot;
             if (pivot == row_count)
-                return false;
-            for (size_t j = 0; j < column_count; ++j)
-                std::swap((*this)(col, j), (*this)(pivot, j));
-            const auto scale = GF256::inv((*this)(col, col));
-            scale_row(get_row(col), scale);
+                continue;
+
+            if (pivot != rank)
+            {
+                std::ranges::swap_ranges(get_row(rank), get_row(pivot));
+                std::ranges::swap_ranges(augmented_row(rank), augmented_row(pivot));
+            }
+            const auto scale = GF256::inv((*this)(rank, col));
+            scale_row(get_row(rank), scale);
+            scale_row(augmented_row(rank), scale);
             for (size_t row = 0; row < row_count; ++row)
             {
-                if (row == col)
-                    continue;
                 const auto factor = (*this)(row, col);
-                if (factor == 0)
+                if (row == rank || factor == 0)
                     continue;
-                add_scaled_row(get_row(row), get_row(col), factor);
+                add_scaled_row(get_row(row), get_row(rank), factor);
+                add_scaled_row(augmented_row(row), augmented_row(rank), factor);
             }
+            ++rank;
         }
-        return true;
+        return rank;
+    }
+
+public:
+    /// Reduce this matrix in place to reduced row echelon form and return
+    /// its rank. All zero rows follow the pivot rows.
+    [[nodiscard]] size_t row_reduce()
+    {
+        return row_reduce_impl(column_count, [](size_t) { return std::span<uint8_t>{}; });
+    }
+
+    /// Reduce base in place and apply the same operations to augmented.
+    /// The matrices must be distinct and have equal row counts. Return the
+    /// rank of base. Only columns of base participate in pivot selection.
+    [[nodiscard]] static size_t row_reduce(MatrixGF256 &base, MatrixGF256 &augmented)
+    {
+        assert(&base != &augmented && base.row_count == augmented.row_count);
+        return base.row_reduce_impl(base.column_count, [&augmented](size_t row) {
+            return augmented.get_row(row);
+        });
+    }
+
+    /// Reduce base in place and transform a separate right-hand side with
+    /// one element per row. Return the rank of base, ignoring the extra column.
+    [[nodiscard]] static size_t row_reduce(MatrixGF256 &base, std::span<uint8_t> augmented)
+    {
+        assert(base.row_count == augmented.size());
+        return base.row_reduce_impl(base.column_count, [augmented](size_t row) {
+            return augmented.subspan(row, 1);
+        });
+    }
+
+    // Compatibility for callers that still store augmented columns inline.
+    [[nodiscard]] bool row_reduce(size_t pivot_columns)
+    {
+        assert(pivot_columns <= column_count);
+        return row_reduce_impl(pivot_columns, [](size_t) { return std::span<uint8_t>{}; }) == pivot_columns;
     }
 
     // assumes that the matrix is invertible.

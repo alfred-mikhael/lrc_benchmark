@@ -4,6 +4,42 @@
 
 namespace
 {
+    TEST(MatrixGF256Test, ReductionSkipsDependentColumnsAndMovesZeroRowsLast)
+    {
+        MatrixGF256 base(3, 4);
+        base(0, 3) = 2;
+        base(2, 1) = base(2, 2) = 1;
+        base(2, 3) = 2;
+        EXPECT_EQ(base.row_reduce(), 2u);
+        const uint8_t expected[][4] = {{0, 1, 1, 0}, {0, 0, 0, 1}, {0, 0, 0, 0}};
+        for (size_t i = 0; i < 3; ++i)
+            EXPECT_TRUE(std::ranges::equal(base.get_row(i), expected[i]));
+        EXPECT_EQ(MatrixGF256(0, 2).row_reduce(), 0u);
+        EXPECT_EQ(MatrixGF256(2, 0).row_reduce(), 0u);
+    }
+
+    TEST(MatrixGF256Test, ReductionUsesOnlyBasePivotsForBothAugmentedLayouts)
+    {
+        MatrixGF256 base(3, 2);
+        base(1, 1) = 2;
+        base(2, 1) = 1;
+        auto transform = MatrixGF256::identity(3);
+        EXPECT_EQ(MatrixGF256::row_reduce(base, transform), 1u);
+        EXPECT_EQ(transform(0, 1), GF256::inv(2));
+        EXPECT_EQ(transform(1, 0), 1);
+        EXPECT_EQ(transform(2, 1), GF256::inv(2));
+        EXPECT_EQ(transform(2, 2), 1);
+
+        MatrixGF256 other(3, 2);
+        other(1, 1) = 2;
+        other(2, 1) = 1;
+        uint8_t rhs[] = {9, 6, 3};
+        EXPECT_EQ(MatrixGF256::row_reduce(other, rhs), 1u);
+        EXPECT_EQ(rhs[0], 3);
+        EXPECT_EQ(rhs[1], 9);
+        EXPECT_EQ(rhs[2], 0);
+    }
+
     TEST(MatrixGF256Test, AugmentCopiesMatrixAndColumn)
     {
         auto base = MatrixGF256::identity(2);
