@@ -111,6 +111,20 @@ private:
     size_t column_count;
     std::unique_ptr<uint8_t[]> data;
 
+    static void scale_row(std::span<uint8_t> row, uint8_t factor)
+    {
+        for (auto &value : row)
+            value = GF256::mult(value, factor);
+    }
+
+    static void add_scaled_row(std::span<uint8_t> destination,
+                               std::span<const uint8_t> source, uint8_t factor)
+    {
+        assert(destination.size() == source.size());
+        for (size_t i = 0; i < destination.size(); ++i)
+            destination[i] ^= GF256::mult(source[i], factor);
+    }
+
     uint8_t row_product(size_t i, MatrixGF256 const &other, size_t j) const
     {
         uint8_t result = 0;
@@ -205,6 +219,11 @@ public:
                 out(i, j) = row_product(i, other, j);
     }
 
+    std::span<uint8_t> get_row(size_t row)
+    {
+        return {data.get() + row * column_count, column_count};
+    }
+
     std::span<uint8_t const> get_row(size_t row) const
     {
         return {data.get() + row * column_count, column_count};
@@ -229,8 +248,7 @@ public:
             for (size_t j = 0; j < column_count; ++j)
                 std::swap((*this)(col, j), (*this)(pivot, j));
             const auto scale = GF256::inv((*this)(col, col));
-            for (size_t j = 0; j < column_count; ++j)
-                (*this)(col, j) = GF256::mult((*this)(col, j), scale);
+            scale_row(get_row(col), scale);
             for (size_t row = 0; row < row_count; ++row)
             {
                 if (row == col)
@@ -238,8 +256,7 @@ public:
                 const auto factor = (*this)(row, col);
                 if (factor == 0)
                     continue;
-                for (size_t j = 0; j < column_count; ++j)
-                    (*this)(row, j) ^= GF256::mult(factor, (*this)(col, j));
+                add_scaled_row(get_row(row), get_row(col), factor);
             }
         }
         return true;
