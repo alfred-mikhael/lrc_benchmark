@@ -45,6 +45,26 @@ namespace
         }
     }
 
+    TEST(RepairStrategies, SubmitsAdditionalReadsAfterTimeout)
+    {
+        ReedSolomonCode code(3, 2, 1);
+        check_repair(code, [&](const RepairSession &session) {
+            const ShardId helpers[] = {{1}, {2}, {3}};
+            repair::PendingReads pending;
+            std::vector<shard> received;
+            if (!repair::submit_reads(session, std::span(helpers).first(1), pending))
+                return decode_status::failure;
+            const auto deadline = session.now() + std::chrono::microseconds(1);
+            if (session.network_wait_until(deadline))
+                return decode_status::failure;
+            EXPECT_EQ(session.now(), deadline);
+            if (!repair::submit_reads(session, std::span(helpers).last(2), pending) ||
+                !repair::receive_shards(session, pending, received, 3))
+                return decode_status::failure;
+            return repair::decode(code, session, std::move(received));
+        });
+    }
+
     TEST(RepairStrategies, DirectUsesSpecifiedDataAndParity)
     {
         ReedSolomonCode code(3, 2, 1);

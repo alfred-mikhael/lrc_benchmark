@@ -48,6 +48,32 @@ protected:
     DeliveryScheduler scheduler{5us};
 };
 
+TEST_F(SchedulerDeliveryTest, IdleWaitAdvancesWithoutRewinding)
+{
+    scheduler.start(network(), storage);
+    EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint::min()));
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
+    EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint{} + 7us));
+    EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint{} + 3us));
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 7us);
+}
+
+TEST_F(SchedulerDeliveryTest, TimeoutDuringComputationPreservesQueuedResultForPastDeadline)
+{
+    scheduler.start(network(), storage);
+    RequestParameters request{RequestMode::direct, a.rack_id, {}, {}, {}};
+    request.reconstruction = a;
+    request.compute = [](auto, auto) { return true; };
+    auto id = scheduler.request(std::move(request));
+    EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint{} + 2us));
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 2us);
+    EXPECT_EQ(scheduler.network_wait(id).completed_at, sim_time::TimePoint{} + 5us);
+    auto result = scheduler.network_wait_until(sim_time::TimePoint{} + 1us);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(std::get<RepairResponse>(*result).id, id);
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us);
+}
+
 TEST_F(SchedulerDeliveryTest, EmptySessionsAndLifecycleValidation)
 {
     auto request = with_inputs(direct(), {buffer()});

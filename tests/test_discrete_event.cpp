@@ -170,6 +170,40 @@ TEST(SimulationTest, RejectsNoninitialNetworksWithoutDiscardingPendingWork)
     EXPECT_EQ(trace->ids.size(), 1u);
 }
 
+TEST(DeliveryOperationTest, DeadlinesPreserveDiskAndTransferProgress)
+{
+    auto storage = disks(0.25);
+    DeliveryScheduler scheduler;
+    scheduler.start(network(), storage);
+    const auto id = scheduler.request(placed(direct(1), {a}, b));
+    for (auto deadline : {2us, 6us, 10us})
+    {
+        EXPECT_FALSE(scheduler.network_wait_until(TimePoint{} + deadline));
+        EXPECT_EQ(scheduler.now(), TimePoint{} + deadline);
+    }
+    auto result = scheduler.network_wait_until(TimePoint{} + 20us);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(std::get<RepairResponse>(*result).id, id);
+    EXPECT_EQ(scheduler.now(), TimePoint{} + 12us);
+}
+
+TEST(DeliveryOperationTest, DeadlineIncludesAllTiedReceptionsOneAtATime)
+{
+    auto storage = disks(0.25);
+    DeliveryScheduler scheduler;
+    scheduler.start(network(), storage);
+    auto first = scheduler.request(placed(direct(1), {a}, a));
+    auto second = scheduler.request(placed(direct(2), {a}, a));
+    for (auto id : {first, second})
+    {
+        auto result = scheduler.network_wait_until(TimePoint{} + 4us);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(std::get<RepairResponse>(*result).id, id);
+        EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
+    }
+    EXPECT_FALSE(scheduler.network_wait_until(TimePoint{} + 4us));
+}
+
 TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
 {
     auto storage = disks(0.25);
@@ -288,6 +322,7 @@ TEST(DeliveryOperationTest, LocalFailureIsTimedAndIdWaitPreservesRepairResponses
         EXPECT_EQ(inputs.front().size(), 7u);
         EXPECT_THROW(scheduler.network_wait(), std::logic_error);
         EXPECT_THROW(scheduler.network_wait(repair), std::logic_error);
+        EXPECT_THROW(scheduler.network_wait_until(TimePoint{} + 20us), std::logic_error);
         return false;
     });
     request.inputs.push_back(std::make_shared<uint8_t[]>(7));

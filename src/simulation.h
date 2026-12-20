@@ -51,8 +51,9 @@ public:
     bool processing() const noexcept { return processing_; }
 
     // Dispatch one completion or queued event. Network completions win ties.
-    // Returns false without advancing time when neither source has work.
-    bool process_next_event();
+    // If no event is due by the inclusive deadline, advance to it and return
+    // false. Without a deadline, an idle simulation stays at its current time.
+    bool process_next_event(std::optional<TimePoint> deadline = std::nullopt);
 
     // Discard pending events and restart the clock without reusing event IDs.
     void reset(FluidNetworkModel network = {});

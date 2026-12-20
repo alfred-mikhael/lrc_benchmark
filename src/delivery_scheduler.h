@@ -35,15 +35,20 @@ public:
     // ID waits remain valid until start() opens the next session.
     void cancel();
 
-    // Neither network_wait overload may be called from an event or computation callback.
+    // Blocking waits cannot be called from an event or computation callback.
     // Consume one response, or return empty when no further work is pending.
     std::optional<RepairReception> network_wait();
+    // Wait through an absolute deadline measured from session start. On
+    // timeout, advance to the deadline even if idle and leave requests active.
+    // A past deadline only consumes an already queued reception.
+    std::optional<RepairReception> network_wait_until(sim_time::TimePoint deadline);
     // Consume only an already published response without processing events.
     std::optional<RepairReception> network_try();
     // Observe the terminal phase without consuming a repair response.
     OperationOutcome network_wait(OperationId id);
 
 private:
+    std::optional<RepairReception> wait_for_reception(std::optional<sim_time::TimePoint> deadline);
     void complete(const Operation &operation, std::exception_ptr error);
     const std::optional<sim_time::Duration> computation_duration_;
     const StorageConditions *storage_ = nullptr;

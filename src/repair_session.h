@@ -31,12 +31,20 @@ public:
     // Reject the entire request if any helper is unavailable.
     std::optional<OperationId> submit(RequestParameters request) const;
 
-    // Both waits advance simulated time. Do not call them from event or
+    // Blocking waits advance simulated time. Do not call them from event or
     // computation callbacks. Waiting by ID leaves queued responses untouched.
     OperationOutcome network_wait(OperationId id) const { return scheduler.network_wait(id); }
     // Consume the next response or failure/cancellation outcome. Returns
     // empty when there is no more work.
     std::optional<RepairReception> network_wait() const { return scheduler.network_wait(); }
+    // Consume the next reception through deadline (inclusive), measured from
+    // session start. Use now() + delay for a relative wait.
+    // On timeout, return empty at the deadline without cancelling requests.
+    // A past deadline only checks the queue and never moves time backwards.
+    std::optional<RepairReception> network_wait_until(sim_time::TimePoint deadline) const
+    {
+        return scheduler.network_wait_until(deadline);
+    }
     // Consume only an already queued result, without advancing simulated time.
     std::optional<RepairReception> network_try() const { return scheduler.network_try(); }
 

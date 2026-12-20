@@ -100,10 +100,20 @@ std::optional<RepairReception> DeliveryScheduler::network_try()
 
 std::optional<RepairReception> DeliveryScheduler::network_wait()
 {
+    return wait_for_reception(std::nullopt);
+}
+
+std::optional<RepairReception> DeliveryScheduler::network_wait_until(sim_time::TimePoint deadline)
+{
+    return wait_for_reception(deadline);
+}
+
+std::optional<RepairReception> DeliveryScheduler::wait_for_reception(std::optional<sim_time::TimePoint> deadline)
+{
     if (simulation_.processing())
         throw std::logic_error("Recursive network wait");
     while (ready_.empty())
-        if (!simulation_.process_next_event())
+        if (!simulation_.process_next_event(deadline))
             return std::nullopt;
     return network_try();
 }

@@ -36,10 +36,12 @@ bool Simulation::dispatch_completion()
     return true;
 }
 
-bool Simulation::process_next_event()
+bool Simulation::process_next_event(std::optional<TimePoint> deadline)
 {
     if (processing_)
         throw std::logic_error("Recursive simulation step");
+    if (deadline && *deadline < now_)
+        return false;
     processing_ = true;
     struct ResetFlag
     {
@@ -56,6 +58,12 @@ bool Simulation::process_next_event()
     auto next = network_->next_event();
     if (!events_.empty() && (!next || events_.top()->time < *next))
         next = events_.top()->time;
+    if (deadline && (!next || *next > *deadline))
+    {
+        network_->advance_to(*deadline);
+        now_ = *deadline;
+        return false;
+    }
     if (!next)
         return false;
 
