@@ -1,4 +1,5 @@
 #include "repair_session.h"
+#include "repair/strategies/repair_strategy.h"
 
 namespace
 {
@@ -43,7 +44,7 @@ bool RepairSession::available(ShardId id) const
     return storage.get_machine_status(locate(id));
 }
 
-std::shared_ptr<const std::byte[]> RepairSession::read(const ErasureCode &code) const
+std::shared_ptr<const std::byte[]> RepairSession::read(const RepairStrategy &strategy) const
 {
     if (available(target))
     {
@@ -53,7 +54,7 @@ std::shared_ptr<const std::byte[]> RepairSession::read(const ErasureCode &code) 
         if (!response || response->id != *id) throw std::runtime_error("Shard read failed");
         return std::get<DirectShardResponse>(response->payload).data.at(0).storage;
     }
-    if (code.repair(*this) != decode_status::success)
+    if (strategy.repair(*this) != decode_status::success)
         throw std::runtime_error("Shard repair failed");
     return output;
 }

@@ -12,6 +12,7 @@ private:
 
 public:
     ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads);
+    [[nodiscard]] size_t minimum_distance() const noexcept override { return num_parity_shards() + 1; }
 
     layout_info get_layout_info() const noexcept override;
 

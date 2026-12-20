@@ -11,6 +11,10 @@ protected:
         : ErasureCode(data, local + global), local_count(local) {}
 
 public:
+    // Return a sufficient local helper set excluding the target, or an
+    // empty list if this target has no local repair. Availability may vary.
+    [[nodiscard]] virtual std::vector<ShardId> local_helpers(ShardId target) const = 0;
+
     [[nodiscard]] virtual size_t num_local_shards() const noexcept { return local_count; }
     [[nodiscard]] virtual size_t num_global_shards() const noexcept { return num_parity_shards() - local_count; }
 

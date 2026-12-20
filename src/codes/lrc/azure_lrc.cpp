@@ -78,6 +78,18 @@ AzureLRC::AzureLRC(uint16_t num_threads)
             generator(get_global_shards()[parity].id, data) = global_coefficients[parity][data];
 }
 
+std::vector<ShardId> AzureLRC::local_helpers(ShardId target) const
+{
+    std::vector<ShardId> helpers;
+    if (target.id >= num_data_shards())
+        return helpers;
+    for (auto group : {get_data_shards(), get_local_shards()})
+        for (auto id : group)
+            if (id != target && same_local_group(target, id))
+                helpers.push_back(id);
+    return helpers;
+}
+
 layout_info AzureLRC::get_layout_info() const noexcept
 {
     return {.num_parity_shards = num_parity_shards(),

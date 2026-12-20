@@ -24,6 +24,7 @@ private:
 
 public:
     CauchyReedSolomonCode(uint8_t k, uint8_t r, uint8_t w, uint8_t num_strips, uint16_t num_threads);
+    [[nodiscard]] size_t minimum_distance() const noexcept override { return num_parity_shards() + 1; }
 
     [[nodiscard]] decode_status partial_decode(
         std::span<const std::span<const uint8_t>> inputs,

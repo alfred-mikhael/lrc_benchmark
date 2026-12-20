@@ -45,6 +45,10 @@ protected:
 public:
     virtual ~ErasureCode() = default;
 
+    // Any d - 1 erasures are recoverable for minimum distance d.
+    // Without a known distance, assume no guaranteed erasure recovery.
+    [[nodiscard]] virtual size_t minimum_distance() const noexcept { return 1; }
+
     [[nodiscard]] virtual size_t num_data_shards() const noexcept { return data_count; }
     [[nodiscard]] virtual size_t num_parity_shards() const noexcept { return shard_ids.size() - data_count; }
 

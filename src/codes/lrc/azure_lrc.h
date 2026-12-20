@@ -9,6 +9,8 @@ class AzureLRC : public LRC, public LinearCode
 {
 public:
     AzureLRC(uint16_t num_threads);
+    [[nodiscard]] size_t minimum_distance() const noexcept override { return 4; }
+    [[nodiscard]] std::vector<ShardId> local_helpers(ShardId target) const override;
     layout_info get_layout_info() const noexcept override;
     void encode(
         std::vector<std::span<std::byte const>> const &data_shards,

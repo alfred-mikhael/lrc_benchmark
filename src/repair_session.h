@@ -5,6 +5,8 @@
 #include "machine_selection.h"
 #include "storage_conditions.h"
 
+class RepairStrategy;
+
 // One read or repair. The extent, storage, selection policy and scheduler
 // must outlive the session. Destruction cancels outstanding work.
 class RepairSession
@@ -18,9 +20,10 @@ public:
     RepairSession(const RepairSession &) = delete;
     RepairSession &operator=(const RepairSession &) = delete;
 
-    // Run once with the code used to encode the extent. The returned handle
+    // Run once with a strategy bound to the code that encoded the extent.
+    // Healthy targets bypass the strategy. The returned handle
     // keeps the original or reconstructed bytes alive after session cleanup.
-    std::shared_ptr<const std::byte[]> read(const ErasureCode &code) const;
+    std::shared_ptr<const std::byte[]> read(const RepairStrategy &strategy) const;
     MachineLocation locate(ShardId id) const;
     bool available(ShardId id) const;
     sim_time::TimePoint now() const { return scheduler.now(); }
