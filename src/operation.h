@@ -34,7 +34,7 @@ struct Operation
     };
 
     using CompletionCallback = std::function<void(const Operation &, std::exception_ptr)>;
-    Operation(OperationId id, RequestParameters request,
+    Operation(OperationId id, detail::ResolvedRequest request,
               std::optional<sim_time::Duration> fixed_duration, CompletionCallback on_complete);
 
     Phase phase() const noexcept { return phase_; }
@@ -56,7 +56,7 @@ struct Operation
     void cancel();
 
     const OperationId id;
-    const RequestParameters request;
+    const detail::ResolvedRequest request;
     const std::optional<sim_time::Duration> fixed_duration;
 
 private:

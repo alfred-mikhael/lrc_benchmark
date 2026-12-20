@@ -4,9 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <span>
-#include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -25,56 +24,62 @@ enum class RequestMode
     computation
 };
 
-struct RequestParameters
+class RequestParameters
 {
-    RequestMode mode = RequestMode::direct;
-    RackId rack_id{};
-    // Helper shards in rack_id, in the order compute() expects its inputs.
-    // Do not repeat a shard or include the shard being reconstructed.
-    std::vector<ShardId> shard_ids;
-    // Each output owns at least shard_size writable bytes. Outputs must not
-    // overlap pending buffers. Only compute may write them before publication.
-    std::vector<std::shared_ptr<uint8_t[]>> outputs;
-    // Direct delivery may omit computation. Aggregation and standalone work require it.
-    Computation compute;
+    RequestMode mode_;
+    std::vector<ShardId> shard_ids_;
+    Computation compute_;
+    size_t output_count_;
 
-    std::vector<MachineLocation> sources{};
-    std::optional<MachineLocation> reconstruction{};
-    std::optional<MachineLocation> aggregation{};
+    RequestParameters(RequestMode mode, std::vector<ShardId> helpers, Computation callback,
+                      size_t output_count)
+        : mode_(mode), shard_ids_(std::move(helpers)), compute_(std::move(callback)),
+          output_count_(output_count) {}
 
-    // Resolved before scheduler submission, in shard_ids order. Every pointer
-    // must keep at least shard_size bytes alive, including for aliased slices.
-    std::vector<std::shared_ptr<const uint8_t[]>> inputs{};
-    size_t shard_size = 0;
+public:
+    RequestMode mode() const noexcept { return mode_; }
+    const std::vector<ShardId> &shard_ids() const noexcept { return shard_ids_; }
+    const Computation &callback() const noexcept { return compute_; }
+    size_t output_count() const noexcept { return output_count_; }
 
-    // Temporary views for computation. Keep this request alive while using them.
-    template <typename T>
-    auto views(const std::vector<std::shared_ptr<T[]>> &buffers) const
+    // Return the original shard without running a computation.
+    static RequestParameters direct(ShardId shard)
     {
-        std::vector<std::span<T>> result;
-        result.reserve(buffers.size());
-        for (const auto &buffer : buffers)
-            result.emplace_back(buffer.get(), shard_size);
-        return result;
+        return {RequestMode::direct, {shard}, {}, 0};
     }
 
-    static RequestParameters direct(RackId rack, ShardId shard)
+    // Deliver unmodified shards from one rack in the requested order.
+    static RequestParameters direct_batch(std::vector<ShardId> helpers)
     {
-        return {RequestMode::direct, rack, {shard}, {}, {}};
+        if (helpers.empty())
+            throw std::invalid_argument("A batch read requires helpers");
+        return {RequestMode::direct, std::move(helpers), {}, 0};
     }
 
-    static RequestParameters aggregated(RackId rack, std::vector<ShardId> helpers,
-                                        size_t bytes, Computation callback)
+    // Helpers must share a rack. The session supplies the callback with inputs
+    // in helper order and one shard-sized buffer per requested output.
+    static RequestParameters direct(std::vector<ShardId> helpers, Computation callback,
+                                    size_t output_count = 1)
     {
-        RequestParameters result{RequestMode::aggregated, rack, std::move(helpers),
-                                 {std::make_shared<uint8_t[]>(bytes)}, std::move(callback)};
-        result.shard_size = bytes;
-        return result;
+        if (!callback)
+            throw std::invalid_argument("Computed read requires a callback");
+        return {RequestMode::direct, std::move(helpers), std::move(callback), output_count};
+    }
+
+    // Compute on a helper in the source rack and deliver the outputs to reconstruction.
+    static RequestParameters aggregated(std::vector<ShardId> helpers, Computation callback,
+                                        size_t output_count = 1)
+    {
+        if (helpers.empty() || !callback || !output_count)
+            throw std::invalid_argument("Aggregation requires helpers, computation and outputs");
+        return {RequestMode::aggregated, std::move(helpers), std::move(callback), output_count};
     }
 
     // Inputs are already local. No placements or disk reads are required.
     static RequestParameters computation(Computation callback)
     {
-        return {RequestMode::computation, {}, {}, {}, std::move(callback)};
+        if (!callback)
+            throw std::invalid_argument("Standalone computation requires a callback");
+        return {RequestMode::computation, {}, std::move(callback), 0};
     }
 };

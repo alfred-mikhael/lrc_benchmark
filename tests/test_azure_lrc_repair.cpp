@@ -61,9 +61,7 @@ TEST_F(AzureRepairTest, RejectsUnrelatedArrival)
 {
     RepairScenario scenario(16, 3);
     auto context = scenario.start(extent, 0);
-    RequestParameters unrelated;
-    unrelated.reconstruction = context.reconstruction;
-    scenario.scheduler.request(std::move(unrelated));
+    ASSERT_TRUE(context.submit(RequestParameters::direct({1})));
     EXPECT_EQ(LocalStrategy(code).repair(context), decode_status::failure);
 }
 

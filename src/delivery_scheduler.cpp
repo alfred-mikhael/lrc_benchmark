@@ -21,7 +21,7 @@ void DeliveryScheduler::start(FluidNetworkModel network, const StorageConditions
     storage_ = &storage;
 }
 
-OperationId DeliveryScheduler::request(RequestParameters request)
+OperationId DeliveryScheduler::request(detail::ResolvedRequest request)
 {
     if (!storage_)
         throw std::logic_error("Start a session before submitting requests");

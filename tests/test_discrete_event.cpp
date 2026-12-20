@@ -1,4 +1,4 @@
-#include "src/delivery_scheduler.h"
+#include "placed_extent.h"
 #include "src/simulation.h"
 #include "src/storage_conditions.h"
 #include <gtest/gtest.h>
@@ -108,23 +108,6 @@ StorageConditions disks(double first = 0, double second = 0)
     storage.set_machine_info(b, {true, second});
     return storage;
 }
-
-RequestParameters placed(RequestParameters request, std::vector<MachineLocation> sources,
-                         MachineLocation destination, std::optional<MachineLocation> aggregation = {})
-{
-    request.sources = std::move(sources);
-    request.reconstruction = destination;
-    request.aggregation = aggregation;
-    return request;
-}
-
-RequestParameters direct(size_t id, size_t bytes = 1000)
-{
-    auto request = RequestParameters::direct(a.rack_id, ShardId{id});
-    request.shard_size = bytes;
-    request.inputs.push_back(std::make_shared<uint8_t[]>(bytes));
-    return request;
-}
 }
 
 TEST(SimulationTest, NetworkWinsTiesAndImmediateTransfersDrainBeforeQueuedWork)
@@ -174,8 +157,9 @@ TEST(DeliveryOperationTest, DeadlinesPreserveDiskAndTransferProgress)
 {
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    const auto id = scheduler.request(placed(direct(1), {a}, b));
+    PlacedExtent extent(storage, {b, a});
+    auto session = extent.start(scheduler, network());
+    const auto id = session.submit(RequestParameters::direct({1})).value();
     for (auto deadline : {2us, 6us, 10us})
     {
         EXPECT_FALSE(scheduler.network_wait_until(TimePoint{} + deadline));
@@ -191,9 +175,10 @@ TEST(DeliveryOperationTest, DeadlineIncludesAllTiedReceptionsOneAtATime)
 {
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    auto first = scheduler.request(placed(direct(1), {a}, a));
-    auto second = scheduler.request(placed(direct(2), {a}, a));
+    PlacedExtent extent(storage, {a, a, a});
+    auto session = extent.start(scheduler, network());
+    auto first = session.submit(RequestParameters::direct({1})).value();
+    auto second = session.submit(RequestParameters::direct({2})).value();
     for (auto id : {first, second})
     {
         auto result = scheduler.network_wait_until(TimePoint{} + 4us);
@@ -208,9 +193,11 @@ TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
 {
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    auto first = scheduler.request(placed(direct(1), {a}, a));
-    const auto second = scheduler.request(placed(direct(2), {a}, a));
+    storage.set_machine_info(b, {true, 0.25});
+    PlacedExtent extent(storage, {a, a, a, b});
+    auto session = extent.start(scheduler, network());
+    auto first = session.submit(RequestParameters::direct({1})).value();
+    const auto second = session.submit(RequestParameters::direct({2})).value();
     EXPECT_FALSE(scheduler.network_try());
     EXPECT_EQ(scheduler.now(), TimePoint{});
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, first);
@@ -219,21 +206,22 @@ TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, second);
     EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
     EXPECT_FALSE(scheduler.network_wait());
-    scheduler.request(placed(direct(3), {a}, b));
+    ASSERT_TRUE(session.submit(RequestParameters::direct({3})));
     EXPECT_TRUE(scheduler.network_wait());
     EXPECT_EQ(scheduler.now(), TimePoint{} + 16us);
-    scheduler.start(network(), storage);
+    auto restarted = extent.start(scheduler, network());
     EXPECT_EQ(scheduler.now(), TimePoint{});
-    EXPECT_GT(scheduler.request(placed(direct(4), {a}, a)), first);
+    EXPECT_GT(restarted.submit(RequestParameters::direct({1})).value(), first);
 }
 
 TEST(DeliveryOperationTest, StaggeredReadsRecomputeBandwidthOnArrivalAndDeparture)
 {
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    const auto first = scheduler.request(placed(direct(1), {a}, c));
-    const auto second = scheduler.request(placed(direct(2), {b}, c));
+    PlacedExtent extent(storage, {c, a, b});
+    auto session = extent.start(scheduler, network());
+    const auto first = session.submit(RequestParameters::direct({1})).value();
+    const auto second = session.submit(RequestParameters::direct({2})).value();
     // At 4us the first transfer has 500 bytes left. Each gets half the
     // incoming link until 12us, then the remaining 500 bytes take 4us.
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, first);
@@ -247,11 +235,9 @@ TEST(DeliveryOperationTest, AllInputsMustArriveAndResponseKeepsRequestOrder)
 {
     auto storage = disks(0.125, 1);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    auto request = direct(1);
-    request.shard_ids.push_back({2});
-    request.inputs.push_back(std::make_shared<uint8_t[]>(1000));
-    scheduler.request(placed(std::move(request), {a, b}, b));
+    PlacedExtent extent(storage, {b, a, b});
+    auto session = extent.start(scheduler, network());
+    ASSERT_TRUE(session.submit(RequestParameters::direct_batch({{1}, {2}})));
     auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
     const auto &response = std::get<DirectShardResponse>(std::get<RepairResponse>(*result).payload);
@@ -266,10 +252,11 @@ TEST(DeliveryOperationTest, SubtickDiskDelayRoundsUpAndOverflowRejectsSubmission
 {
     auto storage = disks(1e12, 1e-20);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    EXPECT_THROW(scheduler.request(placed(direct(1), {b}, b)), std::overflow_error);
+    PlacedExtent extent(storage, {a, b, a});
+    auto session = extent.start(scheduler, network());
+    EXPECT_THROW(session.submit(RequestParameters::direct({1})).value(), std::overflow_error);
     EXPECT_FALSE(scheduler.network_wait());
-    scheduler.request(placed(direct(2), {a}, a));
+    ASSERT_TRUE(session.submit(RequestParameters::direct({2})));
     EXPECT_TRUE(scheduler.network_wait());
     EXPECT_EQ(scheduler.now(), TimePoint{} + sim_time::Duration{1});
 }
@@ -280,12 +267,10 @@ TEST(DeliveryOperationTest, FailedInputCannotPublishAgainWhenOtherTransfersFinis
     const ClusterTopology partial{a, c};
     DeliveryScheduler scheduler;
     FluidNetworkModel net(partial);
-    scheduler.start(std::move(net), storage);
-    auto request = direct(1);
-    request.shard_ids.push_back({2});
-    request.inputs.push_back(std::make_shared<uint8_t[]>(1000));
+    PlacedExtent extent(storage, {c, a, b});
+    auto session = extent.start(scheduler, std::move(net));
     // The first transfer is in flight when the second encounters a missing node.
-    const auto id = scheduler.request(placed(std::move(request), {a, b}, c));
+    const auto id = session.submit(RequestParameters::direct_batch({{1}, {2}})).value();
     const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
     const auto &failure = std::get<OperationOutcome>(*result);
@@ -300,11 +285,13 @@ TEST(DeliveryOperationTest, ComputationWithoutHelpersStartsAtSubmissionTime)
 {
     auto storage = disks();
     DeliveryScheduler scheduler(5us);
-    scheduler.start(network(), storage);
-    RequestParameters request{RequestMode::direct, a.rack_id, {}, {}, {}};
+    PlacedExtent extent(storage, {a});
+    auto session = extent.start(scheduler, network());
     int calls = 0;
-    request.compute = [&](auto, auto) { ++calls; return true; };
-    scheduler.request(placed(std::move(request), {}, a));
+    ASSERT_TRUE(session.submit(RequestParameters::direct({}, [&](auto, auto) {
+        ++calls;
+        return true;
+    }, 0)));
     EXPECT_EQ(calls, 0);
     EXPECT_FALSE(scheduler.network_try());
     EXPECT_TRUE(scheduler.network_wait());
@@ -316,17 +303,16 @@ TEST(DeliveryOperationTest, LocalFailureIsTimedAndIdWaitPreservesRepairResponses
 {
     auto storage = disks();
     DeliveryScheduler scheduler(10us);
-    scheduler.start(network(), storage);
-    auto repair = scheduler.request(placed(direct(1), {a}, c));
-    auto request = RequestParameters::computation([&](auto inputs, auto) {
-        EXPECT_EQ(inputs.front().size(), 7u);
+    PlacedExtent extent(storage, {c, a});
+    auto session = extent.start(scheduler, network());
+    auto repair = session.submit(RequestParameters::direct({1})).value();
+    auto request = detail::ResolvedRequest::computation([&](auto inputs, auto) {
+        EXPECT_TRUE(inputs.empty());
         EXPECT_THROW(scheduler.network_wait(), std::logic_error);
         EXPECT_THROW(scheduler.network_wait(repair), std::logic_error);
         EXPECT_THROW(scheduler.network_wait_until(TimePoint{} + 20us), std::logic_error);
         return false;
     });
-    request.inputs.push_back(std::make_shared<uint8_t[]>(7));
-    request.shard_size = 7;
     auto id = scheduler.request(std::move(request));
     auto outcome = scheduler.network_wait(id);
     EXPECT_EQ(outcome.phase, Operation::Phase::failed);
@@ -344,13 +330,15 @@ TEST(DeliveryOperationTest, CancellationReleasesStorageAndSkipsFutureDiskDeadlin
 {
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
-    scheduler.start(network(), storage);
-    auto request = direct(1);
-    std::weak_ptr<const uint8_t[]> input = request.inputs.front();
-    auto id = scheduler.request(placed(std::move(request), {a}, c));
+    PlacedExtent extent(storage, {c, a});
+    auto session = extent.start(scheduler, network());
+    auto input = extent.data.shard({1});
+    const auto owners = input.use_count();
+    auto id = session.submit(RequestParameters::direct({1})).value();
+    EXPECT_GT(input.use_count(), owners);
     scheduler.cancel(id);
     scheduler.cancel(id);
-    EXPECT_TRUE(input.expired());
+    EXPECT_EQ(input.use_count(), owners);
     EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::cancelled);
     EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).id, id);
     EXPECT_FALSE(scheduler.network_wait());
@@ -361,10 +349,11 @@ TEST(DeliveryOperationTest, CancellingOneTransferRestoresBandwidthForTheOther)
 {
     auto storage = disks();
     DeliveryScheduler scheduler(4us);
-    scheduler.start(network(), storage);
-    auto first = scheduler.request(placed(direct(1), {a}, c));
-    auto second = scheduler.request(placed(direct(2), {b}, c));
-    auto timer = scheduler.request(RequestParameters::computation([](auto, auto) { return true; }));
+    PlacedExtent extent(storage, {c, a, b});
+    auto session = extent.start(scheduler, network());
+    auto first = session.submit(RequestParameters::direct({1})).value();
+    auto second = session.submit(RequestParameters::direct({2})).value();
+    auto timer = scheduler.request(detail::ResolvedRequest::computation([](auto, auto) { return true; }));
     EXPECT_EQ(scheduler.network_wait(timer).phase, Operation::Phase::succeeded);
     scheduler.cancel(first);
     EXPECT_EQ(scheduler.network_wait(first).completed_at, TimePoint{} + 4us);
@@ -378,15 +367,15 @@ TEST(DeliveryOperationTest, CancelAfterComputationSkipsCompletionAndOutput)
 {
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(12us);
-    scheduler.start(network(), storage);
+    PlacedExtent extent(storage, {b, a, b});
+    auto session = extent.start(scheduler, network());
     int calls = 0;
-    auto request = RequestParameters::aggregated(a.rack_id, {{1}}, 1000, [&](auto, auto) {
+    auto request = RequestParameters::aggregated({{1}}, [&](auto, auto) {
         ++calls;
         return true;
     });
-    request.inputs.push_back(std::make_shared<uint8_t[]>(1000));
-    auto id = scheduler.request(placed(std::move(request), {a}, c, a));
-    auto other = scheduler.request(placed(direct(2), {b}, b));
+    auto id = session.submit(std::move(request)).value();
+    auto other = session.submit(RequestParameters::direct({2})).value();
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, other);
     EXPECT_EQ(calls, 1);
     scheduler.cancel(id);
@@ -412,27 +401,28 @@ TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWo
 {
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(12us);
-    scheduler.start(network(), storage);
-    const auto computation = scheduler.request(RequestParameters::computation(
+    storage.set_machine_info(c, {true, 0.125});
+    PlacedExtent extent(storage, {b, a, b, c});
+    auto session = extent.start(scheduler, network());
+    const auto computation = scheduler.request(detail::ResolvedRequest::computation(
         [](auto, auto) { return true; }));
-    auto transfer = direct(1);
-    std::weak_ptr<const uint8_t[]> input = transfer.inputs.front();
-    const auto active = scheduler.request(placed(std::move(transfer), {a}, c));
-    const auto published = scheduler.request(placed(direct(2), {b}, b));
-    auto delayed = direct(3, 2000);
-    delayed.compute = [](auto, auto) {
+    auto input = extent.data.shard({1});
+    const auto owners = input.use_count();
+    const auto active = session.submit(RequestParameters::direct({1})).value();
+    const auto published = session.submit(RequestParameters::direct({2})).value();
+    auto delayed = RequestParameters::direct({{3}}, [](auto, auto) {
         ADD_FAILURE() << "Cancelled disk read started computation";
         return true;
-    };
-    const auto pending = scheduler.request(placed(std::move(delayed), {b}, b));
+    });
+    const auto pending = session.submit(std::move(delayed)).value();
     EXPECT_EQ(scheduler.network_wait(published).phase, Operation::Phase::succeeded);
     EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
-    EXPECT_FALSE(input.expired());
+    EXPECT_GT(input.use_count(), owners);
 
     scheduler.cancel();
     scheduler.cancel();
-    EXPECT_TRUE(input.expired());
-    EXPECT_THROW(scheduler.request(placed(direct(4), {a}, a)), std::logic_error);
+    EXPECT_EQ(input.use_count(), owners);
+    EXPECT_THROW(session.submit(RequestParameters::direct({1})), std::logic_error);
     for (auto id : {computation, active, pending})
     {
         const auto outcome = scheduler.network_wait(id);
@@ -446,10 +436,10 @@ TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWo
     EXPECT_FALSE(scheduler.network_wait());
     EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
 
-    scheduler.start(network(), storage);
+    auto restarted = extent.start(scheduler, network());
     EXPECT_EQ(scheduler.now(), TimePoint{});
     EXPECT_THROW(scheduler.network_wait(computation), std::out_of_range);
-    const auto next = scheduler.request(placed(direct(5), {a}, c));
+    const auto next = restarted.submit(RequestParameters::direct({1})).value();
     EXPECT_GT(next, pending);
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, next);
     EXPECT_FALSE(scheduler.network_wait());
@@ -460,15 +450,16 @@ TEST(DeliverySessionTest, IndependentComputationsOverlapAndDependentWorkWaits)
 {
     auto storage = disks();
     DeliveryScheduler scheduler(10us);
-    scheduler.start(network(), storage);
+    PlacedExtent extent(storage, {c, a});
+    auto session = extent.start(scheduler, network());
     std::vector<TimePoint> starts;
     auto compute = [&](auto, auto) {
         starts.push_back(scheduler.now());
         return true;
     };
-    const auto first = scheduler.request(RequestParameters::computation(compute));
-    const auto second = scheduler.request(RequestParameters::computation(compute));
-    const auto repair = scheduler.request(placed(direct(1), {a}, c));
+    const auto first = scheduler.request(detail::ResolvedRequest::computation(compute));
+    const auto second = scheduler.request(detail::ResolvedRequest::computation(compute));
+    const auto repair = session.submit(RequestParameters::direct({1})).value();
 
     ASSERT_EQ(scheduler.network_wait(second).phase, Operation::Phase::succeeded);
     EXPECT_EQ(scheduler.now(), TimePoint{} + 10us);
@@ -476,7 +467,7 @@ TEST(DeliverySessionTest, IndependentComputationsOverlapAndDependentWorkWaits)
     EXPECT_EQ(scheduler.network_wait(repair).completed_at, TimePoint{} + 8us);
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_try().value()).id, repair);
 
-    const auto dependent = scheduler.request(RequestParameters::computation(compute));
+    const auto dependent = scheduler.request(detail::ResolvedRequest::computation(compute));
     EXPECT_EQ(scheduler.network_wait(dependent).completed_at, TimePoint{} + 20us);
     EXPECT_EQ(starts, (std::vector<TimePoint>{TimePoint{}, TimePoint{}, TimePoint{} + 10us}));
     EXPECT_FALSE(scheduler.network_wait());
@@ -491,18 +482,16 @@ TEST(ComputationDurationTest, AggregateOutputTransferWaitsForSimulatedCompletion
 {
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(10us);
-    scheduler.start(network(), storage);
-    auto request = direct(1);
-    request.mode = RequestMode::aggregated;
-    request.outputs.push_back(std::make_shared<uint8_t[]>(request.shard_size));
+    PlacedExtent extent(storage, {b, a, b});
+    auto session = extent.start(scheduler, network());
     int calls = 0;
-    request.compute = [&](auto, auto outputs) {
+    auto request = RequestParameters::aggregated({{1}}, [&](auto, auto outputs) {
         ++calls;
         outputs[0][0] = 42;
         return true;
-    };
-    const auto first = scheduler.request(placed(std::move(request), {a}, c, a));
-    const auto second = scheduler.request(placed(direct(2), {b}, b));
+    });
+    const auto first = session.submit(std::move(request)).value();
+    const auto second = session.submit(RequestParameters::direct({2})).value();
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_wait().value()).id, second);
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
@@ -520,12 +509,11 @@ TEST(ComputationDurationTest, FailureArrivesAtCompletionWithoutAnOutputTransfer)
 {
     auto storage = disks();
     DeliveryScheduler scheduler(12us);
-    scheduler.start(network(), storage);
-    auto request = direct(1);
-    request.mode = RequestMode::aggregated;
-    request.outputs.push_back(std::make_shared<uint8_t[]>(request.shard_size));
-    request.compute = [](auto, auto) -> bool { throw std::runtime_error("compute failed"); };
-    const auto id = scheduler.request(placed(std::move(request), {a}, b, a));
+    PlacedExtent extent(storage, {b, a});
+    auto session = extent.start(scheduler, network());
+    const auto id = session.submit(RequestParameters::aggregated({{1}}, [](auto, auto) -> bool {
+        throw std::runtime_error("compute failed");
+    })).value();
     const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
     const auto &failure = std::get<OperationOutcome>(*result);
@@ -542,23 +530,21 @@ TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeSch
 {
     DeliveryScheduler scheduler;
     auto conditions = disks();
-    scheduler.start(network(), conditions);
-    auto storage = std::make_shared<uint8_t[]>(1);
-    storage[0] = 42;
-    const auto *original = reinterpret_cast<const std::byte *>(storage.get());
-    std::weak_ptr<uint8_t[]> observed = storage;
-    auto request = RequestParameters::direct(a.rack_id, ShardId{0});
-    request.shard_size = 1;
-    request.inputs = {storage};
-    scheduler.request(placed(std::move(request), {a}, a));
-    storage.reset();
-    auto response = scheduler.network_wait();
+    std::weak_ptr<const std::byte[]> observed;
+    std::optional<RepairResponse> response;
+    {
+        PlacedExtent extent(conditions, {a, a}, 1, 42);
+        auto session = extent.start(scheduler, network());
+        observed = extent.data.shard({1});
+        ASSERT_TRUE(session.submit(RequestParameters::direct({1})));
+        response = session.receive();
+    }
     ASSERT_TRUE(response);
     {
-        auto helper = std::get<DirectShardResponse>(std::get<RepairResponse>(*response).payload).data.at(0);
+        auto helper = std::get<DirectShardResponse>(response->payload).data.at(0);
         response.reset();
         ASSERT_FALSE(observed.expired());
-        EXPECT_EQ(helper.data(), original);
+        EXPECT_EQ(helper.data(), observed.lock().get());
         EXPECT_EQ(helper.shard_size, 1u);
         ASSERT_EQ(helper.view().size(), 1u);
         EXPECT_EQ(helper.view().front(), std::byte{42});
@@ -568,16 +554,22 @@ TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeSch
 
 TEST(DiscreteEventOwnershipTest, ComputedResponseRetainsOnlyOutputAfterRequestDestruction)
 {
-    std::weak_ptr<const uint8_t[]> input, output;
+    std::weak_ptr<const std::byte[]> input;
+    std::weak_ptr<const uint8_t[]> output;
     std::optional<RepairResponse> response;
     {
-        auto request = direct(1, 1);
-        input = request.inputs.front();
-        request.outputs.push_back(std::make_shared<uint8_t[]>(1));
-        output = request.outputs.front();
-        request.compute = [](auto inputs, auto outputs) { outputs[0][0] = inputs[0][0] + 1; return true; };
-        request.compute(request.views(request.inputs), request.views(request.outputs));
-        response = make_repair_response(OperationId{1}, request);
+        auto storage = disks();
+        DeliveryScheduler scheduler;
+        PlacedExtent extent(storage, {a, a}, 1);
+        auto session = extent.start(scheduler, network());
+        input = extent.data.shard({1});
+        ASSERT_TRUE(session.submit(RequestParameters::direct({{1}}, [](auto inputs, auto outputs) {
+            outputs[0][0] = inputs[0][0] + 1;
+            return true;
+        })));
+        response = session.receive();
+        ASSERT_TRUE(response);
+        output = std::get<AggregateResponse>(response->payload).data.at(0);
     }
     EXPECT_TRUE(input.expired());
     ASSERT_FALSE(output.expired());

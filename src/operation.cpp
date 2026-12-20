@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <utility>
 
-Operation::Operation(OperationId id, RequestParameters request,
+Operation::Operation(OperationId id, detail::ResolvedRequest request,
                      std::optional<sim_time::Duration> fixed_duration, CompletionCallback on_complete)
     : id(id), request(std::move(request)), fixed_duration(fixed_duration),
       inputs_pending_(this->request.sources.size()), on_complete_(std::move(on_complete))
@@ -17,40 +17,38 @@ Operation::Operation(OperationId id, RequestParameters request,
 
 void Operation::validate_request() const
 {
+    const auto &parameters = request.parameters;
+    const auto &helpers = parameters.shard_ids();
     const auto &sources = request.sources;
     const auto &aggregation = request.aggregation;
-    const auto input_count = request.inputs.size();
     auto invalid = [](const auto &buffer) { return !buffer || buffer.use_count() == 0; };
     if (std::ranges::any_of(request.inputs, invalid) || std::ranges::any_of(request.outputs, invalid))
         throw std::invalid_argument("Buffers require shared storage");
+    if (request.outputs.size() != parameters.output_count())
+        throw std::invalid_argument("Unexpected number of output buffers");
     if (!request.outputs.empty() && !request.shard_size)
         throw std::invalid_argument("Output buffers must be nonempty");
     if (request.shard_size && request.outputs.size() > std::numeric_limits<size_t>::max() / request.shard_size)
         throw std::overflow_error("Output byte count overflow");
-    if (request.mode == RequestMode::computation)
+    if (parameters.mode() == RequestMode::computation)
     {
-        if (!request.compute || !sources.empty() || !request.shard_ids.empty() ||
-            aggregation || request.reconstruction)
+        if (!parameters.callback() || !sources.empty() || aggregation || request.reconstruction)
             throw std::invalid_argument("Standalone computation requires a callback and local inputs");
         return;
     }
     if (!request.reconstruction)
         throw std::invalid_argument("A repair needs a reconstruction machine");
-    if (sources.size() != input_count || input_count != request.shard_ids.size())
-        throw std::invalid_argument("Sources, inputs and shard IDs must have equal lengths");
-    if (request.mode != RequestMode::direct && request.mode != RequestMode::aggregated)
-        throw std::invalid_argument("Unknown repair mode");
-    if ((request.mode == RequestMode::aggregated) != aggregation.has_value())
+    if (sources.size() != helpers.size() || request.inputs.size() != helpers.size())
+        throw std::invalid_argument("Expected one source and input per helper");
+    if ((parameters.mode() == RequestMode::aggregated) != aggregation.has_value())
         throw std::invalid_argument("Only aggregated requests require an aggregation machine");
-    if (aggregation && (aggregation->rack_id != request.rack_id || !request.compute || request.outputs.empty()))
-        throw std::invalid_argument("Aggregation requires a rack-local helper, computation and outputs");
-    if (!request.compute && !request.outputs.empty())
-        throw std::invalid_argument("Output preparation requires a computation");
-    std::set<ShardId> distinct(request.shard_ids.begin(), request.shard_ids.end());
-    if (distinct.size() != input_count)
+    if (aggregation && (sources.empty() || aggregation->rack_id != sources.front().rack_id))
+        throw std::invalid_argument("Aggregation requires a rack-local helper");
+    std::set<ShardId> distinct(helpers.begin(), helpers.end());
+    if (distinct.size() != helpers.size())
         throw std::invalid_argument("Helpers must have distinct shard IDs");
     for (auto source : sources)
-        if (source.rack_id != request.rack_id)
+        if (source.rack_id != sources.front().rack_id)
             throw std::invalid_argument("Helper source is outside the request rack");
 }
 
@@ -68,7 +66,7 @@ OperationOutcome Operation::make_outcome(sim_time::TimePoint now, std::exception
 
 std::optional<RepairReception> Operation::make_reception(const OperationOutcome &outcome) const
 {
-    if (request.mode == RequestMode::computation)
+    if (request.parameters.mode() == RequestMode::computation)
         return std::nullopt;
     if (phase_ == Phase::succeeded)
         return make_repair_response(id, request);
@@ -77,7 +75,7 @@ std::optional<RepairReception> Operation::make_reception(const OperationOutcome 
 
 Operation::Phase Operation::ready_phase() const noexcept
 {
-    return request.compute ? Phase::ready_to_compute : Phase::ready_to_publish;
+    return request.parameters.callback() ? Phase::ready_to_compute : Phase::ready_to_publish;
 }
 
 void Operation::transition(Phase expected, Phase next)
@@ -114,7 +112,7 @@ void Operation::await_output()
 
 void Operation::complete()
 {
-    const auto expected = !request.compute ? Phase::ready_to_publish
+    const auto expected = !request.parameters.callback() ? Phase::ready_to_publish
                         : request.aggregation ? Phase::waiting_for_output : Phase::awaiting_completion;
     if (phase_ != expected)
         throw std::logic_error("Operation is not ready to complete");

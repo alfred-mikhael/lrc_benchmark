@@ -1,5 +1,5 @@
 #pragma once
-#include "repair_request.h"
+#include "detail/resolved_request.h"
 #include <memory>
 #include <span>
 #include <utility>
@@ -36,9 +36,9 @@ struct RepairResponse
 };
 
 // Share only the allocations delivered to the decoder.
-inline RepairResponse make_repair_response(OperationId id, const RequestParameters &request)
+inline RepairResponse make_repair_response(OperationId id, const detail::ResolvedRequest &request)
 {
-    if (request.compute)
+    if (request.parameters.callback())
         return {id, AggregateResponse{{request.outputs.begin(), request.outputs.end()}, request.shard_size}};
     DirectShardResponse response;
     response.shard_size = request.shard_size;
@@ -46,7 +46,7 @@ inline RepairResponse make_repair_response(OperationId id, const RequestParamete
     {
         const auto &input = request.inputs[i];
         std::shared_ptr<const std::byte[]> storage(input, reinterpret_cast<const std::byte *>(input.get()));
-        response.data.push_back({request.shard_ids.at(i), std::move(storage), request.shard_size});
+        response.data.push_back({request.parameters.shard_ids().at(i), std::move(storage), request.shard_size});
     }
     return {id, std::move(response)};
 }

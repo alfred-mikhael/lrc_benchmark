@@ -58,7 +58,7 @@ void ComputationEvent::execute(Simulation &simulation)
     const auto start = sim_time::Clock::now();
     try
     {
-        success = request.compute(inputs, outputs);
+        success = request.parameters.callback()(inputs, outputs);
     }
     catch (...)
     {

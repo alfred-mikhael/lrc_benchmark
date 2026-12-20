@@ -1,5 +1,6 @@
 #include "repair_session.h"
 #include "repair/strategies/repair_strategy.h"
+#include <limits>
 
 namespace
 {
@@ -48,7 +49,7 @@ std::shared_ptr<const std::byte[]> RepairSession::read(const RepairStrategy &str
 {
     if (available(target))
     {
-        const auto id = submit(RequestParameters::direct(reconstruction.rack_id, target));
+        const auto id = submit(RequestParameters::direct(target));
         if (!id) throw std::runtime_error("Shard read failed");
         auto response = receive();
         if (!response || response->id != *id) throw std::runtime_error("Shard read failed");
@@ -59,16 +60,21 @@ std::shared_ptr<const std::byte[]> RepairSession::read(const RepairStrategy &str
     return output;
 }
 
-std::optional<OperationId> RepairSession::submit(RequestParameters request) const
+std::optional<OperationId> RepairSession::submit(RequestParameters parameters) const
 {
-    if ((request.shard_size || !request.outputs.empty()) && request.shard_size != shard_size)
-        throw std::invalid_argument("Repair shard size differs from storage");
-    request.shard_size = shard_size;
-    request.reconstruction = reconstruction;
-    for (auto id : request.shard_ids)
+    if (parameters.mode() == RequestMode::computation)
+        throw std::invalid_argument("Use compute() for standalone computation");
+
+    detail::ResolvedRequest request{.parameters = std::move(parameters),
+                                    .reconstruction = reconstruction,
+                                    .shard_size = shard_size};
+    const auto &helpers = request.parameters.shard_ids();
+    request.sources.reserve(helpers.size());
+    request.inputs.reserve(helpers.size());
+    for (auto id : helpers)
     {
         const auto source = locate(id);
-        if (source.rack_id != request.rack_id)
+        if (!request.sources.empty() && source.rack_id != request.sources.front().rack_id)
             throw std::invalid_argument("Helper source is outside the request rack");
         if (!storage.get_machine_status(source))
             return std::nullopt;
@@ -76,7 +82,15 @@ std::optional<OperationId> RepairSession::submit(RequestParameters request) cons
         request.inputs.emplace_back(bytes, reinterpret_cast<const uint8_t *>(bytes.get()));
         request.sources.push_back(source);
     }
-    if (request.mode == RequestMode::aggregated)
+
+    const auto count = request.parameters.output_count();
+    if (shard_size && count > std::numeric_limits<size_t>::max() / shard_size)
+        throw std::overflow_error("Output byte count overflow");
+    request.outputs.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        request.outputs.push_back(std::make_shared<uint8_t[]>(shard_size));
+
+    if (request.parameters.mode() == RequestMode::aggregated)
         request.aggregation = select_machine(request.sources, selection);
     return scheduler.request(std::move(request));
 }
@@ -85,7 +99,7 @@ std::optional<OperationId> RepairSession::submit(RequestParameters request) cons
 // computation failure returns false and leaves dependent work unscheduled.
 bool RepairSession::compute(Computation compute) const
 {
-    const auto id = scheduler.request(RequestParameters::computation(std::move(compute)));
+    const auto id = scheduler.request(detail::ResolvedRequest::computation(std::move(compute)));
     const auto outcome = network_wait(id);
     if (outcome.error)
         std::rethrow_exception(outcome.error);

@@ -27,7 +27,7 @@ public:
 
     // Resolved repair inputs require one source each. Standalone computations
     // use local buffers and produce only an operation outcome.
-    OperationId request(RequestParameters parameters);
+    OperationId request(detail::ResolvedRequest parameters);
     // Stop one operation without disturbing unrelated transfers.
     void cancel(OperationId id);
     // Close the session at now(). Published responses remain readable, followed

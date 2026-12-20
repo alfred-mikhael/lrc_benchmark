@@ -238,9 +238,10 @@ TEST_P(RackRepairTest, PendingRequestsOwnBuffersAfterSubmissionException)
     auto context = scenario.start(*extent, 0);
     std::weak_ptr<const std::byte[]> observed = extent->shard({1});
     const auto owners = observed.use_count();
-    ASSERT_TRUE(context.submit(RequestParameters::direct({1}, {1})));
-    ASSERT_TRUE(context.submit(RequestParameters::direct({2}, {2})));
-    EXPECT_THROW(context.submit(RequestParameters::direct({0}, {3})), std::invalid_argument);
+    ASSERT_TRUE(context.submit(RequestParameters::direct({1})));
+    ASSERT_TRUE(context.submit(RequestParameters::direct({2})));
+    EXPECT_THROW(context.submit(RequestParameters::aggregated({{1}, {2}},
+        [](auto, auto) { return true; })), std::invalid_argument);
     EXPECT_GT(observed.use_count(), owners);
     for (size_t i = 1; i <= 2; ++i)
     {

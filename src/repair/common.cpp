@@ -32,7 +32,7 @@ bool repair::submit_reads(const RepairSession &session, std::span<const ShardId>
 {
     for (auto helper : helpers)
     {
-        auto id = session.submit(RequestParameters::direct(session.locate(helper).rack_id, helper));
+        auto id = session.submit(RequestParameters::direct(helper));
         if (!id)
             return false;
         pending.emplace(*id, helper);
@@ -122,7 +122,7 @@ bool repair::submit_aggregate_reads(const LinearCode &code, const RepairSession 
             return code.partial_decode(inputs, weights, outputs.front()) == decode_status::success;
         };
         auto id = session.submit(RequestParameters::aggregated(
-            rack, std::move(group.ids), session.shard_size, std::move(aggregate)));
+            std::move(group.ids), std::move(aggregate)));
         if (!id)
             return false;
         pending.insert(*id);
