@@ -18,13 +18,13 @@ void ReedSolomonCode::init_enc_matrix()
     {
         for (uint8_t j = 0; j < k; j++)
         {
-            enc(i, j) = GF256::inv((k + i) ^ (j));
+            generator(k + i, j) = GF256::inv((k + i) ^ (j));
         }
     }
 }
 
 ReedSolomonCode::ReedSolomonCode(uint8_t k, uint8_t r, uint16_t num_threads)
-    : ErasureCode(k, r), enc(r, k)
+    : ErasureCode(k, r)
 {
     assert(k > 0);
     assert(size_t{k} + r <= 256);
@@ -47,7 +47,7 @@ void ReedSolomonCode::encode(
     for (const auto source : data_shards)
         inputs.push_back(to_uint8_span(source));
     for (size_t p = 0; p < r; ++p)
-        GF256::fma_avx2(to_uint8_span(parity_shards[p]), inputs, enc.get_row(p), num_threads);
+        GF256::fma_avx2(to_uint8_span(parity_shards[p]), inputs, generator.get_row(num_data_shards() + p), num_threads);
 }
 
 decode_status ReedSolomonCode::repair(const RepairSession &session) const
@@ -82,7 +82,7 @@ decode_status ReedSolomonCode::repair(const RepairSession &session) const
             return true;
         };
     };
-    auto encoding = [this](size_t parity, size_t data) { return enc(parity, data); };
+    auto encoding = [this](size_t parity, size_t data) { return generator(num_data_shards() + parity, data); };
     return repair_from_racks(k, encoding, make_computation,
         target_shard, std::move(requests), session);
 }
@@ -114,7 +114,7 @@ decode_status ReedSolomonCode::decode(
             helpers.push_back(source.shard_id);
             inputs.push_back(to_uint8_span(source.view()));
         }
-    const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, enc);
-    GF256::fma_avx2(to_uint8_span(output), inputs, coefficients, num_threads);
-    return decode_status::success;
+    auto encoding = [this, k](size_t parity, size_t data) { return generator(k + parity, data); };
+    const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, encoding);
+    return partial_decode(inputs, coefficients, to_uint8_span(output));
 }

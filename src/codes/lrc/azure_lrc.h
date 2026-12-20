@@ -1,15 +1,12 @@
 #pragma once
 #include "lrc.h"
-#include "src/algebra/matrix.h"
+#include "src/codes/linear_code.h"
 
 /**
  * The (12, 2, 2) LRC introduced in "Erasure Coding in Windows Azure Storage".
  */
-class AzureLRC : public LRC
+class AzureLRC : public LRC, public LinearCode
 {
-private:
-    MatrixGF256 enc;
-
 public:
     AzureLRC(uint16_t num_threads);
     layout_info get_layout_info() const noexcept override;

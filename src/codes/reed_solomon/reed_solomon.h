@@ -1,15 +1,13 @@
 #pragma once
-#include "src/codes/erasure_code.h"
+#include "src/codes/linear_code.h"
 #include "src/algebra/matrix.h"
 
 /**
  * Reed Solomon erasure code using Cauchy matrix.
  */
-class ReedSolomonCode : public ErasureCode
+class ReedSolomonCode : public LinearCode
 {
 private:
-    MatrixGF256 enc;
-
     void init_enc_matrix();
 
 public:

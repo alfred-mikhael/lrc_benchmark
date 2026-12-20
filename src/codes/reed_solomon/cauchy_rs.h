@@ -1,5 +1,5 @@
 #pragma once
-#include "src/codes/erasure_code.h"
+#include "src/codes/linear_code.h"
 #include "src/algebra/matrix.h"
 
 /**
@@ -13,17 +13,22 @@
  * strip to have all the 0th bits next to each other, then all the 1st bits, 2nd bits, and so on.
  * This means that computed parity will *not* match the RS code.
  */
-class CauchyReedSolomonCode : public ErasureCode
+class CauchyReedSolomonCode : public LinearCode
 {
 private:
     uint8_t w;
     uint8_t num_strips;
-    MatrixGF2 enc;
+    MatrixGF256 enc; // Packed binary masks for the packet layout.
 
     void init_enc_matrix();
 
 public:
     CauchyReedSolomonCode(uint8_t k, uint8_t r, uint8_t w, uint8_t num_strips, uint16_t num_threads);
+
+    [[nodiscard]] decode_status partial_decode(
+        std::span<const std::span<const uint8_t>> inputs,
+        std::span<const uint8_t> coefficients,
+        std::span<uint8_t> output) const override;
 
     layout_info get_layout_info() const noexcept override;
 

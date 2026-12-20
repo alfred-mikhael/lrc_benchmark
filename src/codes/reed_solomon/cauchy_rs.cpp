@@ -19,7 +19,7 @@ namespace
     //         out(coord.first, w * coord.second + col) = GF256::mult(a, 1u << col);
     //     }
     // }
-    void expand_gf2w_cpack(uint8_t a, uint8_t w, MatrixGF2 &out, std::pair<size_t, size_t> coord)
+    void expand_gf2w_cpack(uint8_t a, uint8_t w, MatrixGF256 &out, std::pair<size_t, size_t> coord)
     {
         assert(w * coord.first + w - 1 < out.num_rows());
         for (uint8_t row = 0; row < w; row++)
@@ -35,7 +35,7 @@ namespace
     }
     // Accumulate corresponding strips from several shards into one output strip.
     void accumulate_strip(span<uint8_t> output, span<span<uint8_t const> const> input,
-                          MatrixGF2 const &matrix, size_t output_shard,
+                          MatrixGF256 const &matrix, size_t output_shard,
                           span<size_t const> input_shards, uint8_t w)
     {
         assert(w > 0 && w <= 8);
@@ -62,7 +62,8 @@ namespace
                             involved.push_back(input[source].subspan(col * packet_size, packet_size));
                     }
                 }
-                xor_avx2(destination, involved);
+                if (!involved.empty())
+                    xor_avx2(destination, involved);
             }
             for (; source_start < input.size(); source_start++)
             {
@@ -73,7 +74,8 @@ namespace
                     if (mask & (1u << col))
                         involved.push_back(input[source_start].subspan(col * packet_size, packet_size));
                 }
-                xor_avx2(destination, involved);
+                if (!involved.empty())
+                    xor_avx2(destination, involved);
             }
         }
     }
@@ -83,7 +85,7 @@ namespace
                         span<const uint8_t> coefficients, uint8_t w,
                         size_t num_strips, uint16_t num_threads)
     {
-        MatrixGF2 masks(w, inputs.size());
+        MatrixGF256 masks(w, inputs.size());
         std::vector<size_t> columns(inputs.size());
         for (size_t i = 0; i < inputs.size(); ++i)
         {
@@ -128,6 +130,7 @@ void CauchyReedSolomonCode::init_enc_matrix()
         for (uint8_t j = 0; j < k; j++)
         {
             auto prod = GF256::inv((k + i) ^ (j));
+            generator(k + i, j) = prod;
             expand_gf2w_cpack(prod, w, enc, {i, j});
         }
     }
@@ -212,7 +215,17 @@ decode_status CauchyReedSolomonCode::decode(
         return GF256::inv((k + parity) ^ data);
     };
     const auto coefficients = compute_fused_coefficients(target_shard, k, helpers, encoding);
-    aggregate_rack(inputs, to_uint8_span(output), coefficients, w, num_strips, num_threads);
+    return partial_decode(inputs, coefficients, to_uint8_span(output));
+}
+
+decode_status CauchyReedSolomonCode::partial_decode(
+    std::span<const std::span<const uint8_t>> inputs,
+    std::span<const uint8_t> coefficients, std::span<uint8_t> output) const
+{
+    if (!valid_partial_inputs(inputs, coefficients, output.size()))
+        return decode_status::failure;
+    if (!inputs.empty() && !output.empty())
+        aggregate_rack(inputs, output, coefficients, w, num_strips, num_threads);
     return decode_status::success;
 }
 

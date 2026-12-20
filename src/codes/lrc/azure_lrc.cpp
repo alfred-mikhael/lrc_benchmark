@@ -46,7 +46,7 @@ namespace
         for (size_t row = 0; row < parity.size(); ++row)
         {
             for (size_t col = 0; col < missing.size(); ++col)
-                work(row, col) = enc(parity[row].id - enc.num_cols(), missing[col].id);
+                work(row, col) = enc(parity[row].id, missing[col].id);
             work(row, missing.size() + row) = 1;
         }
         if (!work.row_reduce(missing.size()))
@@ -62,12 +62,12 @@ namespace
 }
 
 AzureLRC::AzureLRC(uint16_t num_threads)
-    : LRC(12, 2, 2), enc(num_parity_shards(), num_data_shards())
+    : ErasureCode(12, 4), LRC(12, 2, 2)
 {
     this->num_threads = num_threads;
     // Local parities cover the two groups of six data shards.
-    enc(0, 0) = enc(0, 1) = enc(0, 2) = enc(0, 3) = enc(0, 4) = enc(0, 5) = 1u;
-    enc(1, 6) = enc(1, 7) = enc(1, 8) = enc(1, 9) = enc(1, 10) = enc(1, 11) = 1u;
+    for (auto id : get_data_shards())
+        generator(num_data_shards() + id.id / 6, id.id) = 1;
     // The second global row contains GF(256) squares of the first, using 0x11D.
     constexpr uint8_t global_coefficients[2][12] = {
         {0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
@@ -76,7 +76,7 @@ AzureLRC::AzureLRC(uint16_t num_threads)
          0x01, 0x04, 0x05, 0x10, 0x11, 0x14}};
     for (size_t parity = 0; parity < num_global_shards(); ++parity)
         for (size_t data = 0; data < num_data_shards(); ++data)
-            enc(num_local_shards() + parity, data) = global_coefficients[parity][data];
+            generator(get_global_shards()[parity].id, data) = global_coefficients[parity][data];
 }
 
 layout_info AzureLRC::get_layout_info() const noexcept
@@ -99,9 +99,9 @@ void AzureLRC::encode(
     for (size_t local = 0; local < num_local_shards(); ++local)
         GF256::fma_avx2(to_uint8_span(parity_shards[local]),
                        std::span(inputs).subspan(local * 6, 6),
-                       enc.get_row(local).subspan(local * 6, 6), num_threads);
-    for (size_t global = num_local_shards(); global < enc.num_rows(); ++global)
-        GF256::fma_avx2(to_uint8_span(parity_shards[global]), inputs, enc.get_row(global), num_threads);
+                       generator.get_row(num_data_shards() + local).subspan(local * 6, 6), num_threads);
+    for (size_t global = num_local_shards(); global < num_parity_shards(); ++global)
+        GF256::fma_avx2(to_uint8_span(parity_shards[global]), inputs, generator.get_row(num_data_shards() + global), num_threads);
     EC_LOG("DEBUG", "event=encode_end code=AzureLRC");
 }
 
@@ -174,7 +174,7 @@ decode_status AzureLRC::decode(
     {
         EC_LOG("DEBUG", "event=decode_path code=AzureLRC target=" << target_shard.id << " mode=global");
         std::vector<uint8_t> parity_weights(received_parity.size());
-        if (!compute_parity_weights(enc, target_shard, data_ids, parity_ids, parity_weights))
+        if (!compute_parity_weights(generator, target_shard, data_ids, parity_ids, parity_weights))
         {
             EC_LOG("DEBUG", "event=decode_failure code=AzureLRC target=" << target_shard.id
                 << " reason=dependent_parity_equations missing_data=" << num_data_shards() - data_ids.size()
@@ -186,11 +186,11 @@ decode_status AzureLRC::decode(
         // involves computing residuals residual[i] = parity_shards[j] - sum_{ds : received_data} enc(j, ds.shard_id) ds
         // and then combining residuals with the coefficients calculated by `compute_parity_weights`. We
         // can do both in one step by combining the linear operations, so the data coefficients are
-        // sum_{j} parity_weights[j] * enc(received_parity[j].shard_id - 12, ds.shard_id)
+        // sum_{j} parity_weights[j] * generator(received_parity[j].shard_id, ds.shard_id)
         for (size_t i = 0; i < received_data.size(); ++i)
             for (size_t j = 0; j < received_parity.size(); ++j)
                 coefficients[i] ^= GF256::mult(parity_weights[j],
-                                               enc(received_parity[j].shard_id.id - 12, received_data[i].shard_id.id));
+                                               generator(received_parity[j].shard_id.id, received_data[i].shard_id.id));
         inputs.reserve(received_data.size() + received_parity.size());
         for (const auto sources : {received_data, received_parity})
             for (const auto &source : sources)
@@ -202,7 +202,8 @@ decode_status AzureLRC::decode(
         EC_LOG("DEBUG", "event=decode_failure code=AzureLRC target=" << target_shard.id << " reason=insufficient_helpers");
         return decode_status::failure;
     }
-    GF256::fma_avx2(to_uint8_span(output), inputs, coefficients, num_threads);
+    if (partial_decode(inputs, coefficients, to_uint8_span(output)) == decode_status::failure)
+        return decode_status::failure;
     EC_LOG("DEBUG", "event=decode_success code=AzureLRC target=" << target_shard.id << " helpers=" << inputs.size());
     return decode_status::success;
 }

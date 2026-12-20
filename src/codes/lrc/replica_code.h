@@ -1,7 +1,7 @@
 #pragma once
-#include "src/codes/erasure_code.h"
+#include "src/codes/linear_code.h"
 
-class ReplicaCode : public ErasureCode
+class ReplicaCode : public LinearCode
 {
 private:
     size_t num_replicas;

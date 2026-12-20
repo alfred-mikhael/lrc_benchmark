@@ -2,7 +2,7 @@
 #include "src/codes/erasure_code.h"
 
 // Local parity precedes global parity. Both views borrow the code's parity IDs.
-class LRC : public ErasureCode
+class LRC : public virtual ErasureCode
 {
     size_t local_count;
 

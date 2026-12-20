@@ -12,6 +12,8 @@ ReplicaCode::ReplicaCode(uint16_t num_threads, size_t num_replicas)
 {
     this->num_threads = num_threads;
     this->num_replicas = num_replicas;
+    for (auto id : get_parity_shards())
+        generator(id.id, 0) = 1;
 }
 
 layout_info ReplicaCode::get_layout_info() const noexcept
