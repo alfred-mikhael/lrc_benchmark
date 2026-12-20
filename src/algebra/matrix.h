@@ -231,10 +231,10 @@ public:
 
 private:
     template<typename AugmentedRow>
-    size_t row_reduce_impl(size_t pivot_columns, AugmentedRow augmented_row)
+    size_t row_reduce_impl(AugmentedRow augmented_row)
     {
         size_t rank = 0;
-        for (size_t col = 0; col < pivot_columns && rank < row_count; ++col)
+        for (size_t col = 0; col < column_count && rank < row_count; ++col)
         {
             size_t pivot = rank;
             while (pivot < row_count && (*this)(pivot, col) == 0)
@@ -268,7 +268,7 @@ public:
     /// its rank. All zero rows follow the pivot rows.
     [[nodiscard]] size_t row_reduce()
     {
-        return row_reduce_impl(column_count, [](size_t) { return std::span<uint8_t>{}; });
+        return row_reduce_impl([](size_t) { return std::span<uint8_t>{}; });
     }
 
     /// Reduce base in place and apply the same operations to augmented.
@@ -277,7 +277,7 @@ public:
     [[nodiscard]] static size_t row_reduce(MatrixGF256 &base, MatrixGF256 &augmented)
     {
         assert(&base != &augmented && base.row_count == augmented.row_count);
-        return base.row_reduce_impl(base.column_count, [&augmented](size_t row) {
+        return base.row_reduce_impl([&augmented](size_t row) {
             return augmented.get_row(row);
         });
     }
@@ -287,42 +287,21 @@ public:
     [[nodiscard]] static size_t row_reduce(MatrixGF256 &base, std::span<uint8_t> augmented)
     {
         assert(base.row_count == augmented.size());
-        return base.row_reduce_impl(base.column_count, [augmented](size_t row) {
+        return base.row_reduce_impl([augmented](size_t row) {
             return augmented.subspan(row, 1);
         });
     }
 
-    // Compatibility for callers that still store augmented columns inline.
-    [[nodiscard]] bool row_reduce(size_t pivot_columns)
-    {
-        assert(pivot_columns <= column_count);
-        return row_reduce_impl(pivot_columns, [](size_t) { return std::span<uint8_t>{}; }) == pivot_columns;
-    }
-
-    // assumes that the matrix is invertible.
+    /// Return the inverse of a square, full-rank matrix.
     MatrixGF256 inv() const
     {
         assert(row_count == column_count);
-        // Reduce [this | identity] to [identity | inverse].
-        MatrixGF256 work(row_count, 2 * column_count);
-        for (size_t i = 0; i < column_count; i++)
-        {
-            for (size_t j = 0; j < row_count; j++)
-            {
-                work(i, j) = (*this)(i, j);
-            }
-        }
-        for (size_t i = 0; i < row_count; i++)
-        {
-            work(i, column_count + i) = 1;
-        }
-        [[maybe_unused]] const bool reduced = work.row_reduce(column_count);
-        assert(reduced && "Expected pivot_row < num_rows() for an invertible matrix");
-        MatrixGF256 ret(row_count);
-        for (size_t i = 0; i < row_count; ++i)
-            for (size_t j = 0; j < column_count; ++j)
-                ret(i, j) = work(i, column_count + j);
-        return ret;
+        MatrixGF256 base(row_count);
+        std::copy_n(data.get(), row_count * column_count, base.data.get());
+        auto inverse = identity(row_count);
+        [[maybe_unused]] const auto rank = row_reduce(base, inverse);
+        assert(rank == row_count && "Cannot invert a singular matrix");
+        return inverse;
     }
 };
 

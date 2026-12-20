@@ -53,6 +53,10 @@ namespace
     {
         AzureLRC code(1);
         check_partitions(code, {7}, {{13}, {6}, {8}, {9}, {10}, {11}});
+        // Helper 12 depends on the preceding six. The later pivot weights
+        // must still line up with the second group's helpers.
+        check_partitions(code, {7}, {{0}, {1}, {2}, {3}, {4}, {5}, {12},
+                                     {13}, {6}, {8}, {9}, {10}, {11}});
         check_partitions(code, {0}, {{14}, {15}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}});
         const ShardId unrelated[] = {{6}, {7}, {8}, {9}, {10}, {11}, {13}};
         EXPECT_TRUE(code.reconstruction_coefficients({0}, unrelated).empty());

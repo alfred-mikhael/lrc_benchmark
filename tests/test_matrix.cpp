@@ -303,12 +303,12 @@ namespace
     TEST(MatrixInverseTest, RejectsSingularMatrices)
     {
         MatrixGF256 zero(2);
-        EXPECT_DEATH(zero.inv(), "pivot_row < num_rows");
+        EXPECT_DEATH(zero.inv(), "Cannot invert a singular matrix");
 
         MatrixGF256 duplicate_rows(2);
         duplicate_rows(0, 0) = duplicate_rows(1, 0) = 1;
         duplicate_rows(0, 1) = duplicate_rows(1, 1) = 2;
-        EXPECT_DEATH(duplicate_rows.inv(), "pivot_row < num_rows");
+        EXPECT_DEATH(duplicate_rows.inv(), "Cannot invert a singular matrix");
     }
 
     TEST(MatrixInverseTest, RejectsNonsquareMatrices)

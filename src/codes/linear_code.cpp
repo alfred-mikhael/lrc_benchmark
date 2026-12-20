@@ -26,45 +26,27 @@ std::vector<uint8_t> LinearCode::reconstruction_coefficients(
     // Solve G[helpers]^T * weights = G[target]^T. A local repair may
     // determine the target without spanning the full data space.
     const size_t count = helpers.size();
-    MatrixGF256 work(matrix.num_cols(), count + 1);
+    MatrixGF256 work(matrix.num_cols(), count);
     for (size_t row = 0; row < work.num_rows(); ++row)
-    {
         for (size_t i = 0; i < count; ++i)
             work(row, i) = matrix(helpers[i].id, row);
-        work(row, count) = matrix(target.id, row);
-    }
 
-    std::vector<size_t> pivots;
-    for (size_t col = 0; col < count; ++col)
-    {
-        const size_t row = pivots.size();
-        size_t pivot = row;
-        while (pivot < work.num_rows() && !work(pivot, col))
-            ++pivot;
-        if (pivot == work.num_rows())
-            continue;
-        pivots.push_back(col);
-        const auto scale = GF256::inv(work(pivot, col));
-        for (size_t j = col; j <= count; ++j)
-        {
-            std::swap(work(row, j), work(pivot, j));
-            work(row, j) = GF256::mult(work(row, j), scale);
-        }
-        for (size_t i = 0; i < work.num_rows(); ++i)
-        {
-            const auto factor = work(i, col);
-            if (i == row || !factor)
-                continue;
-            for (size_t j = col; j <= count; ++j)
-                work(i, j) ^= GF256::mult(factor, work(row, j));
-        }
-    }
-    for (size_t i = pivots.size(); i < work.num_rows(); ++i)
-        if (work(i, count))
+    const auto target_row = matrix.get_row(target.id);
+    std::vector<uint8_t> rhs(target_row.begin(), target_row.end());
+    const auto rank = MatrixGF256::row_reduce(work, rhs);
+    for (size_t i = rank; i < rhs.size(); ++i)
+        if (rhs[i] != 0)
             return {};
+
+    // Pivot columns increase in RREF. Leave free variables at zero.
     std::vector<uint8_t> weights(count);
-    for (size_t i = 0; i < pivots.size(); ++i)
-        weights[pivots[i]] = work(i, count);
+    size_t pivot = 0;
+    for (size_t row = 0; row < rank; ++row)
+    {
+        while (work(row, pivot) == 0)
+            ++pivot;
+        weights[pivot++] = rhs[row];
+    }
     return weights;
 }
 

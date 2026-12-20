@@ -42,20 +42,19 @@ namespace
                                 std::vector<uint8_t> &weights)
     {
         const auto missing = get_missing_ids(data, enc.num_cols());
-        MatrixGF256 work(parity.size(), missing.size() + parity.size());
+        MatrixGF256 work(parity.size(), missing.size());
+        auto transform = MatrixGF256::identity(parity.size());
         for (size_t row = 0; row < parity.size(); ++row)
         {
             for (size_t col = 0; col < missing.size(); ++col)
                 work(row, col) = enc(parity[row].id, missing[col].id);
-            work(row, missing.size() + row) = 1;
         }
-        if (!work.row_reduce(missing.size()))
+        if (MatrixGF256::row_reduce(work, transform) != missing.size())
             return false;
         size_t target_row = 0;
         while (missing[target_row] != target)
             ++target_row;
-        for (size_t j = 0; j < parity.size(); ++j)
-            weights[j] = work(target_row, missing.size() + j);
+        std::ranges::copy(transform.get_row(target_row), weights.begin());
         return true;
     }
 
