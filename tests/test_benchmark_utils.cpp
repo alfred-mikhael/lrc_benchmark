@@ -84,6 +84,9 @@ TEST(BenchmarkStatisticsTest, ComputesPopulationStatisticsWithoutChangingInput)
     EXPECT_DOUBLE_EQ(stats.median, 2.5);
     EXPECT_DOUBLE_EQ(stats.variance, 1.25);
     EXPECT_DOUBLE_EQ(stats.p90, 3.7);
+    EXPECT_DOUBLE_EQ(stats.p95, 3.85);
+    EXPECT_DOUBLE_EQ(stats.minimum, 1);
+    EXPECT_DOUBLE_EQ(stats.maximum, 4);
     EXPECT_DOUBLE_EQ(stats.p99, 3.97);
     EXPECT_EQ(samples.front(), 4.0);
 }
@@ -108,7 +111,8 @@ TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
     const std::array<double, 4> samples{1.0, 2.0, 3.0, 4.0};
     std::ostringstream output;
     benchmark::print_statistics("Decode", samples, output);
-    EXPECT_EQ(output.str(), "Decode: n=4, mean=2.5 ms, median=2.5 ms, variance=1.25 ms^2, p90=3.7 ms, p99=3.97 ms\n");
+    EXPECT_EQ(output.str(), "Decode: n=4, mean=2.5 ms, median=2.5 ms, variance=1.25 ms^2, "
+                            "p90=3.7 ms, p95=3.85 ms, p99=3.97 ms, min=1 ms, max=4 ms\n");
 }
 
 TEST(BenchmarkTopologyTest, ModelsAndCopiesBorrowTheSameLayout)

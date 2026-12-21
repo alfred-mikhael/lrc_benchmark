@@ -1,5 +1,6 @@
 #include "benchmarks/experiment.h"
 #include "src/codes/lrc/azure_lrc.h"
+#include "src/codes/lrc/replica_code.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/repair/strategies/direct_strategy.h"
 #include "src/repair/strategies/local_strategy.h"
@@ -215,6 +216,122 @@ namespace
         EXPECT_NE(initial.repair_state().disk_rng(), retry.repair_state().disk_rng());
     }
 
+    class DecodeMeasurement : public ::testing::Test
+    {
+    protected:
+        Options options;
+        ReplicaCode code{1, 2};
+        std::ostringstream output;
+        benchmark::Clock::time_point time{};
+
+        void SetUp() override
+        {
+            options.repetitions = 1;
+            options.extent_size = 64;
+            options.placement = SequentialPlacement{};
+            options.output = output;
+            options.now = [&] { return time += std::chrono::milliseconds(2); };
+        }
+    };
+
+    TEST_F(DecodeMeasurement, SumsOnlyOperationsAndReportsTheReturnedStatistics)
+    {
+        auto result = measure("Pair", options, code, [&](benchmark::Trial &trial) {
+            trial.decode(ShardId{0});
+            time += std::chrono::seconds(1);
+            trial.fail_host_of({0, 0});
+            trial.decode();
+        });
+        EXPECT_EQ(result.measured(), 1u);
+        EXPECT_EQ(result.success_rate(), 1);
+        EXPECT_EQ(result.success.simulated.mean, 4);
+        EXPECT_EQ(result.success.wall_clock.mean, 4);
+        EXPECT_EQ(result.failure.simulated.count, 0u);
+        EXPECT_EQ(output.str().find("Wall-clock"), std::string::npos);
+        EXPECT_NE(output.str().find("Simulated failure latency: n=0 (no samples)"), std::string::npos);
+        std::ostringstream report;
+        benchmark::print_summary(result, false, report);
+        EXPECT_EQ(output.str(), report.str());
+    }
+
+    TEST_F(DecodeMeasurement, FailureIncludesEarlierOperationsAndEndsTheCallback)
+    {
+        options.wall_clock = true;
+        options.repetitions = 2;
+        int callbacks = 0;
+        auto result = measure(options, code, [&](benchmark::Trial &trial) {
+            trial.decode(ShardId{0});
+            if (++callbacks == 1) return;
+            trial.fail_host_of({0, 1});
+            trial.decode(ShardId{0});
+            FAIL() << "Callback continued after a failed decode";
+        });
+        EXPECT_EQ(result.attempts, 2u);
+        EXPECT_EQ(result.skipped(), 0u);
+        EXPECT_EQ(result.success_rate(), 0.5);
+        EXPECT_EQ(result.success.simulated.mean, 2);
+        EXPECT_EQ(result.failure.simulated.mean, 4);
+        EXPECT_NE(output.str().find("Wall-clock failure: n=1, mean=4 ms"), std::string::npos);
+    }
+
+    TEST_F(DecodeMeasurement, DiscardsEmptyAndPartialAttempts)
+    {
+        int attempts = 0;
+        auto result = measure(options, code, [&](benchmark::Trial &trial) {
+            if (++attempts == 1) return;
+            trial.decode(ShardId{0});
+            if (attempts == 2) trial.decode();
+        });
+        EXPECT_EQ(result.attempts, 3u);
+        EXPECT_EQ(result.skipped(), 2u);
+        EXPECT_EQ(result.success.simulated.mean, 2);
+    }
+
+    TEST_F(DecodeMeasurement, BoundsRetriesWithoutPrintingPartialResults)
+    {
+        int attempts = 0;
+        EXPECT_THROW(measure(options, code, [&](benchmark::Trial &trial) {
+            ++attempts;
+            trial.decode();
+        }), std::runtime_error);
+        EXPECT_EQ(attempts, 1000);
+        EXPECT_TRUE(output.str().empty());
+    }
+
+    TEST_F(DecodeMeasurement, UsesTheSpecifiedExtentAndPropagatesErrors)
+    {
+        auto cluster = benchmark::make_cluster(1, 2);
+        place_extent(cluster, {7}, 2, SequentialPlacement{});
+        place_extent(cluster, {9}, 2, RoundRobinPlacement{});
+        auto result = measure(options, cluster, code, [](benchmark::Trial &trial) {
+            trial.decode(ExtentId{7}, ShardId{0});
+            trial.decode(ShardAddress{9, 0});
+        });
+        EXPECT_EQ(result.success.simulated.mean, 4);
+        EXPECT_THROW(measure(options, cluster, code, [](benchmark::Trial &trial) {
+            trial.decode(ShardAddress{8, 0});
+        }), std::out_of_range);
+    }
+
+    TEST_F(DecodeMeasurement, IncorrectBytesAbortInsteadOfCountingAsRecoveryFailure)
+    {
+        struct CorruptCode : ReplicaCode
+        {
+            CorruptCode() : ErasureCode(1, 1), ReplicaCode(1, 2) {}
+            decode_status decode(ShardId target, std::span<const shard> data,
+                                 std::span<const shard> parity, std::span<std::byte> out) const override
+            {
+                const auto status = ReplicaCode::decode(target, data, parity, out);
+                out.front() ^= std::byte{1};
+                return status;
+            }
+        } corrupt;
+        EXPECT_THROW(measure(options, corrupt, [](benchmark::Trial &trial) {
+            trial.decode(ShardId{0});
+        }), std::runtime_error);
+        EXPECT_TRUE(output.str().empty());
+    }
+
     Options parse(std::initializer_list<const char *> args)
     {
         return benchmark::parse_options(static_cast<int>(args.size()), args.begin());
@@ -314,7 +431,8 @@ namespace
         {
             get<int>(options.args, "count", std::nullopt, "Machine count");
             get(options.args, "label", "demo");
-            if (finish_parameters(options.args)) FAIL() << "Unexpected measurement";
+            ReplicaCode code(1, 2);
+            measure(options, code, [](benchmark::Trial &) { FAIL() << "Unexpected measurement"; });
         };
         EXPECT_EQ(benchmark::run(std::size(args), args, experiment, out, errors), EXIT_SUCCESS);
         EXPECT_TRUE(errors.str().empty());
@@ -329,7 +447,8 @@ namespace
         auto experiment = [&](Options &options)
         {
             get<int>(options.args, "count");
-            if (finish_parameters(options.args)) out << "result";
+            ReplicaCode code(1, 2);
+            measure(options, code, [&](benchmark::Trial &) { out << "result"; });
         };
         EXPECT_EQ(benchmark::run(std::size(args), args, experiment, out, errors), EXIT_FAILURE);
         EXPECT_TRUE(out.str().empty());

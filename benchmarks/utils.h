@@ -243,9 +243,9 @@ namespace benchmark
         return units * layout.pad_to;
     }
 
-    inline double elapsed_ms(Clock::time_point start)
+    inline double elapsed_ms(Clock::time_point start, Clock::time_point end = Clock::now())
     {
-        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return std::chrono::duration<double, std::milli>(end - start).count();
     }
 
     inline double percentile(const std::vector<double> &sorted, double fraction)
@@ -263,7 +263,10 @@ namespace benchmark
         double median;
         double variance;
         double p90;
+        double p95;
         double p99;
+        double minimum;
+        double maximum;
     };
 
     inline TimingStatistics compute_statistics(std::span<const double> timings)
@@ -278,22 +281,73 @@ namespace benchmark
             variance += (value - mean) * (value - mean);
         variance /= samples.size();
         return {samples.size(), mean, percentile(samples, 0.5), variance,
-                percentile(samples, 0.9), percentile(samples, 0.99)};
+                percentile(samples, 0.9), percentile(samples, 0.95), percentile(samples, 0.99),
+                samples.front(), samples.back()};
+    }
+
+    inline void print_timings(std::string_view label, const TimingStatistics &stats, std::ostream &out)
+    {
+        out << label << ": n=" << stats.count;
+        if (!stats.count)
+        {
+            out << " (no samples)\n";
+            return;
+        }
+        out << ", mean=" << stats.mean << " ms, median=" << stats.median
+            << " ms, variance=" << stats.variance << " ms^2, p90=" << stats.p90
+            << " ms, p95=" << stats.p95 << " ms, p99=" << stats.p99
+            << " ms, min=" << stats.minimum << " ms, max=" << stats.maximum << " ms\n";
+    }
+
+    inline TimingStatistics summarize(std::span<const double> samples)
+    {
+        return samples.empty() ? TimingStatistics{} : compute_statistics(samples);
     }
 
     inline void print_statistics(std::string_view label, std::span<const double> samples,
                                  std::ostream &out = std::cout)
     {
-        out << label << ": n=" << samples.size();
-        if (samples.empty())
+        print_timings(label, summarize(samples), out);
+    }
+
+    struct OutcomeStatistics
+    {
+        TimingStatistics simulated{};
+        TimingStatistics wall_clock{};
+    };
+
+    struct MeasurementStatistics
+    {
+        std::string label;
+        std::string configuration;
+        uint64_t seed = 0;
+        size_t attempts = 0;
+        OutcomeStatistics success;
+        OutcomeStatistics failure;
+
+        size_t measured() const { return success.simulated.count + failure.simulated.count; }
+        size_t skipped() const { return attempts - measured(); }
+        double success_rate() const
         {
-            out << " (no samples)\n";
-            return;
+            return measured() ? static_cast<double>(success.simulated.count) / measured() : 0;
         }
-        const auto stats = compute_statistics(samples);
-        out << ", mean=" << stats.mean << " ms, median=" << stats.median
-            << " ms, variance=" << stats.variance << " ms^2, p90=" << stats.p90
-            << " ms, p99=" << stats.p99 << " ms\n";
+    };
+
+    inline void print_summary(const MeasurementStatistics &stats, bool wall_clock, std::ostream &out)
+    {
+        if (!stats.label.empty()) out << stats.label << '\n';
+        out << stats.configuration << ", seed=" << stats.seed << '\n'
+            << "Attempts=" << stats.attempts << ", skipped=" << stats.skipped()
+            << ", measured=" << stats.measured() << ", successes=" << stats.success.simulated.count
+            << ", failures=" << stats.failure.simulated.count
+            << ", success rate=" << 100 * stats.success_rate() << "%\n";
+        print_timings("Simulated success latency", stats.success.simulated, out);
+        print_timings("Simulated failure latency", stats.failure.simulated, out);
+        if (wall_clock)
+        {
+            print_timings("Wall-clock success", stats.success.wall_clock, out);
+            print_timings("Wall-clock failure", stats.failure.wall_clock, out);
+        }
     }
 
     inline size_t shard_count(const ErasureCode &code)

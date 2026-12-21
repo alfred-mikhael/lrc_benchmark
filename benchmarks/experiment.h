@@ -20,6 +20,8 @@ namespace benchmark
         uint64_t seed = BENCHMARK_SEED;
         size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         bool wall_clock = false;
+        std::reference_wrapper<std::ostream> output = std::cout;
+        std::function<Clock::time_point()> now = Clock::now;
 
         // Used only when measure builds a single-extent cluster for the caller.
         size_t racks = 4;
@@ -91,10 +93,9 @@ namespace benchmark
             std::unique_ptr<MachineSelectionPolicy> policy;
         };
 
-        // All attempts in one measurement share the same encoded extents.
-        template <typename Callback, typename... TrialArgs>
-        auto measure_trials(std::string_view label, const TrialContext &context, Callback &&trial,
-                            const TrialArgs &...args);
+        // Unwind the callback immediately, without catching user or simulator errors.
+        struct RetryTrial {};
+        struct FailedOperation {};
     }
 
     // One independent attempt. Manual failures affect only this attempt and
@@ -103,6 +104,18 @@ namespace benchmark
     {
         std::mt19937_64 targets;
         std::optional<detail::RepairState> repair_state_;
+        const Options &options;
+        size_t operations = 0;
+        double simulated_ms = 0;
+        double wall_ms = 0;
+
+        void record_operation(double simulated, double wall, decode_status status)
+        {
+            ++operations;
+            simulated_ms += simulated;
+            wall_ms += wall;
+            if (status == decode_status::failure) throw detail::FailedOperation{};
+        }
 
     public:
         const Cluster &cluster;
@@ -113,10 +126,9 @@ namespace benchmark
         Trial(const detail::TrialContext &&, size_t, size_t = 0) = delete;
         Trial(const detail::TrialContext &context, size_t index, size_t retry = 0)
             : targets(stream_seed(context.options.seed, Stream::target, index, retry)),
-              cluster(context.cluster), code(context.code), extents(context.extents),
+              options(context.options), cluster(context.cluster), code(context.code), extents(context.extents),
               availability(cluster.topology())
         {
-            const auto &options = context.options;
             std::mt19937_64 outages(stream_seed(options.seed, Stream::outages, index, retry));
             std::visit([&](auto failures) { availability.sample_failures(failures, outages); }, options.failures);
         }
@@ -145,6 +157,44 @@ namespace benchmark
         void fail_host_of(ShardAddress target)
         {
             availability.fail_machine(cluster.locate(target));
+        }
+
+        size_t operation_count() const { return operations; }
+        double simulated_latency_ms() const { return simulated_ms; }
+        double wall_clock_ms() const { return wall_ms; }
+
+        // Decode from available helpers in the target extent. Even a healthy
+        // explicit target is excluded from its own reconstruction.
+        void decode(ShardAddress target)
+        {
+            const auto &extent = extents.at(target.extent_id);
+            const auto expected = extent.shard(target.shard_id);
+            const auto bytes = extent.shard_size();
+            std::vector<shard> data, parity;
+            for (size_t i = 0; i < extent.num_shards(); ++i)
+            {
+                const ShardId id{i};
+                if (id == target.shard_id || !availability.available(cluster.locate({target.extent_id, id})))
+                    continue;
+                auto &helpers = i < code.num_data_shards() ? data : parity;
+                helpers.push_back({id, extent.shard(id), bytes});
+            }
+            std::vector<std::byte> output(bytes);
+            const auto start = options.now();
+            const auto status = code.decode(target.shard_id, data, parity, output);
+            const double elapsed = elapsed_ms(start, options.now());
+            record_operation(elapsed, elapsed, status);
+            verify_output(output, {expected.get(), bytes});
+        }
+
+        void decode(ShardId id) { decode(ShardAddress{0, id}); }
+        void decode(ExtentId extent, ShardId id) { decode(ShardAddress{extent, id}); }
+
+        void decode()
+        {
+            const auto target = select_target();
+            if (!target) throw detail::RetryTrial{};
+            decode(*target);
         }
 
         // Recompute after manual changes. Each data shard is a separate
@@ -177,12 +227,95 @@ namespace benchmark
         }
     };
 
+    namespace detail
+    {
+        inline std::string describe_configuration(const TrialContext &context)
+        {
+            const auto &options = context.options;
+            const auto &racks = context.cluster.topology().racks();
+            size_t machines = 0;
+            for (const auto &[rack, nodes] : racks) machines += nodes.size();
+            std::ostringstream out;
+            out << context.code.num_data_shards() << " data + " << context.code.num_parity_shards()
+                << " parity, extents=" << context.extents.size() << ", bytes/extent=" << options.extent_size
+                << ", racks=" << racks.size() << ", machines=" << machines
+                << ", threads=" << options.thread_count << ", repetitions=" << options.repetitions;
+            if (auto counts = std::get_if<FailureCount>(&options.failures))
+                out << ", machine failures=" << counts->machines << ", rack failures=" << counts->racks;
+            else
+            {
+                const auto p = std::get<FailureProbability>(options.failures);
+                out << ", machine failure probability=" << p.machine << ", rack failure probability=" << p.rack;
+            }
+            return out.str();
+        }
+
+        // A failed operation ends the trial and contributes its time. A retry
+        // discards the entire attempt, including any earlier operations.
+        template <typename Callback>
+        bool run_attempt(Trial &trial, Callback &callback, Measurements &simulated, Measurements &wall)
+        {
+            bool success = true;
+            try
+            {
+                callback(trial);
+            }
+            catch (const RetryTrial &)
+            {
+                return false;
+            }
+            catch (const FailedOperation &)
+            {
+                success = false;
+            }
+            if (!trial.operation_count()) return false;
+            (success ? simulated.success : simulated.failure).push_back(trial.simulated_latency_ms());
+            (success ? wall.success : wall.failure).push_back(trial.wall_clock_ms());
+            return true;
+        }
+
+        template <typename Callback, typename... TrialArgs>
+        MeasurementStatistics measure_trials(std::string_view label, const TrialContext &context,
+                                             Callback &&callback, const TrialArgs &...args)
+        {
+            constexpr size_t max_attempts = 1000;
+            const auto &options = context.options;
+            const size_t count = options.repetitions;
+            if (!count) throw std::invalid_argument("Repetitions must be positive");
+            Measurements simulated(count), wall(count);
+            MeasurementStatistics stats;
+            stats.label = label;
+            stats.seed = options.seed;
+            stats.configuration = describe_configuration(context);
+            for (size_t index = 0; index < count; ++index)
+            {
+                for (size_t retry = 0; ; ++retry)
+                {
+                    if (retry == max_attempts)
+                        throw std::runtime_error("No measurement after " + std::to_string(max_attempts)
+                            + " attempts for trial " + std::to_string(index + 1)
+                            + " (total attempts=" + std::to_string(stats.attempts)
+                            + ", skipped=" + std::to_string(stats.attempts - index)
+                            + "). Check outages and whether the callback runs an operation.");
+                    Trial trial(context, args..., index, retry);
+                    ++stats.attempts;
+                    if (run_attempt(trial, callback, simulated, wall)) break;
+                }
+            }
+            stats.success = {summarize(simulated.success), summarize(wall.success)};
+            stats.failure = {summarize(simulated.failure), summarize(wall.failure)};
+            print_summary(stats, options.wall_clock, options.output.get());
+            return stats;
+        }
+    }
+
     // With an explicit cluster, the caller places all extents before measuring.
     // Decode from memory using the supplied placement without a network.
     template <typename Callback>
-    auto measure(std::string_view label, Options &options, const Cluster &cluster,
-                 const ErasureCode &code, Callback &&trial)
+    MeasurementStatistics measure(std::string_view label, Options &options, const Cluster &cluster,
+                                  const ErasureCode &code, Callback &&trial)
     {
+        if (!finish_parameters(options.args)) return {};
         const detail::TrialContext context{options, cluster, code};
         return detail::measure_trials(label, context, std::forward<Callback>(trial));
     }
@@ -190,24 +323,27 @@ namespace benchmark
     // The network must borrow this cluster's layout. All extents use the
     // strategy's code, including when the callback mixes repair and decode.
     template <typename Callback>
-    auto measure(std::string_view label, Options &options, const Cluster &cluster,
-                 const FluidNetworkModel &network, const RepairStrategy &strategy, Callback &&trial)
+    MeasurementStatistics measure(std::string_view label, Options &options, const Cluster &cluster,
+                                  const FluidNetworkModel &network, const RepairStrategy &strategy, Callback &&trial)
     {
+        if (!finish_parameters(options.args)) return {};
         const detail::TrialContext context{options, cluster, strategy.code()};
         return detail::measure_trials(label, context, std::forward<Callback>(trial), network, strategy);
     }
 
     // Short forms use the configured placement policy for extent 0.
     template <typename Callback>
-    auto measure(std::string_view label, Options &options, const ErasureCode &code, Callback &&trial)
+    MeasurementStatistics measure(std::string_view label, Options &options, const ErasureCode &code, Callback &&trial)
     {
+        if (!finish_parameters(options.args)) return {};
         const auto cluster = make_cluster(options, code);
         return measure(label, options, cluster, code, std::forward<Callback>(trial));
     }
 
     template <typename Callback>
-    auto measure(std::string_view label, Options &options, const RepairStrategy &strategy, Callback &&trial)
+    MeasurementStatistics measure(std::string_view label, Options &options, const RepairStrategy &strategy, Callback &&trial)
     {
+        if (!finish_parameters(options.args)) return {};
         const auto cluster = make_cluster(options, strategy.code());
         const auto network = make_network(cluster.topology(), options.machine_speed, options.rack_speed);
         return measure(label, options, cluster, network, strategy, std::forward<Callback>(trial));
@@ -240,6 +376,7 @@ namespace benchmark
         try
         {
             auto options = parse_options(argc, argv);
+            options.output = out;
             omp_set_dynamic(0);
             omp_set_num_threads(options.thread_count);
             experiment(options);
