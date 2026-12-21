@@ -107,6 +107,27 @@ For Reed–Solomon and Cauchy, decoding starts after the first `k` arrivals.
 
 ## Building and running
 
+### Write your own benchmark
+
+Follow the [benchmark quickstart](docs/quickstart.md) to create
+`benchmarks/repair_demo.cpp`. The Makefile discovers each top-level benchmark
+automatically. After configuring the code, strategy, placement and outages,
+define one trial with a callback.
+
+```cpp
+measure("Direct repair", options, direct, [](Trial &trial) {
+    trial.repair();
+});
+```
+
+The runner repeats the trial and reports the combined latency of its
+operations. A failed operation ends the trial and counts as a failure.
+If automatic selection finds no offline data shard, the runner retries
+with fresh conditions. Use an explicit target for healthy reads.
+The quickstart shows how to [override parameters](docs/quickstart.md#choose-parameters),
+[compare strategies on the same inputs](docs/quickstart.md#compare-strategies)
+and [interpret the timings](docs/quickstart.md#read-the-timings).
+
 ### Decoding benchmark
 
 ```sh
@@ -189,9 +210,15 @@ Link speeds must be finite and positive. Background fractions must satisfy
 
 ### Updating existing commands
 
+The old `main.cpp` example is now `e2e.cpp`, and `reed_solomon.cpp` is now
+`decoding.cpp`. Run them as `build/benchmarks/e2e` and `build/benchmarks/decoding`.
 Use `--code rs` in place of a positional code name in the end-to-end example.
 Replace `--node-failure` and `--rack-failure` with `--node-failure-probability`
-and `--rack-failure-probability`. The decoding example still accepts `--cauchy`. Replace `-n`, `-d`, `-p` and `-e`
+and `--rack-failure-probability`. The default is now a healthy target.
+To measure repairs of unavailable data, specify an outage such as
+`--node-failures 1`. Add `--wall-clock` to include host timings.
+
+The decoding example still accepts `--cauchy`. Replace `-n`, `-d`, `-p` and `-e`
 with `--threads`, `--data`, `--parity` and `--extent-size` respectively.
 Both examples default to one thread, 1,000 trials and a 12 MiB extent.
 
