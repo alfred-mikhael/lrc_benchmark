@@ -1,4 +1,4 @@
-#include "benchmarks/utils.h"
+#include "benchmarks/experiment.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <sstream>
@@ -6,7 +6,7 @@
 
 namespace
 {
-    benchmark::Options parse_arguments(std::initializer_list<std::string> arguments,
+    benchmark::ExampleOptions parse_arguments(std::initializer_list<std::string> arguments,
                                       bool allow_code_selection = false)
     {
         std::vector<std::string> strings{"benchmark"};
@@ -14,9 +14,9 @@ namespace
         std::vector<char *> argv;
         for (auto &value : strings)
             argv.push_back(value.data());
-        auto options = benchmark::parse_options(static_cast<int>(argv.size()), argv.data(), allow_code_selection);
-        // The parser's code view may refer to argv; retain a literal for the test result.
-        options.code = options.code == "replica" ? "replica" : options.code == "cauchy" ? "cauchy" : "rs";
+        auto config = benchmark::parse_options(static_cast<int>(argv.size()), argv.data());
+        auto options = benchmark::example_options(config, allow_code_selection);
+        finish_parameters(config.args);
         return options;
     }
 }
@@ -24,8 +24,8 @@ namespace
 TEST(BenchmarkOptionsTest, ParsesDimensionsExtentAndCauchyInEitherOrder)
 {
     for (const auto &options : {
-             parse_arguments({"--cauchy", "-d", "7", "-p", "3", "-e", "1001", "-n", "2"}),
-             parse_arguments({"-e", "1001", "-n", "2", "-p", "3", "-d", "7", "--cauchy"})})
+             parse_arguments({"--cauchy", "--data", "7", "--parity", "3", "--extent-size", "1001", "--threads", "2"}),
+             parse_arguments({"--extent-size", "1001", "--threads", "2", "--parity", "3", "--data", "7", "--cauchy"})})
     {
         EXPECT_EQ(options.data_count, 7u);
         EXPECT_EQ(options.parity_count, 3u);
@@ -35,35 +35,35 @@ TEST(BenchmarkOptionsTest, ParsesDimensionsExtentAndCauchyInEitherOrder)
     }
 }
 
-TEST(BenchmarkOptionsTest, PreservesDefaultShardSizeAndHandlesReplication)
+TEST(BenchmarkOptionsTest, PreservesDefaultExtentSizeAndHandlesReplication)
 {
     const auto defaults = parse_arguments({});
     EXPECT_EQ(defaults.data_count, BENCHMARK_DATA_SHARDS);
     EXPECT_EQ(defaults.parity_count, BENCHMARK_PARITY_SHARDS);
     EXPECT_EQ(defaults.extent_size, defaults.data_count * benchmark::shard_bytes);
-    EXPECT_EQ(parse_arguments({"-d", "5"}).extent_size, 5 * benchmark::shard_bytes);
-    const auto replica = parse_arguments({"-p", "2", "replica", "-e", "123"}, true);
+    EXPECT_EQ(parse_arguments({"--data", "5"}).extent_size, defaults.extent_size);
+    const auto replica = parse_arguments({"--parity", "2", "--code", "replica", "--extent-size", "123"}, true);
     EXPECT_EQ(replica.data_count, 1u);
     EXPECT_EQ(replica.parity_count, 2u);
     EXPECT_EQ(replica.extent_size, 123u);
     EXPECT_EQ(replica.code, "replica");
-    EXPECT_THROW(parse_arguments({"replica", "-d", "2"}, true), std::invalid_argument);
-    EXPECT_EQ(parse_arguments({"-d", "255", "-p", "1"}).data_count, 255u);
+    EXPECT_THROW(parse_arguments({"--code", "replica", "--data", "2"}, true), std::invalid_argument);
+    EXPECT_EQ(parse_arguments({"--data", "255", "--parity", "1"}).data_count, 255u);
 }
 
 TEST(BenchmarkOptionsTest, RejectsMissingMalformedAndOutOfRangeValues)
 {
-    for (const std::string flag : {"-n", "-d", "-p", "-e"})
+    for (const std::string flag : {"--threads", "--data", "--parity", "--extent-size"})
     {
         SCOPED_TRACE(flag);
         EXPECT_THROW(parse_arguments({flag}), std::invalid_argument);
         for (const std::string value : {"0", "-1", "abc", "1x", "1.5", "184467440737095516160", "--cauchy"})
             EXPECT_THROW(parse_arguments({flag, value}), std::invalid_argument);
     }
-    EXPECT_THROW(parse_arguments({"-n", "65536"}), std::invalid_argument);
-    EXPECT_THROW(parse_arguments({"-d", "256"}), std::invalid_argument);
-    EXPECT_THROW(parse_arguments({"-p", "256"}), std::invalid_argument);
-    EXPECT_THROW(parse_arguments({"-d", "255", "-p", "2"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--threads", "65536"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--data", "256"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--parity", "256"}), std::invalid_argument);
+    EXPECT_THROW(parse_arguments({"--data", "255", "--parity", "2"}), std::invalid_argument);
     EXPECT_THROW(parse_arguments({"--unknown"}), std::invalid_argument);
 }
 
@@ -196,7 +196,7 @@ TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
 
 TEST(BenchmarkOptionsTest, ParsesNetworkAndIndependentSeeds)
 {
-    const auto options = parse_arguments({"cauchy", "--machine-speed", "2.5", "--rack-speed", "0.75",
+    const auto options = parse_arguments({"--code", "cauchy", "--machine-speed", "2.5", "--rack-speed", "0.75",
         "--background-min", "0.1", "--background-max", "0.6", "--nodes-per-rack", "3",
         "--repetitions", "7", "--node-failure", "0", "--rack-failure", "0.2",
         "--availability-seed", "1", "--background-seed", "2", "--selection-seed", "3",
@@ -291,7 +291,8 @@ TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
 {
     const auto defaults = parse_arguments({}, true);
     EXPECT_EQ(defaults.disk.name, "off");
-    EXPECT_EQ(defaults.disk_seed, BENCHMARK_DISK_SEED);
+    EXPECT_EQ(defaults.disk_seed, BENCHMARK_SEED + 5u);
+    EXPECT_EQ(parse_arguments({"--seed", "100"}, true).disk_seed, 105u);
     for (const auto &[name, mean] : std::initializer_list<std::pair<const char *, long double>>{
              {"off", 0}, {"slow", 0.270L}, {"med", 0.560L}, {"fast", 14.0L}})
     {

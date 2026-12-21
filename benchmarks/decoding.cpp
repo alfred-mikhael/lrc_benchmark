@@ -1,8 +1,7 @@
-#include "utils.h"
+#include "experiment.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include <memory>
-#include <omp.h>
 
 namespace
 {
@@ -76,7 +75,7 @@ namespace
         verify_output(output, expected);
     }
 
-    void run_benchmark(const Options &options)
+    void run_benchmark(const ExampleOptions &options)
     {
         const auto implementation = make_code(options);
         const auto &code = *implementation;
@@ -102,21 +101,13 @@ namespace
 
 int main(int argc, char **argv)
 {
-    try
+    return benchmark::run(argc, argv, [](Options &config)
     {
-        const auto options = benchmark::parse_options(argc, argv, false);
-        omp_set_dynamic(0);
-        omp_set_num_threads(options.thread_count);
+        const auto options = example_options(config, false);
+        if (!finish_parameters(config.args)) return;
         std::cout << "Threads: " << options.thread_count << '\n';
         if (options.code == "cauchy")
             std::cout << "Cauchy layout: w=8, strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
         run_benchmark(options);
-        return EXIT_SUCCESS;
-    }
-    catch (const std::exception &error)
-    {
-        std::cerr << "Benchmark failed: " << error.what() << '\n';
-        std::cerr << "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]\n";
-        return EXIT_FAILURE;
-    }
+    });
 }

@@ -1,17 +1,16 @@
-#include "utils.h"
+#include "experiment.h"
 #include "src/repair/strategies/direct_strategy.h"
 #include "src/repair/strategies/hedged_read_strategy.h"
 #include "src/repair/strategies/local_strategy.h"
 #include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/delivery_scheduler.h"
 #include "src/repair_session.h"
-#include <omp.h>
 
 namespace
 {
     using namespace benchmark;
 
-    std::unique_ptr<RepairStrategy> make_strategy(const ErasureCode &code, const Options &options)
+    std::unique_ptr<RepairStrategy> make_strategy(const ErasureCode &code, const ExampleOptions &options)
     {
         if (options.strategy == "direct")
             return std::make_unique<DirectStrategy>(code);
@@ -64,7 +63,7 @@ namespace
         verify_output({result.get(), storage.shard_size()}, {storage.shard(target).get(), storage.shard_size()});
     }
 
-    void run_benchmark(const ErasureCode &code, const RepairStrategy &strategy, const Options &options)
+    void run_benchmark(const ErasureCode &code, const RepairStrategy &strategy, const ExampleOptions &options)
     {
         std::mt19937_64 generator(options.data_seed);
         EncodedExtent storage(code, options.extent_size, [&](auto bytes) {
@@ -105,20 +104,13 @@ namespace
 
 int main(int argc, char **argv)
 {
-    try
+    return benchmark::run(argc, argv, [](Options &config)
     {
-        const auto options = benchmark::parse_options(argc, argv, true);
-        omp_set_dynamic(0);
-        omp_set_num_threads(options.thread_count);
+        const auto options = example_options(config, true);
+        if (!finish_parameters(config.args)) return;
         const auto code = benchmark::make_code(options);
         std::cout << "Threads: " << options.thread_count << '\n';
         const auto strategy = make_strategy(*code, options);
         run_benchmark(*code, *strategy, options);
-        return EXIT_SUCCESS;
-    }
-    catch (const std::exception &error)
-    {
-        std::cerr << "Benchmark failed: " << error.what() << '\n';
-        return EXIT_FAILURE;
-    }
+    });
 }

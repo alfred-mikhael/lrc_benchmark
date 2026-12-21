@@ -1,13 +1,7 @@
 #pragma once
 
-#ifndef BENCHMARK_REPETITIONS
-#define BENCHMARK_REPETITIONS 5000
-#endif
 #ifndef BENCHMARK_DATA_SHARDS
 #define BENCHMARK_DATA_SHARDS 12
-#endif
-#ifndef BENCHMARK_PARITY_SHARDS
-#define BENCHMARK_PARITY_SHARDS 4
 #endif
 #ifndef BENCHMARK_SHARD_BYTES
 #define BENCHMARK_SHARD_BYTES (1024 * 1024)
@@ -15,56 +9,14 @@
 #ifndef BENCHMARK_SEED
 #define BENCHMARK_SEED 42
 #endif
-#ifndef BENCHMARK_NODES_PER_RACK
-#define BENCHMARK_NODES_PER_RACK 4
-#endif
-#ifndef BENCHMARK_RACK_FAILURE_PROBABILITY
-#define BENCHMARK_RACK_FAILURE_PROBABILITY 0.0
-#endif
-#ifndef BENCHMARK_MACHINE_SPEED
-#define BENCHMARK_MACHINE_SPEED 1.0
-#endif
-#ifndef BENCHMARK_RACK_SPEED
-#define BENCHMARK_RACK_SPEED 2.0
-#endif
-#ifndef BENCHMARK_BACKGROUND_MIN
-#define BENCHMARK_BACKGROUND_MIN 0.0
-#endif
-#ifndef BENCHMARK_BACKGROUND_MAX
-#define BENCHMARK_BACKGROUND_MAX 0.5
-#endif
-#ifndef BENCHMARK_AVAILABILITY_SEED
-#define BENCHMARK_AVAILABILITY_SEED BENCHMARK_SEED
-#endif
-#ifndef BENCHMARK_BACKGROUND_SEED
-#define BENCHMARK_BACKGROUND_SEED (BENCHMARK_SEED + 1ULL)
-#endif
-#ifndef BENCHMARK_SELECTION_SEED
-#define BENCHMARK_SELECTION_SEED (BENCHMARK_SEED + 2ULL)
-#endif
-#ifndef BENCHMARK_TARGET_SEED
-#define BENCHMARK_TARGET_SEED (BENCHMARK_SEED + 3ULL)
-#endif
-#ifndef BENCHMARK_DATA_SEED
-#define BENCHMARK_DATA_SEED (BENCHMARK_SEED + 4ULL)
-#endif
-#ifndef BENCHMARK_DISK_SEED
-#define BENCHMARK_DISK_SEED (BENCHMARK_SEED + 5ULL)
-#endif
 #ifndef BENCHMARK_CAUCHY_STRIPS
 #define BENCHMARK_CAUCHY_STRIPS 8
 #endif
 
 #include "src/codes/erasure_code.h"
-#include "src/codes/lrc/replica_code.h"
-#include "src/codes/reed_solomon/reed_solomon.h"
-#include "src/codes/reed_solomon/cauchy_rs.h"
-#include "src/codes/lrc/azure_lrc.h"
 #include "src/shard_placement.h"
 #include "src/availability.h"
 #include "src/cluster.h"
-#include "src/network_conditions/fluid_network_model.h"
-#include "src/network_conditions/background_load.h"
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -74,6 +26,11 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <type_traits>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -86,8 +43,7 @@ namespace benchmark
 {
     using Clock = std::chrono::steady_clock;
     inline constexpr size_t shard_bytes = BENCHMARK_SHARD_BYTES;
-    static_assert(BENCHMARK_REPETITIONS > 0 && shard_bytes > 0);
-    static_assert(BENCHMARK_NODES_PER_RACK > 0);
+    static_assert(shard_bytes > 0);
     static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
 
     struct DiskPreset
@@ -117,45 +73,6 @@ namespace benchmark
         throw std::invalid_argument("--disk-read expects off, slow, med or fast");
     }
 
-    struct Options
-    {
-        uint16_t thread_count = 1;
-        size_t data_count = BENCHMARK_DATA_SHARDS;
-        size_t parity_count = BENCHMARK_PARITY_SHARDS;
-        size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
-        std::string_view code = "rs";
-        std::string_view strategy;
-        std::optional<size_t> extra_reads;
-        size_t repetitions = BENCHMARK_REPETITIONS;
-        size_t nodes_per_rack = BENCHMARK_NODES_PER_RACK;
-        double machine_speed = BENCHMARK_MACHINE_SPEED;
-        double rack_speed = BENCHMARK_RACK_SPEED;
-        double background_min = BENCHMARK_BACKGROUND_MIN;
-        double background_max = BENCHMARK_BACKGROUND_MAX;
-        double rack_failure = BENCHMARK_RACK_FAILURE_PROBABILITY;
-#ifdef BENCHMARK_FAILURE_PROBABILITY
-        double node_failure = BENCHMARK_FAILURE_PROBABILITY;
-#else
-        double node_failure = -1; // Resolved from the final shard count during parsing.
-#endif
-        uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED;
-        uint64_t background_seed = BENCHMARK_BACKGROUND_SEED;
-        uint64_t selection_seed = BENCHMARK_SELECTION_SEED;
-        uint64_t target_seed = BENCHMARK_TARGET_SEED;
-        uint64_t data_seed = BENCHMARK_DATA_SEED;
-        uint64_t disk_seed = BENCHMARK_DISK_SEED;
-        DiskPreset disk = disk_profiles[0];
-    };
-
-    inline size_t parse_positive_integer(std::string_view value)
-    {
-        size_t result = 0;
-        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-        if (error != std::errc{} || end != value.data() + value.size() || result == 0)
-            throw std::invalid_argument("Option values must be positive integers representable as size_t");
-        return result;
-    }
-
     template <typename T>
     inline T parse_number(std::string_view value)
     {
@@ -166,143 +83,149 @@ namespace benchmark
         return result;
     }
 
-    inline void parse_simulation_option(Options &options, std::string_view flag, std::string_view value)
+    struct Arguments
     {
-        for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, double *>>{
-                 {"--machine-speed", &options.machine_speed}, {"--rack-speed", &options.rack_speed}, {"--background-min", &options.background_min}, {"--background-max", &options.background_max}, {"--node-failure", &options.node_failure}, {"--rack-failure", &options.rack_failure}})
-            if (flag == name)
-            {
-                *field = parse_number<double>(value);
-                if (flag == "--node-failure" && (*field < 0 || *field > 1))
-                    throw std::invalid_argument("Node failure probability must be in [0, 1]");
-                return;
-            }
-        for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, uint64_t *>>{
-                 {"--availability-seed", &options.availability_seed}, {"--background-seed", &options.background_seed}, {"--selection-seed", &options.selection_seed}, {"--target-seed", &options.target_seed}, {"--data-seed", &options.data_seed}, {"--disk-seed", &options.disk_seed}})
-            if (flag == name)
-            {
-                *field = parse_number<uint64_t>(value);
-                return;
-            }
-        if (flag == "--disk-read")
-            options.disk = parse_disk_profile(value);
-        else if (flag == "--repetitions")
-            options.repetitions = parse_positive_integer(value);
-        else if (flag == "--nodes-per-rack")
-            options.nodes_per_rack = parse_positive_integer(value);
-        else
-            throw std::invalid_argument("Unknown benchmark option");
+        std::map<std::string, std::optional<std::string>> remaining;
+        std::set<std::string> declared;
+        std::ostringstream usage;
+        bool closed = false;
+        bool help = false;
+    };
+
+    inline void validate_argument_name(const std::string &name)
+    {
+        if (name.empty() || name.front() == '-' ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+                != std::string::npos)
+            throw std::invalid_argument("Invalid parameter name '--" + name + "'");
     }
 
-    inline void validate_simulation_options(Options &options)
+    inline void collect_arguments(Arguments &args, int argc, const char *const *argv)
     {
-        for (double speed : {options.machine_speed, options.rack_speed})
-            if (!std::isfinite(speed) || speed <= 0)
-                throw std::invalid_argument("Link speeds must be finite and positive (kb/us)");
-        BackgroundLoad check(options.background_min, options.background_max, options.background_seed);
-        if (options.node_failure == -1)
-            options.node_failure = 2.0 / (options.data_count + options.parity_count);
-        for (double probability : {options.node_failure, options.rack_failure})
-            if (!std::isfinite(probability) || probability < 0 || probability > 1)
-                throw std::invalid_argument("Failure probabilities must be in [0, 1]");
-        if (options.node_failure == 0 && options.rack_failure == 0)
-            throw std::invalid_argument("At least one failure probability must be positive");
-    }
-
-    inline Options parse_options(int argc, char **argv, bool allow_code_selection)
-    {
-        const char *usage = allow_code_selection
-                                ? "Usage: main [-n threads] [-d data] [-p parity] [-e extent_bytes] [rs|cauchy|replica|azure] [--strategy direct|hedged|local|rack-aggregation] [--extra-reads N] [--disk-read off|slow|med|fast] [--disk-seed N] [simulation options; see readme.md]"
-                                : "Usage: reed_solomon [-n threads] [-d data] [-p parity] [-e extent_bytes] [--cauchy]";
-        Options options;
-        bool code_selected = false;
-        bool data_selected = false, extent_selected = false;
         for (int i = 1; i < argc; ++i)
         {
-            const std::string_view argument = argv[i];
-            if (argument == "-n" || argument == "-d" || argument == "-p" || argument == "-e")
-            {
-                if (++i == argc)
-                    throw std::invalid_argument(usage);
-                const size_t value = parse_positive_integer(argv[i]);
-                if (argument == "-n")
-                {
-                    if (value > std::numeric_limits<uint16_t>::max())
-                        throw std::invalid_argument("Thread count must be an integer from 1 to 65535");
-                    options.thread_count = static_cast<uint16_t>(value);
-                }
-                else if (argument == "-d")
-                {
-                    options.data_count = value;
-                    data_selected = true;
-                }
-                else if (argument == "-p")
-                    options.parity_count = value;
-                else
-                {
-                    options.extent_size = value;
-                    extent_selected = true;
-                }
-            }
-            else if (!allow_code_selection && argument == "--cauchy")
-                options.code = "cauchy";
-            else if (allow_code_selection && !code_selected && (argument == "rs" || argument == "cauchy" || argument == "replica" || argument == "azure"))
-            {
-                options.code = argument;
-                code_selected = true;
-            }
-            else if (allow_code_selection && argument == "--strategy" && i + 1 < argc)
-                options.strategy = argv[++i];
-            else if (allow_code_selection && argument == "--extra-reads" && i + 1 < argc)
-                options.extra_reads = parse_number<size_t>(argv[++i]);
-            else if (!allow_code_selection && (argument == "--disk-read" || argument == "--disk-seed"))
-                throw std::invalid_argument("Disk options require the end-to-end benchmark");
-            else if (argument.starts_with("--") && i + 1 < argc)
-                parse_simulation_option(options, argument, argv[++i]);
-            else
-                throw std::invalid_argument(usage);
+            std::string flag = argv[i];
+            if (!flag.starts_with("--"))
+                throw std::invalid_argument("Expected --name, got '" + flag + "'");
+            auto name = flag.substr(2);
+            validate_argument_name(name);
+            auto [entry, inserted] = args.remaining.try_emplace(name);
+            if (!inserted)
+                throw std::invalid_argument("Duplicate argument " + flag);
+            if (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--"))
+                entry->second = argv[++i];
         }
-        if (allow_code_selection && options.strategy.empty())
-        {
-            if (options.code == "replica")
-                options.strategy = "direct";
-            else if (options.code == "azure")
-                options.strategy = "local";
-            else
-                options.strategy = "rack-aggregation";
-        }
-        if (options.extra_reads && options.strategy != "hedged")
-            throw std::invalid_argument("--extra-reads requires --strategy hedged");
-        if (options.code == "replica")
-        {
-            if (data_selected && options.data_count != 1)
-                throw std::invalid_argument("Replication requires exactly one data shard");
-            options.data_count = 1;
-        }
-        if (options.data_count == 0 || options.data_count > 255 ||
-            options.parity_count == 0 || options.parity_count > 255 ||
-            options.data_count + options.parity_count > 256)
-            throw std::invalid_argument("Shard counts must be in 1..255 with data + parity <= 256");
-        if (!extent_selected)
-        {
-            if (shard_bytes > std::numeric_limits<size_t>::max() / options.data_count)
-                throw std::invalid_argument("Default extent size overflows size_t");
-            options.extent_size = options.data_count * shard_bytes;
-        }
-        validate_simulation_options(options);
-        return options;
     }
 
-    inline std::unique_ptr<ErasureCode> make_code(const Options &options)
+    template <typename T>
+    inline T convert_argument(const std::optional<std::string> &value)
     {
-        if (options.code == "replica")
-            return std::make_unique<ReplicaCode>(options.thread_count, options.parity_count + 1);
-        if (options.code == "cauchy")
-            return std::make_unique<CauchyReedSolomonCode>(options.data_count, options.parity_count,
-                                                           8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
-        if (options.code == "azure")
-            return std::make_unique<AzureLRC>(options.thread_count);
-        return std::make_unique<ReedSolomonCode>(options.data_count, options.parity_count, options.thread_count);
+        if constexpr (std::is_same_v<T, bool>)
+        {
+            if (!value || *value == "true" || *value == "1") return true;
+            if (*value == "false" || *value == "0") return false;
+            throw std::invalid_argument("Expected true, false, 1 or 0");
+        }
+        else
+        {
+            if (!value) throw std::invalid_argument("Missing value");
+            if constexpr (std::is_same_v<T, std::string>)
+                return *value;
+            else
+            {
+                T number = parse_number<T>(*value);
+                if constexpr (std::is_floating_point_v<T>)
+                    if (!std::isfinite(number)) throw std::invalid_argument("Expected a finite number");
+                return number;
+            }
+        }
+    }
+
+    template <typename T>
+    inline void describe_argument(Arguments &args, const std::string &name, const std::optional<T> &fallback, std::string_view description)
+    {
+        args.usage << "  --" << name << "  " << description;
+        if (!fallback) args.usage << " [required]";
+        else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>)
+            args.usage << " [default: " << +*fallback << "]";
+        else args.usage << " [default: " << std::boolalpha << *fallback << "]";
+        args.usage << '\n';
+    }
+
+    template <typename T>
+    inline T read_argument(Arguments &args, const std::string &name, std::optional<T> fallback, std::string_view description)
+    {
+        if (args.closed) throw std::logic_error("Declare parameters before the first measurement");
+        validate_argument_name(name);
+        if (!args.declared.insert(name).second)
+            throw std::invalid_argument("Reserved or repeated parameter --" + name);
+        if (args.help) describe_argument(args, name, fallback, description);
+        auto argument = args.remaining.extract(name);
+        if (argument.empty())
+        {
+            if (fallback) return *fallback;
+            if (args.help) return T{};
+            throw std::invalid_argument("Missing required parameter --" + name);
+        }
+        try
+        {
+            return convert_argument<T>(argument.mapped());
+        }
+        catch (const std::invalid_argument &error)
+        {
+            throw std::invalid_argument("--" + name + ": " + error.what());
+        }
+    }
+
+    // Declare each option once before measuring. Omit the default to require
+    // a value, e.g. get<int>(args, "count"). Pass std::nullopt to add a
+    // description to a required option. A bare boolean flag means true.
+    // During --help, missing required values are value-initialized so
+    // declarations can run. Delay setup that depends on them until after
+    // checking finish_parameters(args).
+    template <typename T>
+    inline T get(Arguments &args, std::string name, T fallback, std::string_view description = {})
+    {
+        return read_argument<T>(args, name, fallback, description);
+    }
+
+    template <typename T>
+    inline T get(Arguments &args, std::string name, std::nullopt_t = std::nullopt, std::string_view description = {})
+    {
+        return read_argument<T>(args, name, std::nullopt, description);
+    }
+
+    inline std::string get(Arguments &args, std::string name, const char *fallback, std::string_view description = {})
+    {
+        return read_argument<std::string>(args, name, fallback, description);
+    }
+
+    // Call before any trial setup. Repeated measurements reuse this check.
+    // Help mode collects declarations but must never run a measurement.
+    inline bool finish_parameters(Arguments &args)
+    {
+        if (!args.remaining.empty())
+            throw std::invalid_argument("Unknown argument --" + args.remaining.begin()->first);
+        args.closed = true;
+        return !args.help;
+    }
+
+    inline Arguments parse_arguments(int argc, const char *const *argv)
+    {
+        Arguments args;
+        collect_arguments(args, argc, argv);
+        args.help = args.remaining.contains("help");
+        args.usage << "Usage: " << (argc ? argv[0] : "experiment") << " [options]\nFramework options:\n";
+        args.help = get(args, "help", false, "Show this help");
+        return args;
+    }
+
+    template <typename T>
+    inline T get_positive(Arguments &args, const std::string &name, T fallback, std::string_view description = {})
+    {
+        T value = get(args, name, fallback, description);
+        if (value <= 0) throw std::invalid_argument("--" + name + " must be positive");
+        return value;
     }
 
     inline size_t padded_shard_bytes(size_t extent_size, layout_info const &layout)
@@ -396,15 +319,6 @@ namespace benchmark
         return cluster;
     }
 
-    inline FluidNetworkModel make_network(const ClusterTopology &topology, const Options &options)
-    {
-        return FluidNetworkModel(topology, {options.rack_speed, options.rack_speed},
-                                 {options.machine_speed, options.machine_speed});
-    }
-
-    // Returned models borrow the layout, so it must survive the factory call.
-    FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
-
     // Return the exact snapshot used to choose the unavailable data shard.
     inline std::pair<ShardId, Availability> choose_offline_target(
         const Cluster &cluster, size_t data_count, FailureProbability failures,
@@ -440,46 +354,10 @@ namespace benchmark
         std::vector<double> failure;
         size_t time_steps = 0;
 
-        explicit Measurements(size_t repetitions = BENCHMARK_REPETITIONS)
+        explicit Measurements(size_t repetitions)
         {
             success.reserve(repetitions);
             failure.reserve(repetitions);
         }
     };
-
-    inline void print_summary(std::string_view label, const ErasureCode &code, const Measurements &measurements,
-                              const Options &options)
-    {
-        const auto layout = code.get_layout_info();
-        std::cout << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10)
-                  << label << ": " << layout.num_data_shards << " data + " << layout.num_parity_shards
-                  << " parity, " << padded_shard_bytes(options.extent_size, layout) << " bytes/shard, one machine/shard\n"
-                  << "Extent size=" << options.extent_size << " bytes (before padding and parity)\n"
-                  << "Repetitions=" << options.repetitions << ", nodes/rack=" << options.nodes_per_rack
-                  << ", node failure probability=" << options.node_failure << ", rack failure probability=" << options.rack_failure
-                  << ", availability steps=" << measurements.time_steps << '\n'
-                  << "Seeds: data=" << options.data_seed << ", availability=" << options.availability_seed
-                  << ", target=" << options.target_seed << ", selection=" << options.selection_seed
-                  << ", background=" << options.background_seed << '\n'
-                  << "Population variance; linearly interpolated percentiles.\n";
-        std::cout << std::fixed << std::setprecision(6);
-        print_statistics("Success", measurements.success);
-        print_statistics("Failure", measurements.failure);
-    }
-
-    inline void print_disk_configuration(const Options &options, std::ostream &out = std::cout)
-    {
-        out << std::defaultfloat << std::setprecision(8)
-            << "Disk read: " << options.disk.name << ", mean=" << options.disk.mean
-            << " kB/us, variance=" << options.disk.variance() << " (kB/us)^2, seed=" << options.disk_seed << '\n';
-    }
-
-    inline void print_network_configuration(const Options &options, std::ostream &out = std::cout)
-    {
-        out << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10)
-            << "Network: machine=" << options.machine_speed << " kb/us, rack=" << options.rack_speed
-            << " kb/us in each direction; background blocked fraction=uniform["
-            << options.background_min << ", " << options.background_max << "]\n"
-            << "Background load stays fixed during each trial. Local transfers are immediate.\n";
-    }
 }
