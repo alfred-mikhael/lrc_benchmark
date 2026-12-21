@@ -1,5 +1,4 @@
 #include "delivery_scheduler.h"
-#include "storage_conditions.h"
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -11,20 +10,22 @@ DeliveryScheduler::DeliveryScheduler(std::optional<sim_time::Duration> computati
         throw std::invalid_argument("Computation duration must be nonnegative");
 }
 
-void DeliveryScheduler::start(FluidNetworkModel network, const StorageConditions &storage)
+void DeliveryScheduler::start(FluidNetworkModel network)
 {
     if (!operations_.empty())
         throw std::logic_error("Previous session still has pending work");
     simulation_.reset(std::move(network));
     ready_.clear();
     outcomes_.clear();
-    storage_ = &storage;
+    started_ = true;
 }
 
 OperationId DeliveryScheduler::request(detail::ResolvedRequest request)
 {
-    if (!storage_)
+    if (!started_)
         throw std::logic_error("Start a session before submitting requests");
+    if (request.disk_delays.size() != request.sources.size())
+        throw std::invalid_argument("Expected one disk delay per source");
     if (next_operation_id_ == std::numeric_limits<size_t>::max())
         throw std::overflow_error("Operation IDs exhausted");
 
@@ -35,12 +36,9 @@ OperationId DeliveryScheduler::request(detail::ResolvedRequest request)
     // Resolve every deadline before publishing any part of the request.
     const auto accepted = now();
     std::vector<sim_time::TimePoint> deadlines;
-    deadlines.reserve(operation->request.sources.size());
-    for (auto source : operation->request.sources)
-    {
-        const auto delay = storage_->get_disk_read_delay(source, operation->request.shard_size);
+    deadlines.reserve(operation->request.disk_delays.size());
+    for (auto delay : operation->request.disk_delays)
         deadlines.push_back(sim_time::after_microseconds(accepted, delay.count()));
-    }
 
     operations_.emplace(id, operation);
     ++next_operation_id_;
@@ -72,7 +70,7 @@ void DeliveryScheduler::cancel(OperationId id)
 
 void DeliveryScheduler::cancel()
 {
-    storage_ = nullptr;
+    started_ = false;
     simulation_.cancel_pending();
     // Each cancellation records its outcome and removes the active operation.
     while (!operations_.empty())

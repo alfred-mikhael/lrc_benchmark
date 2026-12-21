@@ -27,7 +27,7 @@ RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId
       shard_size(data.shard_size()), output(std::make_shared<std::byte[]>(shard_size)),
       scheduler(scheduler), storage(storage), extent(extent), selection(selection), data(data)
 {
-    scheduler.start(std::move(network), storage);
+    scheduler.start(std::move(network));
 }
 
 RepairSession::~RepairSession()
@@ -92,6 +92,10 @@ std::optional<OperationId> RepairSession::submit(RequestParameters parameters) c
 
     if (request.parameters.mode() == RequestMode::aggregated)
         request.aggregation = select_machine(request.sources, selection);
+
+    request.disk_delays.reserve(request.sources.size());
+    for (auto source : request.sources)
+        request.disk_delays.push_back(storage.get_disk_read_delay(source, shard_size));
     return scheduler.request(std::move(request));
 }
 

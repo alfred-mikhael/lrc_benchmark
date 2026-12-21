@@ -8,8 +8,6 @@
 #include <optional>
 #include <vector>
 
-class StorageConditions;
-
 // One single-threaded session at a time. Only a blocking receive drives the
 // simulation. A session stays open for more requests after it runs out of work.
 class DeliveryScheduler
@@ -19,13 +17,12 @@ public:
     DeliveryScheduler(const DeliveryScheduler &) = delete;
     DeliveryScheduler &operator=(const DeliveryScheduler &) = delete;
 
-    // Use a fresh, idle network. Storage must outlive the session. Starting a
-    // new session clears previous responses and resets time, but preserves IDs.
-    void start(FluidNetworkModel network, const StorageConditions &storage);
-    void start(FluidNetworkModel, const StorageConditions &&) = delete;
+    // Start with a fresh idle network. Clear previous responses and reset
+    // the clock while preserving operation IDs.
+    void start(FluidNetworkModel network);
     sim_time::TimePoint now() const noexcept { return simulation_.now(); }
 
-    // Resolved repair inputs require one source each. Standalone computations
+    // Resolved repair inputs require one source and disk delay each. Standalone computations
     // use local buffers and produce only an operation outcome.
     OperationId request(detail::ResolvedRequest parameters);
     // Stop one operation without disturbing unrelated transfers.
@@ -51,7 +48,7 @@ private:
     std::optional<RepairReception> wait_for_reception(std::optional<sim_time::TimePoint> deadline);
     void complete(const Operation &operation, std::exception_ptr error);
     const std::optional<sim_time::Duration> computation_duration_;
-    const StorageConditions *storage_ = nullptr;
+    bool started_ = false;
     size_t next_operation_id_ = 0;
     std::map<OperationId, std::shared_ptr<Operation>> operations_;
     std::map<OperationId, OperationOutcome> outcomes_;

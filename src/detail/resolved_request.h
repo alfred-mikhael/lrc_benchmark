@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../repair_request.h"
+#include "../time.h"
 #include <memory>
 #include <optional>
 
@@ -12,6 +13,8 @@ struct ResolvedRequest
 {
     RequestParameters parameters;
     std::vector<MachineLocation> sources{};
+    // One duration per source in helper order, relative to acceptance.
+    std::vector<sim_time::Microseconds> disk_delays{};
     std::optional<MachineLocation> reconstruction{};
     std::optional<MachineLocation> aggregation{};
     std::vector<std::shared_ptr<const uint8_t[]>> inputs{};

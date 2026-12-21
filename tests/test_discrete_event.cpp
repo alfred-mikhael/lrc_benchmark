@@ -322,7 +322,7 @@ TEST(DeliveryOperationTest, LocalFailureIsTimedAndIdWaitPreservesRepairResponses
     EXPECT_EQ(scheduler.now(), TimePoint{} + 10us);
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_try().value()).id, repair);
     EXPECT_FALSE(scheduler.network_wait());
-    scheduler.start(network(), extent.storage);
+    scheduler.start(network());
     EXPECT_THROW(scheduler.network_wait(id), std::out_of_range);
 }
 

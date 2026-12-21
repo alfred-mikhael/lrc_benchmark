@@ -1,7 +1,6 @@
 #include "operation.h"
 #include <algorithm>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -44,9 +43,6 @@ void Operation::validate_request() const
         throw std::invalid_argument("Only aggregated requests require an aggregation machine");
     if (aggregation && (sources.empty() || aggregation->rack_id != sources.front().rack_id))
         throw std::invalid_argument("Aggregation requires a rack-local helper");
-    std::set<ShardId> distinct(helpers.begin(), helpers.end());
-    if (distinct.size() != helpers.size())
-        throw std::invalid_argument("Helpers must have distinct shard IDs");
     for (auto source : sources)
         if (source.rack_id != sources.front().rack_id)
             throw std::invalid_argument("Helper source is outside the request rack");

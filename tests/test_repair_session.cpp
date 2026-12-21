@@ -119,7 +119,7 @@ TEST_F(RepairSessionTest, HealthyReadsUseLocalTransfersWithoutSelection)
             expect_contents({RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
         }
     EXPECT_TRUE(selection.calls.empty());
-    scheduler.start(network(), conditions);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
 }
 
@@ -163,7 +163,7 @@ TEST_F(RepairSessionTest, RejectsIneligiblePolicyResult)
     conditions.change_machine_status({{7}, {0}}, false);
     selection.choose = [](auto) { return MachineLocation{{7}, {0}}; };
     EXPECT_THROW(read(network()), std::invalid_argument);
-    scheduler.start(network(), conditions);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
 }
 
@@ -265,6 +265,27 @@ TEST_F(RepairSessionTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOr
     expect_contents(read(network()));
 }
 
+TEST_F(RepairSessionTest, OnlyAcceptedHelpersConsumeDiskSamplesInRequestOrder)
+{
+    // The slow local read determines completion. Its duration must come
+    // from the second sample, even though its shard ID sorts first.
+    cluster.set_disk({7, 1}, {0.00001L, 1e-11L});
+    cluster.set_disk({7, 2}, {3, 0.4});
+    conditions.change_machine_status({7, 0}, false);
+    const auto reference = conditions;
+    RepairSession session(data, {0}, {1}, conditions, scheduler, network(), selection);
+    EXPECT_FALSE(session.submit(RequestParameters::direct_batch({{1}, {0}})));
+    EXPECT_THROW(session.submit(RequestParameters::direct_batch({{1}, {1}})), std::invalid_argument);
+    EXPECT_THROW(session.submit(RequestParameters::direct_batch({{1}, {3}})), std::invalid_argument);
+    const auto id = session.submit(RequestParameters::direct_batch({{2}, {1}}));
+    ASSERT_TRUE(id);
+    reference.get_disk_read_delay({7, 2}, data.shard_size());
+    const auto local = reference.get_disk_read_delay({7, 1}, data.shard_size());
+    EXPECT_EQ(session.network_wait(*id).completed_at, sim_time::after_microseconds({}, local.count()));
+    EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, data.shard_size()),
+              reference.get_disk_read_delay({7, 1}, data.shard_size()));
+}
+
 TEST_F(RepairSessionTest, DirectRequestCanDeliverUnmodifiedInput)
 {
     conditions.change_machine_status({{7}, {0}}, false);
@@ -328,7 +349,7 @@ TEST_F(RepairSessionTest, FailedDecodeCancelsPendingRead)
     EXPECT_THROW(read(network()), std::runtime_error);
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
     EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).phase, Operation::Phase::cancelled);
-    scheduler.start(network(), conditions);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
 }
 
@@ -383,14 +404,14 @@ TEST_F(RepairSessionTest, SubmissionExceptionFinalizesEarlierWork)
     };
     EXPECT_THROW(read(network()), std::invalid_argument);
     EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).phase, Operation::Phase::cancelled);
-    scheduler.start(network(), conditions);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
 }
 
 TEST_F(RepairSessionTest, RejectedStartDoesNotCancelExistingSchedulerSession)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    scheduler.start(network(), conditions);
+    scheduler.start(network());
     const auto id = scheduler.request(detail::ResolvedRequest::computation([](auto, auto) { return true; }));
     EXPECT_THROW(read(network()), std::logic_error);
     EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::succeeded);

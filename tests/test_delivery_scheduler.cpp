@@ -1,5 +1,4 @@
 #include "placed_extent.h"
-#include "src/storage_conditions.h"
 #include <type_traits>
 #include <algorithm>
 #include <stdexcept>
@@ -24,13 +23,40 @@ class SchedulerDeliveryTest : public ::testing::Test
 {
 protected:
     Cluster cluster{layout};
-    StorageConditions storage{cluster};
     DeliveryScheduler scheduler{5us};
 };
 
+TEST_F(SchedulerDeliveryTest, InvalidDiskDeadlinesPublishNoWorkOrIds)
+{
+    scheduler.start(network());
+    auto computation = detail::ResolvedRequest::computation([](auto, auto) { return true; });
+    computation.disk_delays = {0us};
+    EXPECT_THROW(scheduler.request(computation), std::invalid_argument);
+
+    detail::ResolvedRequest read{
+        .parameters = RequestParameters::direct_batch({{0}, {1}}),
+        .sources = {a, a},
+        .disk_delays = {0us},
+        .reconstruction = a,
+        .inputs = {std::make_shared<uint8_t[]>(1), std::make_shared<uint8_t[]>(1)},
+        .shard_size = 1
+    };
+    EXPECT_THROW(scheduler.request(read), std::invalid_argument);
+    read.disk_delays = {1us, sim_time::Microseconds::max()};
+    EXPECT_THROW(scheduler.request(read), std::overflow_error);
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
+
+    read.disk_delays = {0us, 0us};
+    const auto id = scheduler.request(read);
+    EXPECT_EQ(id, OperationId{0});
+    EXPECT_FALSE(scheduler.network_try());
+    EXPECT_EQ(scheduler.network_wait(id).completed_at, sim_time::TimePoint{});
+}
+
 TEST_F(SchedulerDeliveryTest, IdleWaitAdvancesWithoutRewinding)
 {
-    scheduler.start(network(), storage);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint::min()));
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
     EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint{} + 7us));
@@ -58,15 +84,15 @@ TEST_F(SchedulerDeliveryTest, EmptySessionsAndLifecycleValidation)
     auto request = detail::ResolvedRequest::computation([](auto, auto) { return true; });
     EXPECT_THROW(scheduler.request(request), std::logic_error);
 
-    scheduler.start(network(), storage);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
     const auto id = scheduler.request(request);
-    EXPECT_THROW(scheduler.start(network(), storage), std::logic_error);
+    EXPECT_THROW(scheduler.start(network()), std::logic_error);
     EXPECT_EQ(scheduler.network_wait(id).phase, Operation::Phase::succeeded);
     scheduler.cancel();
     EXPECT_THROW(scheduler.request(request), std::logic_error);
 
-    scheduler.start(network(), storage);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_try());
     EXPECT_THROW(scheduler.network_wait(id), std::out_of_range);
     EXPECT_GT(scheduler.request(request), id);
@@ -191,7 +217,7 @@ TEST_F(SchedulerDeliveryTest, DirectOutputPreparationRunsAfterInputArrival)
 
 TEST_F(SchedulerDeliveryTest, ResolvedRequestRetainsCallerBuffersWithoutCopyingBytes)
 {
-    scheduler.start(network(), storage);
+    scheduler.start(network());
     std::weak_ptr<const uint8_t[]> input;
     std::weak_ptr<const uint8_t[]> output;
     {
@@ -209,6 +235,7 @@ TEST_F(SchedulerDeliveryTest, ResolvedRequestRetainsCallerBuffersWithoutCopyingB
         scheduler.request(detail::ResolvedRequest{
             .parameters = std::move(read),
             .sources = {a},
+            .disk_delays = {0us},
             .reconstruction = c,
             .inputs = {source},
             .outputs = {destination},
@@ -275,7 +302,7 @@ TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSess
     ASSERT_TRUE(outcome.error);
     EXPECT_THROW(std::rethrow_exception(outcome.error), std::runtime_error);
     EXPECT_EQ(std::get<OperationOutcome>(scheduler.network_try().value()).id, id);
-    scheduler.start(network(), storage);
+    scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
 }
 
@@ -336,11 +363,9 @@ TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 TEST(DeliverySchedulerLifetimeTest, DestructionReleasesPendingComputationWithoutExecutingIt)
 {
     std::weak_ptr<int> observed;
-    Cluster cluster{layout};
-    StorageConditions storage{cluster};
     {
         DeliveryScheduler scheduler;
-        scheduler.start({}, storage);
+        scheduler.start({});
         auto captured = std::make_shared<int>(42);
         observed = captured;
         scheduler.request(detail::ResolvedRequest::computation([captured](auto, auto) {

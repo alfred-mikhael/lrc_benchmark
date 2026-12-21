@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -34,7 +35,12 @@ class RequestParameters
     RequestParameters(RequestMode mode, std::vector<ShardId> helpers, Computation callback,
                       size_t output_count)
         : mode_(mode), shard_ids_(std::move(helpers)), compute_(std::move(callback)),
-          output_count_(output_count) {}
+          output_count_(output_count)
+    {
+        const std::set<ShardId> distinct(shard_ids_.begin(), shard_ids_.end());
+        if (distinct.size() != shard_ids_.size())
+            throw std::invalid_argument("Helpers must have distinct shard IDs");
+    }
 
 public:
     RequestMode mode() const noexcept { return mode_; }
