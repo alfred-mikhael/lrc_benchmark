@@ -177,7 +177,7 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
     RepairScenario scenario(k + r, 1);
     const auto local = scenario.locate(0);
     for (size_t id = 2; id < k + r; ++id)
-        scenario.storage.move_shard({{0}, {id}}, local);
+        scenario.cluster.move_shard({{0}, {id}}, local);
     scenario.storage.change_machine_status(scenario.locate(1), false);
     auto context = scenario.start(*extent, 1);
     ASSERT_EQ(RackAggregationStrategy(*code).repair(context), decode_status::success);

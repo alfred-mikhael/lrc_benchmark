@@ -1,6 +1,6 @@
 #include "shard_placement.h"
 #include "logging.h"
-#include "storage_conditions.h"
+#include "cluster.h"
 #include <algorithm>
 #include <cstdio>
 #include <queue>
@@ -8,10 +8,10 @@
 
 namespace
 {
-    Placement machines_in_order(const StorageConditions &conditions)
+    Placement machines_in_order(const Cluster &cluster)
     {
         Placement machines;
-        for (const auto &[rack_id, rack] : conditions.topology().racks())
+        for (const auto &[rack_id, rack] : cluster.topology().racks())
             for (auto machine_id : rack)
                 machines.push_back({rack_id, machine_id});
         return machines;
@@ -35,13 +35,13 @@ namespace
     }
 }
 
-Placement SequentialPlacement::operator()(const StorageConditions &conditions, ExtentId,
+Placement SequentialPlacement::operator()(const Cluster &cluster, ExtentId,
                                            std::size_t shard_count) const
 {
-    return repeat_passes(machines_in_order(conditions), shard_count);
+    return repeat_passes(machines_in_order(cluster), shard_count);
 }
 
-Placement RoundRobinPlacement::operator()(const StorageConditions &conditions, ExtentId,
+Placement RoundRobinPlacement::operator()(const Cluster &cluster, ExtentId,
                                            std::size_t shard_count) const
 {
     struct RackCursor
@@ -50,7 +50,7 @@ Placement RoundRobinPlacement::operator()(const StorageConditions &conditions, E
         ClusterTopology::Machines::const_iterator next, end;
     };
     std::queue<RackCursor> active;
-    for (const auto &[id, rack] : conditions.topology().racks())
+    for (const auto &[id, rack] : cluster.topology().racks())
         if (!rack.empty())
             active.push({id, rack.begin(), rack.end()});
 
@@ -66,20 +66,20 @@ Placement RoundRobinPlacement::operator()(const StorageConditions &conditions, E
     return repeat_passes(std::move(machines), shard_count);
 }
 
-Placement RandomPlacement::operator()(const StorageConditions &conditions, ExtentId,
+Placement RandomPlacement::operator()(const Cluster &cluster, ExtentId,
                                        std::size_t shard_count) const
 {
     std::mt19937_64 generator(seed);
-    return repeat_passes(machines_in_order(conditions), shard_count, &generator);
+    return repeat_passes(machines_in_order(cluster), shard_count, &generator);
 }
 
-void place_extent(StorageConditions &conditions, ExtentId extent_id, const Placement &locations)
+void place_extent(Cluster &cluster, ExtentId extent_id, const Placement &locations)
 {
-    for (const auto &[address, location] : conditions.get_shard_locations())
+    for (const auto &[address, location] : cluster.get_shard_locations())
         if (address.extent_id == extent_id)
             throw std::invalid_argument("Extent already has shard locations");
 
-    const auto &racks = conditions.topology().racks();
+    const auto &racks = cluster.topology().racks();
     for (const auto &location : locations)
         if (!racks.at(location.rack_id).contains(location.machine_id))
             throw std::out_of_range("Unknown placement machine");
@@ -96,5 +96,5 @@ void place_extent(StorageConditions &conditions, ExtentId extent_id, const Place
     }
 
     for (std::size_t i = 0; i < locations.size(); ++i)
-        conditions.add_shard({extent_id, ShardId{i}}, locations[i]);
+        cluster.add_shard({extent_id, ShardId{i}}, locations[i]);
 }

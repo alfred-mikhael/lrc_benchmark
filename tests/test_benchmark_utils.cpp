@@ -113,17 +113,18 @@ TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
 
 TEST(BenchmarkTopologyTest, ModelsAndCopiesBorrowTheSameLayout)
 {
-    static_assert(!std::is_constructible_v<StorageConditions, ClusterTopology &&>);
+    static_assert(!std::is_constructible_v<StorageConditions, Cluster &&>);
     static_assert(!std::is_constructible_v<FluidNetworkModel, ClusterTopology &&>);
     const ClusterTopology layout{{7, 9}, {42, 9}};
-    StorageConditions storage(layout);
-    FluidNetworkModel network(layout);
+    const Cluster cluster(layout);
+    StorageConditions storage(cluster);
+    FluidNetworkModel network(cluster.topology());
     auto other_storage = storage;
     auto other_network = network;
-    EXPECT_EQ(&storage.topology(), &layout);
-    EXPECT_EQ(&network.topology(), &layout);
-    EXPECT_EQ(&other_storage.topology(), &layout);
-    EXPECT_EQ(&other_network.topology(), &layout);
+    EXPECT_EQ(&storage.topology(), &cluster.topology());
+    EXPECT_EQ(&network.topology(), &cluster.topology());
+    EXPECT_EQ(&other_storage.topology(), &cluster.topology());
+    EXPECT_EQ(&other_network.topology(), &cluster.topology());
     other_storage.change_machine_status({7, 9}, false);
     EXPECT_TRUE(storage.get_machine_status({7, 9}));
     other_network.initiate_transfer({7, 9}, {42, 9}, 1000);
@@ -133,7 +134,8 @@ TEST(BenchmarkTopologyTest, ModelsAndCopiesBorrowTheSameLayout)
 TEST(BenchmarkTopologyTest, PlacesShardsRoundRobinAcrossRacksIncludingPartialLastRack)
 {
     const auto layout = benchmark::make_topology(7, 3);
-    auto conditions = benchmark::make_conditions(layout);
+    auto cluster = benchmark::make_cluster(layout, 7);
+    StorageConditions conditions(cluster);
     const std::array<MachineLocation, 7> expected{{
         {0, 0}, {1, 0}, {2, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}}};
     for (size_t id = 0; id < 7; ++id)
@@ -152,13 +154,25 @@ TEST(BenchmarkTopologyTest, PlacesShardsRoundRobinAcrossRacksIncludingPartialLas
     EXPECT_FALSE(conditions.get_machine_status({0, 1}));
 }
 
+TEST(BenchmarkTopologyTest, PlacesExactlyTheRequestedShardCount)
+{
+    const auto topology = benchmark::make_topology(3, 2);
+    const auto sparse = benchmark::make_cluster(topology, 2);
+    EXPECT_EQ(sparse.get_shard_locations().size(), 2u);
+    EXPECT_THROW(sparse.locate({0, 2}), std::out_of_range);
+
+    const auto colocated = benchmark::make_cluster(topology, 4);
+    EXPECT_EQ(colocated.get_shard_locations().size(), 4u);
+    EXPECT_EQ(colocated.locate({0, 0}), colocated.locate({0, 3}));
+}
+
 TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
 {
     for (bool rack_failures : {false, true})
     {
         const auto layout = benchmark::make_topology(7, 2);
-        auto first = benchmark::make_conditions(layout);
-        auto second = benchmark::make_conditions(layout);
+        const auto cluster = benchmark::make_cluster(layout, 7);
+        StorageConditions first(cluster), second(cluster);
         std::mt19937_64 generator(123), reference(123);
         size_t steps = 0, reference_steps = 0;
         for (size_t trial = 0; trial < 20; ++trial)
@@ -248,7 +262,8 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
 {
     const auto options = parse_arguments({});
     const auto layout = benchmark::make_topology(4, 2);
-    auto storage = benchmark::make_conditions(layout, options.availability_seed);
+    const auto cluster = benchmark::make_cluster(layout, 4);
+    StorageConditions storage(cluster, options.availability_seed);
     auto reference = storage;
     BackgroundLoad background(0, 0.5, options.background_seed), expected(0, 0.5, options.background_seed);
     UniformMachineSelection selection(options.selection_seed);
@@ -265,7 +280,7 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
         EXPECT_EQ(network.next_event(), paired.next_event());
         storage.advance_availability(0.5, 0.1);
         reference.advance_availability(0.5, 0.1);
-        for (const auto &[address, location] : storage.get_shard_locations())
+        for (const auto &[address, location] : cluster.get_shard_locations())
             EXPECT_EQ(storage.get_machine_status(location), reference.get_machine_status(location));
     }
 }
@@ -282,12 +297,13 @@ TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
         EXPECT_EQ(options.disk.name, name);
         EXPECT_EQ(options.disk_seed, 0u);
         const auto layout = benchmark::make_topology(3, 2);
-        auto storage = benchmark::make_conditions(layout, options.availability_seed, options.disk, options.disk_seed);
-        for (const auto &[rack_id, rack] : storage.get_racks())
-            for (const auto &[id, machine] : rack.nodes)
+        const auto cluster = benchmark::make_cluster(layout, 3, options.disk);
+        for (const auto &[rack_id, rack] : cluster.topology().racks())
+            for (auto id : rack)
             {
-                EXPECT_EQ(machine.disk.mean, mean);
-                EXPECT_EQ(machine.disk.variance, options.disk.variance());
+                const auto disk = cluster.disk({rack_id, id});
+                EXPECT_EQ(disk.mean, mean);
+                EXPECT_EQ(disk.variance, options.disk.variance());
             }
     }
 }
@@ -315,9 +331,10 @@ TEST(BenchmarkOptionsTest, DiskSeedReplaysSamplesAndIsReported)
 {
     const auto options = parse_arguments({"--disk-read", "med", "--disk-seed", "987"}, true);
     const auto layout = benchmark::make_topology(1, 1);
-    auto first = benchmark::make_conditions(layout, 42, options.disk, options.disk_seed);
-    auto replay = benchmark::make_conditions(layout, 21, options.disk, options.disk_seed);
-    auto other = benchmark::make_conditions(layout, 42, options.disk, 988);
+    const auto cluster = benchmark::make_cluster(layout, 1, options.disk);
+    StorageConditions first(cluster, 42, options.disk_seed);
+    StorageConditions replay(cluster, 21, options.disk_seed);
+    StorageConditions other(cluster, 42, 988);
     const auto delay = first.get_disk_read_delay({{0}, {0}}, 1000);
     EXPECT_GT(delay.count(), 0);
     EXPECT_EQ(delay, replay.get_disk_read_delay({{0}, {0}}, 1000));

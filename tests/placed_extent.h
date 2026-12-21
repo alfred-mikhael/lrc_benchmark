@@ -10,18 +10,18 @@
 struct PlacedExtent
 {
     EncodedExtent data;
-    const StorageConditions &storage;
+    StorageConditions storage;
     UniformMachineSelection selection{42};
 
-    PlacedExtent(StorageConditions &storage, std::initializer_list<MachineLocation> locations,
+    PlacedExtent(Cluster &cluster, std::initializer_list<MachineLocation> locations,
                  size_t bytes = 1000, uint8_t value = 0)
         : data(ReplicaCode(1, locations.size()), bytes, [value](auto shard) {
               std::ranges::fill(shard, std::byte{value});
-          }), storage(storage)
+          }), storage(cluster)
     {
         size_t id = 0;
         for (auto location : locations)
-            storage.add_shard({{0}, {id++}}, location);
+            cluster.add_shard({{0}, {id++}}, location);
     }
 
     RepairSession start(DeliveryScheduler &scheduler, FluidNetworkModel network)

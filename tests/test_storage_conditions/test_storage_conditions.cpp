@@ -6,18 +6,13 @@
 #include "src/storage_conditions.h"
 
 static_assert(!std::is_abstract_v<StorageConditions>);
-static_assert(std::is_const_v<std::remove_reference_t<
-    decltype(std::declval<StorageConditions &>().get_racks())>>);
-static_assert(std::is_const_v<std::remove_reference_t<
-    decltype(std::declval<StorageConditions &>().get_shard_locations())>>);
-
 TEST(StorageConditionsTest, DiskSamplingReplaysAndUsesIndependentSeeds)
 {
     const ClusterTopology racks{{7, 1}};
-    const machine_info disk{true, {2, 1}};
-    StorageConditions first(racks, {}, 11, 17, disk), second(racks, {}, 11, 17, disk);
-    const StorageConditions different_availability(racks, {}, 99, 17, disk);
-    const StorageConditions different_disk(racks, {}, 11, 99, disk);
+    const Cluster cluster(racks, {2, 1});
+    StorageConditions first(cluster, 11, 17), second(cluster, 11, 17);
+    const StorageConditions different_availability(cluster, 99, 17);
+    const StorageConditions different_disk(cluster, 11, 99);
     const auto initial_delay = first.get_disk_read_delay({7, 1}, 1000).count();
     EXPECT_EQ(initial_delay, second.get_disk_read_delay({7, 1}, 1000).count());
     EXPECT_EQ(initial_delay, different_availability.get_disk_read_delay({7, 1}, 1000).count());
@@ -39,8 +34,9 @@ TEST(StorageConditionsTest, DiskSamplingReplaysAndUsesIndependentSeeds)
 TEST(StorageConditionsTest, DiskSamplingValidatesLocationsAndSkipsEmptyReads)
 {
     const ClusterTopology layout{{7, 1}, {7, 2}};
-    StorageConditions conditions(layout);
-    conditions.set_machine_info({7, 1}, {true, {2, 1}});
+    Cluster cluster(layout);
+    StorageConditions conditions(cluster);
+    cluster.set_disk({7, 1}, {2, 1});
     const auto original = conditions;
     EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, 0).count(), 0);
     EXPECT_EQ(conditions.get_disk_read_delay({7, 2}, 1000).count(), 0);
@@ -50,48 +46,41 @@ TEST(StorageConditionsTest, DiskSamplingValidatesLocationsAndSkipsEmptyReads)
               original.get_disk_read_delay({7, 1}, 1000));
 }
 
-TEST(StorageConditionsTest, InvalidDiskProfilesDoNotChangeTopology)
+TEST(ClusterTest, InvalidDiskProfilesDoNotChangeConfiguration)
 {
-    const machine_info invalid{true, {0, 1}};
-    const ClusterTopology layout{{7, 1}};
-    EXPECT_THROW(StorageConditions(layout, {}, 42, 47, invalid), std::invalid_argument);
-    StorageConditions conditions(layout);
-    EXPECT_THROW(conditions.set_machine_info({7, 1}, invalid), std::invalid_argument);
-    EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, 3000).count(), 0);
-    conditions.set_machine_info({7, 1}, {true, {2, 0}});
-    EXPECT_DOUBLE_EQ(conditions.get_disk_read_delay({7, 1}, 3000).count(), 1.5);
+    const ClusterTopology layout{{7, 1}, {7, 2}};
+    const DiskProfile invalid{0, 1};
+    EXPECT_THROW(Cluster(layout, invalid), std::invalid_argument);
+    Cluster cluster(layout, {2, 1});
+    EXPECT_THROW(cluster.set_disk({7, 1}, invalid), std::invalid_argument);
+    EXPECT_THROW(cluster.set_disk({7, 3}, {3, 0}), std::out_of_range);
+    EXPECT_EQ(cluster.disk({7, 1}).mean, 2);
+    cluster.set_disk({7, 1}, {3, 0});
+    EXPECT_EQ(cluster.disk({7, 1}).mean, 3);
+    EXPECT_EQ(cluster.disk({7, 2}).variance, 1);
 }
 
-TEST(StorageConditionsTest, ReadOnlyViewsExposeTopologyAndPlacementChanges)
+TEST(ClusterTest, ReadOnlyViewsExposeTopologyAndPlacementChanges)
 {
-    const ClusterTopology layout{{42, 9}, {7, 9}, {42, 15}};
-    StorageConditions conditions(layout, {{{0, 1}, {42, 9}}, {{1, 1}, {7, 9}}});
-    conditions.change_rack_status({7}, false);
-    const auto &racks = conditions.get_racks();
-    const auto &locations = conditions.get_shard_locations();
-    EXPECT_EQ(racks.begin()->first, RackId{7});
-    EXPECT_TRUE(racks.at(RackId{7}).nodes.at(MachineId{9}).alive);
-    EXPECT_FALSE(conditions.get_machine_status({7, 9}));
+    Cluster cluster(ClusterTopology{{42, 9}, {7, 9}, {42, 15}});
+    cluster.add_shard({0, 1}, {42, 9});
+    cluster.add_shard({1, 1}, {7, 9});
+    const auto &locations = cluster.get_shard_locations();
+    EXPECT_EQ(cluster.topology().racks().begin()->first, RackId{7});
     EXPECT_EQ(locations.at({0, 1}), (MachineLocation{42, 9}));
-    conditions.move_shard({0, 1}, {7, 9});
+    cluster.move_shard({0, 1}, {7, 9});
     EXPECT_EQ(locations.at({0, 1}), (MachineLocation{7, 9}));
     EXPECT_EQ(locations.at({1, 1}), (MachineLocation{7, 9}));
-    conditions.change_machine_status({42, 15}, false);
-    EXPECT_FALSE(racks.at(RackId{42}).nodes.at(MachineId{15}).alive);
-    conditions.change_rack_status(RackId{7}, true);
-    EXPECT_TRUE(racks.at(RackId{7}).alive);
-    EXPECT_TRUE(conditions.get_machine_status({7, 9}));
 }
 
-TEST(StorageConditionsTest, ConstructorRejectsUnknownPlacementAndDuplicateRackIds)
+TEST(ClusterTest, RejectsUnknownPlacementAndDuplicateRackIds)
 {
-    const ClusterTopology layout;
-    EXPECT_THROW((StorageConditions(layout, {{{0, 0}, {7, 1}}})), std::out_of_range);
+    Cluster empty(ClusterTopology{});
+    EXPECT_THROW(empty.add_shard({0, 0}, {7, 1}), std::out_of_range);
     ClusterTopology duplicate;
     duplicate.add_rack({7});
     EXPECT_THROW(duplicate.add_rack({7}), std::invalid_argument);
-    StorageConditions empty(layout);
-    EXPECT_TRUE(empty.get_racks().empty());
+    EXPECT_TRUE(empty.topology().racks().empty());
     EXPECT_TRUE(empty.get_shard_locations().empty());
 }
 
@@ -105,24 +94,25 @@ TEST(StorageConditionsTest, ExplicitRackAndLocalNodeAddresses)
     layout.add_machine(second);
     EXPECT_THROW(layout.add_machine(first), std::invalid_argument);
     EXPECT_THROW(layout.add_machine({99, 9}), std::out_of_range);
-    StorageConditions conditions(layout);
+    Cluster cluster(layout);
+    StorageConditions conditions(cluster);
     conditions.change_machine_status(second, false);
-    conditions.add_shard({0, 1}, first);
-    conditions.add_shard({1, 0}, second);
+    cluster.add_shard({0, 1}, first);
+    cluster.add_shard({1, 0}, second);
     EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
     EXPECT_EQ(conditions.get_shard_location({1, 0}), second);
     EXPECT_TRUE(conditions.get_machine_status(first));
     EXPECT_FALSE(conditions.get_machine_status(second));
     conditions.change_machine_status(second, true);
     EXPECT_TRUE(conditions.get_machine_status(second));
-    conditions.move_shard({0, 1}, second);
+    cluster.move_shard({0, 1}, second);
     EXPECT_EQ(conditions.get_shard_location({0, 1}), second);
-    conditions.add_shard({0, 1}, first);
+    cluster.add_shard({0, 1}, first);
     EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
-    EXPECT_THROW(conditions.move_shard({0, 1}, {7, 10}), std::out_of_range);
+    EXPECT_THROW(cluster.move_shard({0, 1}, {7, 10}), std::out_of_range);
     EXPECT_EQ(conditions.get_shard_location({0, 1}), first);
-    EXPECT_THROW(conditions.move_shard({2, 0}, first), std::out_of_range);
-    EXPECT_THROW(conditions.add_shard({0, 1}, {99, 9}), std::out_of_range);
+    EXPECT_THROW(cluster.move_shard({2, 0}, first), std::out_of_range);
+    EXPECT_THROW(cluster.add_shard({0, 1}, {99, 9}), std::out_of_range);
     EXPECT_THROW(conditions.get_shard_location({2, 0}), std::out_of_range);
     EXPECT_THROW(conditions.change_machine_status({7, 10}, true), std::out_of_range);
 }
@@ -130,7 +120,8 @@ TEST(StorageConditionsTest, ExplicitRackAndLocalNodeAddresses)
 TEST(StorageConditionsTest, RackOutagePreservesIndividualNodeStates)
 {
     const ClusterTopology layout{{7, 1}, {7, 2}, {8, 1}};
-    StorageConditions conditions(layout);
+    Cluster cluster(layout);
+    StorageConditions conditions(cluster);
     conditions.change_machine_status({7, 2}, false);
     conditions.change_rack_status(RackId{7}, false);
     EXPECT_FALSE(conditions.get_rack_status(RackId{7}));
@@ -147,10 +138,11 @@ TEST(StorageConditionsTest, RackOutagePreservesIndividualNodeStates)
 TEST(StorageConditionsTest, RejectsInvalidTopology)
 {
     const ClusterTopology layout{{7, 1}};
-    StorageConditions conditions(layout);
+    Cluster cluster(layout);
+    StorageConditions conditions(cluster);
     EXPECT_THROW(conditions.get_machine_status({0, 0}), std::out_of_range);
     EXPECT_THROW(conditions.get_rack_status(RackId{0}), std::out_of_range);
-    EXPECT_THROW((StorageConditions(layout, {{{0, 0}, {7, 2}}})), std::out_of_range);
+    EXPECT_THROW(cluster.add_shard({0, 0}, {7, 2}), std::out_of_range);
 }
 
 TEST(StorageConditionsTest, FewShardHashCollisions)

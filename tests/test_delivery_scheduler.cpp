@@ -23,7 +23,8 @@ namespace
 class SchedulerDeliveryTest : public ::testing::Test
 {
 protected:
-    StorageConditions storage{layout};
+    Cluster cluster{layout};
+    StorageConditions storage{cluster};
     DeliveryScheduler scheduler{5us};
 };
 
@@ -39,7 +40,7 @@ TEST_F(SchedulerDeliveryTest, IdleWaitAdvancesWithoutRewinding)
 
 TEST_F(SchedulerDeliveryTest, TimeoutDuringComputationPreservesQueuedResultForPastDeadline)
 {
-    PlacedExtent extent(storage, {a}, 1);
+    PlacedExtent extent(cluster, {a}, 1);
     auto session = extent.start(scheduler, network());
     auto request = RequestParameters::direct({}, [](auto, auto) { return true; }, 0);
     auto id = session.submit(std::move(request)).value();
@@ -73,7 +74,7 @@ TEST_F(SchedulerDeliveryTest, EmptySessionsAndLifecycleValidation)
 
 TEST_F(SchedulerDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 {
-    PlacedExtent extent(storage, {c, a}, 12500, 42);
+    PlacedExtent extent(cluster, {c, a}, 12500, 42);
     auto session = extent.start(scheduler, network());
     auto input = extent.data.shard({1});
     const auto id = session.submit(RequestParameters::direct({1})).value();
@@ -95,7 +96,7 @@ TEST_F(SchedulerDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 
 TEST_F(SchedulerDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopying)
 {
-    PlacedExtent extent(storage, {c, a, b}, 2, 78);
+    PlacedExtent extent(cluster, {c, a, b}, 2, 78);
     auto session = extent.start(scheduler, network());
     auto first = extent.data.shard({2});
     auto second = extent.data.shard({1});
@@ -117,7 +118,7 @@ TEST_F(SchedulerDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCop
 
 TEST_F(SchedulerDeliveryTest, AggregationWaitsForAllInputsThenTransfersOutput)
 {
-    PlacedExtent extent(storage, {c, a, b}, 12500, 1);
+    PlacedExtent extent(cluster, {c, a, b}, 12500, 1);
     auto session = extent.start(scheduler, network());
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}, {2}},
@@ -144,7 +145,7 @@ TEST_F(SchedulerDeliveryTest, AggregationWaitsForAllInputsThenTransfersOutput)
 
 TEST_F(SchedulerDeliveryTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
 {
-    PlacedExtent extent(storage, {a, a, a}, 1, 5);
+    PlacedExtent extent(cluster, {a, a, a}, 1, 5);
     auto session = extent.start(scheduler, network());
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}, {2}},
@@ -168,7 +169,7 @@ TEST_F(SchedulerDeliveryTest, ImmediateDependenciesAndMultipleOutputsPublishOnce
 
 TEST_F(SchedulerDeliveryTest, DirectOutputPreparationRunsAfterInputArrival)
 {
-    PlacedExtent extent(storage, {c, a}, 1, 6);
+    PlacedExtent extent(cluster, {c, a}, 1, 6);
     auto session = extent.start(scheduler, network());
     const uint8_t *output = nullptr;
     auto request = RequestParameters::direct({{1}}, [&](auto inputs, auto outputs) {
@@ -229,9 +230,8 @@ TEST_F(SchedulerDeliveryTest, ResolvedRequestRetainsCallerBuffersWithoutCopyingB
 
 TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 {
-    StorageConditions disks(layout);
-    disks.set_machine_info(b, {true, {0.25L}});
-    PlacedExtent extent(disks, {c, a, b});
+    cluster.set_disk(b, {0.25L});
+    PlacedExtent extent(cluster, {c, a, b});
     auto session = extent.start(scheduler, network());
     const auto first = session.submit(RequestParameters::direct({1})).value();
     const auto second = session.submit(RequestParameters::direct({2})).value();
@@ -247,7 +247,7 @@ TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 
 TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
 {
-    PlacedExtent extent(storage, {c, a});
+    PlacedExtent extent(cluster, {c, a});
     auto session = extent.start(scheduler, network());
     const auto id = session.submit(RequestParameters::aggregated({{1}},
         [](auto, auto) { return true; })).value();
@@ -264,7 +264,7 @@ TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
 
 TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSessionCanRestart)
 {
-    PlacedExtent extent(storage, {a, a}, 1);
+    PlacedExtent extent(cluster, {a, a}, 1);
     auto session = extent.start(scheduler, network());
     const auto id = session.submit(RequestParameters::direct({{1}}, [](auto, auto) -> bool {
         throw std::runtime_error("repair failed");
@@ -283,7 +283,7 @@ TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 {
     static const ClusterTopology partial{a};
     FluidNetworkModel incomplete(partial);
-    PlacedExtent extent(storage, {a, b, a}, 1);
+    PlacedExtent extent(cluster, {a, b, a}, 1);
     auto session = extent.start(scheduler, std::move(incomplete));
     const auto failed = session.submit(RequestParameters::direct({1})).value();
     const auto valid = session.submit(RequestParameters::direct({2})).value();
@@ -297,7 +297,7 @@ TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 
 TEST_F(SchedulerDeliveryTest, InvalidRequestsAreRejectedBeforeAcceptance)
 {
-    PlacedExtent extent(storage, {a, a, c});
+    PlacedExtent extent(cluster, {a, a, c});
     auto session = extent.start(scheduler, network());
     EXPECT_THROW(RequestParameters::direct_batch({}), std::invalid_argument);
     static_assert(!std::is_invocable_v<decltype(&DeliveryScheduler::request),
@@ -312,7 +312,7 @@ TEST_F(SchedulerDeliveryTest, InvalidRequestsAreRejectedBeforeAcceptance)
 
 TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 {
-    PlacedExtent extent(storage, {a, a}, 1);
+    PlacedExtent extent(cluster, {a, a}, 1);
     auto session = extent.start(scheduler, network());
     std::weak_ptr<int> observed;
     {
@@ -336,7 +336,8 @@ TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 TEST(DeliverySchedulerLifetimeTest, DestructionReleasesPendingComputationWithoutExecutingIt)
 {
     std::weak_ptr<int> observed;
-    StorageConditions storage{layout};
+    Cluster cluster{layout};
+    StorageConditions storage{cluster};
     {
         DeliveryScheduler scheduler;
         scheduler.start({}, storage);

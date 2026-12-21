@@ -28,15 +28,16 @@ namespace
         layout.add_rack({1});
         for (size_t i = 0; i < extent.num_shards(); ++i)
             layout.add_machine({{i % 2}, {i}});
-        StorageConditions storage(layout);
+        Cluster cluster(std::move(layout));
+        StorageConditions storage(cluster);
         for (size_t i = 0; i < extent.num_shards(); ++i)
-            storage.add_shard({{0}, {i}}, {{i % 2}, {i}});
+            cluster.add_shard({{0}, {i}}, {{i % 2}, {i}});
         storage.change_machine_status({{0}, {0}}, false);
         if (lose_second)
             storage.change_machine_status({{1}, {1}}, false);
         UniformMachineSelection selection(42);
         DeliveryScheduler scheduler(std::chrono::microseconds(1));
-        RepairSession session(extent, {0}, {0}, storage, scheduler, FluidNetworkModel(layout), selection);
+        RepairSession session(extent, {0}, {0}, storage, scheduler, FluidNetworkModel(cluster.topology()), selection);
         ASSERT_EQ(repair(session), expected);
         if (expected == decode_status::success)
         {

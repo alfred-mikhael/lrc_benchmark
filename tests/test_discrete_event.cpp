@@ -101,11 +101,11 @@ FluidNetworkModel network()
     return FluidNetworkModel(layout);
 }
 
-StorageConditions disks(double first = 0, double second = 0)
+Cluster disks(double first = 0, double second = 0)
 {
-    StorageConditions storage(layout);
-    storage.set_machine_info(a, {true, {first}});
-    storage.set_machine_info(b, {true, {second}});
+    Cluster storage(layout);
+    storage.set_disk(a, {first});
+    storage.set_disk(b, {second});
     return storage;
 }
 }
@@ -193,7 +193,7 @@ TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
 {
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
-    storage.set_machine_info(b, {true, {0.25}});
+    storage.set_disk(b, {0.25});
     PlacedExtent extent(storage, {a, a, a, b});
     auto session = extent.start(scheduler, network());
     auto first = session.submit(RequestParameters::direct({1})).value();
@@ -322,7 +322,7 @@ TEST(DeliveryOperationTest, LocalFailureIsTimedAndIdWaitPreservesRepairResponses
     EXPECT_EQ(scheduler.now(), TimePoint{} + 10us);
     EXPECT_EQ(std::get<RepairResponse>(scheduler.network_try().value()).id, repair);
     EXPECT_FALSE(scheduler.network_wait());
-    scheduler.start(network(), storage);
+    scheduler.start(network(), extent.storage);
     EXPECT_THROW(scheduler.network_wait(id), std::out_of_range);
 }
 
@@ -401,7 +401,7 @@ TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWo
 {
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(12us);
-    storage.set_machine_info(c, {true, {0.125}});
+    storage.set_disk(c, {0.125});
     PlacedExtent extent(storage, {b, a, b, c});
     auto session = extent.start(scheduler, network());
     const auto computation = scheduler.request(detail::ResolvedRequest::computation(

@@ -68,7 +68,8 @@ protected:
     }};
     std::shared_ptr<const std::byte[]> result;
     const ClusterTopology layout{{7, 0}, {7, 1}, {7, 2}, {8, 0}, {8, 9}};
-    StorageConditions conditions{layout};
+    Cluster cluster{layout};
+    StorageConditions conditions{cluster};
     RecordingSelection selection;
     DeliveryScheduler scheduler{5us};
 
@@ -76,13 +77,13 @@ protected:
     {
         for (size_t extent = 0; extent < 2; ++extent)
         {
-            for (size_t id = 0; id < 3; ++id) conditions.add_shard({{extent}, {id}}, {{7}, {id}});
-            conditions.add_shard({{extent}, {3}}, {{8}, {0}});
+            for (size_t id = 0; id < 3; ++id) cluster.add_shard({{extent}, {id}}, {{7}, {id}});
+            cluster.add_shard({{extent}, {3}}, {{8}, {0}});
         }
     }
     FluidNetworkModel network(double rack_speed = 1, double helper_speed = 1)
     {
-        FluidNetworkModel result(layout);
+        FluidNetworkModel result(cluster.topology());
         result.set_rack_capacity({7}, {rack_speed, rack_speed});
         result.set_machine_capacity({7, 2}, {helper_speed, helper_speed});
         return result;
@@ -124,13 +125,12 @@ TEST_F(RepairSessionTest, HealthyReadsUseLocalTransfersWithoutSelection)
 
 TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
 {
-    StorageConditions disks(layout);
-    disks.set_machine_info({7, 0}, {true, {0.001L}});
+    cluster.set_disk({7, 0}, {0.001L});
     for (size_t id = 0; id < 4; ++id)
-        disks.add_shard({{0}, {id}}, {{7}, {0}});
+        cluster.move_shard({{0}, {id}}, {{7}, {0}});
     for (size_t id : {0u, 1u})
     {
-        expect_contents({RepairSession(data, {0}, {id}, disks, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
+        expect_contents({RepairSession(data, {0}, {id}, conditions, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
         EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8us);
     }
 }
@@ -138,7 +138,7 @@ TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
 TEST_F(RepairSessionTest, ReconstructionCandidatesAreDistinctHealthyExtentHolders)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    conditions.move_shard({{0}, {2}}, {{7}, {1}});
+    cluster.move_shard({{0}, {2}}, {{7}, {1}});
     EXPECT_EQ(RepairSession(data, {0}, {0}, conditions, scheduler, network(), selection).reconstruction, (MachineLocation{{7}, {1}}));
     ASSERT_EQ(selection.calls.size(), 1u);
     EXPECT_EQ(selection.calls.front(), (std::vector<MachineLocation>{{{7}, {1}}, {{8}, {0}}}));
@@ -153,9 +153,8 @@ TEST_F(RepairSessionTest, ValidatesIndicesAndCompletePlacementBeforeSelection)
 {
     EXPECT_THROW(RepairSession(data, {2}, {0}, conditions, scheduler, network(), selection).reconstruction, std::out_of_range);
     EXPECT_THROW(RepairSession(data, {0}, {4}, conditions, scheduler, network(), selection).reconstruction, std::out_of_range);
-    StorageConditions incomplete(layout);
-    incomplete.add_shard({{0}, {0}}, {{7}, {0}});
-    EXPECT_THROW(RepairSession(data, {0}, {0}, incomplete, scheduler, network(), selection).read(strategy), std::out_of_range);
+    cluster.add_shard({{2}, {0}}, {{7}, {0}});
+    EXPECT_THROW(RepairSession(data, {2}, {0}, conditions, scheduler, network(), selection).read(strategy), std::out_of_range);
     EXPECT_TRUE(selection.calls.empty());
 }
 
@@ -236,7 +235,7 @@ TEST_F(RepairSessionTest, AggregationWaitsForInputsThenTransfersOutputFromSelect
 TEST_F(RepairSessionTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreReady)
 {
     conditions.change_machine_status({{7}, {0}}, false);
-    conditions.move_shard({{0}, {2}}, {{7}, {1}});
+    cluster.move_shard({{0}, {2}}, {{7}, {1}});
     strategy.on_repair = [&](const RepairSession &context) {
         if (!context.submit(RequestParameters::aggregated({{1}, {2}}, copy_first_input))) return decode_status::failure;
         return receive(context);
@@ -405,7 +404,7 @@ protected:
     std::unique_ptr<LinearCode> code;
     std::unique_ptr<EncodedExtent> storage;
     std::shared_ptr<const std::byte[]> result;
-    ClusterTopology layout;
+    std::optional<Cluster> cluster;
     std::unique_ptr<StorageConditions> placement;
     std::optional<DeliveryScheduler> scheduler;
     UniformMachineSelection selection{123};
@@ -423,15 +422,16 @@ protected:
         const size_t total = code->num_data_shards() + code->num_parity_shards();
         scheduler.reset();
         placement.reset();
-        layout = {};
+        ClusterTopology layout;
         for (size_t rack = 0; rack < racks; ++rack)
             layout.add_rack({rack});
         for (size_t id = 0; id < total; ++id)
             layout.add_machine({id % racks, id / racks});
-        placement = std::make_unique<StorageConditions>(layout);
+        cluster.emplace(std::move(layout));
+        placement = std::make_unique<StorageConditions>(*cluster);
         scheduler.emplace();
         for (size_t id = 0; id < total; ++id)
-            placement->add_shard({0, id}, {id % racks, id / racks});
+            cluster->add_shard({0, id}, {id % racks, id / racks});
         originals.clear();
         for (size_t id = 0; id < total; ++id)
         {
@@ -442,7 +442,7 @@ protected:
 
     std::span<const std::byte> read(size_t id)
     {
-        FluidNetworkModel scenario(layout, {0.1, 0.1}, {0.1, 0.1});
+        FluidNetworkModel scenario(cluster->topology(), {0.1, 0.1}, {0.1, 0.1});
         RepairSession session(*storage, {0}, {id}, *placement, *scheduler, std::move(scenario), selection);
         result = GetParam() == 0 ? session.read(DirectStrategy(*code))
                                  : session.read(RackAggregationStrategy(*code));

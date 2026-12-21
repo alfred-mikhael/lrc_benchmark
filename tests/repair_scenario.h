@@ -15,20 +15,20 @@ struct RepairScenario
         return layout;
     }
 
-    const ClusterTopology layout;
-    StorageConditions storage{layout};
+    Cluster cluster;
+    StorageConditions storage{cluster};
     UniformMachineSelection selection{42};
-    FluidNetworkModel network{layout};
+    FluidNetworkModel network{cluster.topology()};
     DeliveryScheduler scheduler{std::chrono::microseconds{5}};
 
     RepairScenario(size_t count, size_t racks, bool reverse = false)
-        : layout(make_layout(count, racks))
+        : cluster(make_layout(count, racks))
     {
         for (size_t i = 0; i < count; ++i)
         {
             const MachineLocation location{{i % racks}, {i}};
-            storage.set_machine_info(location, {true, {0.001L / (reverse ? count - i : i + 1)}});
-            storage.add_shard({{0}, {i}}, location);
+            cluster.set_disk(location, {0.001L / (reverse ? count - i : i + 1)});
+            cluster.add_shard({{0}, {i}}, location);
         }
     }
 
@@ -39,6 +39,6 @@ struct RepairScenario
 
     MachineLocation locate(size_t id) const
     {
-        return storage.get_shard_location({{0}, {id}});
+        return cluster.locate({{0}, {id}});
     }
 };
