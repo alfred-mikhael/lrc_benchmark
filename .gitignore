@@ -4,3 +4,4 @@ build/
 *.svg
 experiments/
 *.log
+AGENTS.md
