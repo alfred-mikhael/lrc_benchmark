@@ -6,6 +6,7 @@
 #include "availability.h"
 #include "cluster.h"
 #include <random>
+#include <stdexcept>
 
 class RepairStrategy;
 
@@ -15,6 +16,14 @@ class RepairStrategy;
 class RepairSession
 {
 public:
+    // An outage left no reconstruction host, or the strategy could not
+    // recover the target. Invalid configurations and simulator errors propagate
+    // separately so callers can distinguish them from an unsuccessful read.
+    struct RecoveryFailure : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
+
     // Standalone read. Start a new clock and close the scheduler on exit.
     RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
                   const Cluster &cluster, const Availability &availability,

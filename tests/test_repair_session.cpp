@@ -225,12 +225,16 @@ TEST_F(RepairSessionTest, SharedReadsPreserveSampledCapacityAfterCancellingATran
         EXPECT_FALSE(session.network_wait_until(session.now() + 64ns));
     }
     const auto cancelled_at = scheduler.now();
+    EXPECT_NEAR(scheduler.cross_rack_bytes(), 4, 1e-9);
     {
         RepairSession session(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
         ASSERT_TRUE(session.submit(RequestParameters::direct({3})));
         ASSERT_TRUE(session.receive());
         EXPECT_EQ(session.now(), cancelled_at + 128ns);
     }
+    EXPECT_NEAR(scheduler.cross_rack_bytes(), 12, 1e-9);
+    scheduler.start(network());
+    EXPECT_EQ(scheduler.cross_rack_bytes(), 0);
 }
 
 TEST_F(RepairSessionTest, SharedReadDiscardsQueuedResponsesAndPendingHedges)

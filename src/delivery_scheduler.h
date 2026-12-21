@@ -22,6 +22,8 @@ public:
     // the clock while preserving operation IDs.
     void start(FluidNetworkModel network);
     sim_time::TimePoint now() const noexcept { return simulation_.now(); }
+    // Includes partial transfers from cancelled reads since start().
+    long double cross_rack_bytes() const noexcept { return simulation_.cross_rack_bytes(); }
 
     // Resolved repair inputs require one source and disk delay each. Standalone computations
     // use local buffers and produce only an operation outcome.

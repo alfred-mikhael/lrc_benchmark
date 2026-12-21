@@ -19,6 +19,7 @@ namespace
         }
         const auto location = cluster.locate({extent, target});
         if (availability.available(location)) return location;
+        if (candidates.empty()) throw RepairSession::RecoveryFailure("No eligible machine");
         return select_machine(std::move(candidates), selection);
     }
 }
@@ -78,7 +79,7 @@ std::shared_ptr<const std::byte[]> RepairSession::read(const RepairStrategy &str
         return std::get<DirectShardResponse>(response->payload).data.at(0).storage;
     }
     if (strategy.repair(*this) != decode_status::success)
-        throw std::runtime_error("Shard repair failed");
+        throw RecoveryFailure("Shard repair failed");
     return output;
 }
 

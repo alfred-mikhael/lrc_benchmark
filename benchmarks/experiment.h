@@ -2,6 +2,7 @@
 
 #include "utils.h"
 #include "src/machine_selection.h"
+#include "src/repair_session.h"
 #include "src/network_conditions/background_load.h"
 #include "src/repair/strategies/repair_strategy.h"
 #include <functional>
@@ -70,13 +71,13 @@ namespace benchmark
         struct RepairState
         {
             const RepairStrategy &strategy;
-            FluidNetworkModel network;
+            DeliveryScheduler scheduler;
             const long double initial_cross_rack_bytes;
             std::mt19937_64 disk_rng;
 
             RepairState(const FluidNetworkModel &baseline, const RepairStrategy &strategy,
                         const Options &options, size_t index, size_t retry)
-                : strategy(strategy), network(baseline),
+                : strategy(strategy),
                   initial_cross_rack_bytes(baseline.cross_rack_bytes()),
                   disk_rng(stream_seed(options.seed, Stream::disk, index, retry)),
                   policy(options.selection(stream_seed(options.seed, Stream::selection, index, retry)))
@@ -84,7 +85,9 @@ namespace benchmark
                 if (!policy) throw std::invalid_argument("Machine selection factory returned null");
                 BackgroundLoad load(options.background_min, options.background_max,
                                     stream_seed(options.seed, Stream::background, index, retry));
+                auto network = baseline;
                 network.sample_background_load(load);
+                scheduler.start(std::move(network));
             }
 
             MachineSelectionPolicy &selection() { return *policy; }
@@ -159,13 +162,40 @@ namespace benchmark
             availability.fail_machine(cluster.locate(target));
         }
 
+        void fail_host_of(ShardId id) { fail_host_of(ShardAddress{0, id}); }
+
         size_t operation_count() const { return operations; }
         double simulated_latency_ms() const { return simulated_ms; }
         double wall_clock_ms() const { return wall_ms; }
         long double cross_rack_bytes() const
         {
             if (!repair_state_) return 0;
-            return repair_state_->network.cross_rack_bytes() - repair_state_->initial_cross_rack_bytes;
+            return repair_state_->scheduler.cross_rack_bytes() - repair_state_->initial_cross_rack_bytes;
+        }
+
+        // An explicit healthy target is read locally. A successful reconstruction
+        // does not change availability or placement for subsequent operations.
+        void repair(ShardAddress target)
+        {
+            auto &state = repair_state();
+            const auto &extent = extents.at(target.extent_id);
+            const auto expected = extent.shard(target.shard_id);
+            const auto before = state.scheduler.now();
+            const auto start = Clock::now();
+            const auto result = read_shard(state, extent, target);
+            const double wall = elapsed_ms(start);
+            const double simulated = elapsed_ms(before, state.scheduler.now());
+            record_operation(simulated, wall, result ? decode_status::success : decode_status::failure);
+            verify_output({result.get(), extent.shard_size()}, {expected.get(), extent.shard_size()});
+        }
+
+        void repair(ShardId id) { repair(ShardAddress{0, id}); }
+        void repair(ExtentId extent, ShardId id) { repair(ShardAddress{extent, id}); }
+
+        void repair()
+        {
+            repair_state(); // Reject decode-only trials before attempting target selection.
+            repair(automatic_target());
         }
 
         // Decode from available helpers in the target extent. Even a healthy
@@ -187,7 +217,16 @@ namespace benchmark
             std::vector<std::byte> output(bytes);
             const auto start = Clock::now();
             const auto status = code.decode(target.shard_id, data, parity, output);
-            const double elapsed = elapsed_ms(start);
+            const auto duration = Clock::now() - start;
+            const double elapsed = std::chrono::duration<double, std::milli>(duration).count();
+            if (repair_state_)
+            {
+                // Shared reads finish all pending work before returning. Advance
+                // the idle clock so later reads start after this decode.
+                auto &scheduler = repair_state_->scheduler;
+                if (scheduler.network_wait_until(sim_time::after(scheduler.now(), duration)))
+                    throw std::logic_error("Unexpected pending repair during decode");
+            }
             record_operation(elapsed, elapsed, status);
             verify_output(output, {expected.get(), bytes});
         }
@@ -195,12 +234,7 @@ namespace benchmark
         void decode(ShardId id) { decode(ShardAddress{0, id}); }
         void decode(ExtentId extent, ShardId id) { decode(ShardAddress{extent, id}); }
 
-        void decode()
-        {
-            const auto target = select_target();
-            if (!target) throw detail::RetryTrial{};
-            decode(*target);
-        }
+        void decode() { decode(automatic_target()); }
 
         // Recompute after manual changes. Each data shard is a separate
         // candidate, including those sharing a machine or a rack.
@@ -229,6 +263,29 @@ namespace benchmark
             if (missing.empty()) return std::nullopt;
             std::uniform_int_distribution<size_t> pick(0, missing.size() - 1);
             return missing[pick(targets)];
+        }
+
+    private:
+        std::shared_ptr<const std::byte[]> read_shard(detail::RepairState &state,
+                                                     const EncodedExtent &extent, ShardAddress target)
+        {
+            try
+            {
+                RepairSession session(extent, target.extent_id, target.shard_id, cluster, availability,
+                                      state.scheduler, state.selection(), state.disk_rng);
+                return session.read(state.strategy);
+            }
+            catch (const RepairSession::RecoveryFailure &)
+            {
+                return {};
+            }
+        }
+
+        ShardAddress automatic_target()
+        {
+            const auto target = select_target();
+            if (!target) throw detail::RetryTrial{};
+            return *target;
         }
     };
 

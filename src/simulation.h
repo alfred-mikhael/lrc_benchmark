@@ -25,6 +25,7 @@ public:
     Simulation &operator=(const Simulation &) = delete;
 
     TimePoint now() const noexcept { return now_; }
+    long double cross_rack_bytes() const noexcept { return network_->cross_rack_bytes(); }
 
     // Construct EventType(time, id, args...) without executing it.
     template <std::derived_from<Event> EventType, typename... Args>

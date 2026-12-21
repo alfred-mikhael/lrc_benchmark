@@ -3,6 +3,7 @@
 #include "src/codes/lrc/replica_code.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/hedged_read_strategy.h"
 #include "src/repair/strategies/local_strategy.h"
 #include <gtest/gtest.h>
 
@@ -176,6 +177,8 @@ namespace
         options.extent_size = 128;
         options.failures = FailureProbability{.machine = 0.5};
         options.background_max = 0.6;
+        options.racks = 6;
+        options.nodes_per_rack = 1;
         options.placement = random_placement(options);
         ReedSolomonCode code(4, 2, 1);
         DirectStrategy strategy(code);
@@ -195,7 +198,16 @@ namespace
             earlier.repair_state().disk_rng();
             earlier.repair_state().selection().select(candidates);
         }
-        earlier.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
+        auto transfer = [&](benchmark::Trial &trial) {
+            trial.availability = Availability(cluster.topology());
+            auto &state = trial.repair_state();
+            RepairSession session(trial.extents.at({0}), {0}, {0}, cluster, trial.availability,
+                                  state.scheduler, state.selection(), state.disk_rng);
+            EXPECT_TRUE(session.submit(RequestParameters::direct({1})));
+            EXPECT_TRUE(session.receive());
+            return session.now();
+        };
+        transfer(earlier);
         for (size_t retry : {0, 1})
         {
             benchmark::Trial a(first, network, strategy, 1, retry);
@@ -205,10 +217,9 @@ namespace
             EXPECT_EQ(a.select_target(), b.select_target());
             EXPECT_EQ(a.repair_state().disk_rng(), b.repair_state().disk_rng());
             EXPECT_EQ(a.repair_state().selection().select(candidates), b.repair_state().selection().select(candidates));
-            EXPECT_FALSE(a.repair_state().network.next_event());
-            a.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
-            b.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
-            EXPECT_EQ(a.repair_state().network.next_event(), b.repair_state().network.next_event());
+            EXPECT_EQ(a.cross_rack_bytes(), 0);
+            EXPECT_EQ(transfer(a), transfer(b));
+            EXPECT_EQ(a.cross_rack_bytes(), data.shard_size());
         }
         EXPECT_FALSE(network.next_event());
         benchmark::Trial initial(first, network, strategy, 1, 0);
@@ -266,25 +277,121 @@ namespace
     TEST_F(DecodeMeasurement, ReportsOnlyTrafficFromMeasuredAttemptsByOutcome)
     {
         options.repetitions = 2;
-        auto cluster = benchmark::make_cluster(2, 1);
-        place_extent(cluster, {0}, 2, SequentialPlacement{});
+        options.extent_size = 256;
+        ReedSolomonCode rs(2, 1, 1);
+        auto cluster = benchmark::make_cluster(3, 1);
+        place_extent(cluster, {7}, 3, SequentialPlacement{});
         const auto network = benchmark::make_network(cluster.topology(), 1, 1);
         size_t attempt = 0;
-        auto result = measure(options, cluster, network, DirectStrategy(code), [&](benchmark::Trial &trial) {
-            auto &model = trial.repair_state().network;
-            model.initiate_transfer({0, 0}, {1, 0}, ++attempt * 125);
-            model.advance_to(*model.next_event());
-            if (attempt == 1) return;
-            if (attempt == 3) trial.fail_host_of({0, 1});
-            trial.decode(ShardId{0});
+        auto result = measure(options, cluster, network, DirectStrategy(rs), [&](benchmark::Trial &trial) {
+            ++attempt;
+            trial.fail_host_of({7, 0});
+            for (size_t i = 0; i < attempt; ++i)
+                trial.repair();
+            EXPECT_FALSE(trial.availability.available(cluster.locate({7, 0})));
+            if (attempt == 1)
+            {
+                trial.availability.restore_machine(cluster.locate({7, 0}));
+                trial.repair(); // No automatic target. Discard this attempt.
+                FAIL() << "Expected a retry";
+            }
+            if (attempt == 3)
+            {
+                trial.fail_host_of({7, 1});
+                trial.repair(ExtentId{7}, ShardId{0});
+                FAIL() << "Insufficient helpers must end the trial";
+            }
         });
         EXPECT_EQ(result.skipped(), 1u);
-        EXPECT_EQ(result.success.cross_rack_bytes.mean, 250);
-        EXPECT_EQ(result.failure.cross_rack_bytes.mean, 375);
+        EXPECT_EQ(result.success.cross_rack_bytes.mean, 256);
+        EXPECT_EQ(result.failure.cross_rack_bytes.mean, 384);
         EXPECT_EQ(network.cross_rack_bytes(), 0);
-        if (result.success.simulated.mean > 0)
-            EXPECT_DOUBLE_EQ(result.success.cross_rack_gbps.mean, 0.002 / result.success.simulated.mean);
-        EXPECT_NE(output.str().find("Cross-rack failure traffic: n=1, mean=375 bytes"), std::string::npos);
+        EXPECT_DOUBLE_EQ(result.success.cross_rack_gbps.mean, 0.002048 / result.success.simulated.mean);
+        EXPECT_NE(output.str().find("Cross-rack failure traffic: n=1, mean=384 bytes"), std::string::npos);
+    }
+
+    TEST_F(DecodeMeasurement, HealthyReadDecodeAndAutomaticRepairShareOneClock)
+    {
+        auto cluster = benchmark::make_cluster(2, 1);
+        place_extent(cluster, {0}, 2, SequentialPlacement{});
+        cluster.set_disk({0, 0}, {0.001L});
+        auto network = benchmark::make_network(cluster.topology(), 1, 2);
+        double total = 0;
+        auto result = measure(options, cluster, network, DirectStrategy(code), [&](benchmark::Trial &trial) {
+            auto &scheduler = trial.repair_state().scheduler;
+            trial.repair(ShardId{0});
+            EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + std::chrono::microseconds(64));
+            trial.fail_host_of({0, 0});
+            trial.decode();
+            trial.repair();
+            total = benchmark::elapsed_ms(sim_time::TimePoint{}, scheduler.now());
+            EXPECT_EQ(trial.operation_count(), 3u);
+            EXPECT_NEAR(total, trial.simulated_latency_ms(), 1e-9);
+        });
+        EXPECT_NEAR(result.success.simulated.mean, total, 1e-9);
+        EXPECT_EQ(result.success.cross_rack_bytes.mean, 0);
+    }
+
+    TEST_F(DecodeMeasurement, PairedStrategiesReplayFailuresAndAutomaticTargets)
+    {
+        options.repetitions = 4;
+        options.failures = FailureCount{.machines = 1};
+        options.racks = 3;
+        options.nodes_per_rack = 1;
+        ReedSolomonCode rs(2, 1, 1);
+        std::vector<ShardAddress> targets;
+        auto callback = [&](benchmark::Trial &trial) {
+            trial.repair();
+            targets.push_back(trial.unavailable_data_shards().front());
+        };
+        const auto direct = measure("Direct", options, DirectStrategy(rs), callback);
+        const auto first = targets;
+        targets.clear();
+        const auto hedged = measure("Hedged", options, HedgedReadStrategy(rs, 1), callback);
+        EXPECT_EQ(targets, first);
+        EXPECT_EQ(direct.attempts, hedged.attempts);
+        EXPECT_EQ(direct.success.simulated.count, 4u);
+        EXPECT_EQ(hedged.success.simulated.count, 4u);
+    }
+
+    TEST_F(DecodeMeasurement, NoSurvivingHostEndsTheTrialWithoutRetrying)
+    {
+        auto result = measure(options, DirectStrategy(code), [](benchmark::Trial &trial) {
+            trial.fail_host_of(ShardId{0});
+            trial.fail_host_of(ShardId{1});
+            trial.repair();
+            FAIL() << "No host was available";
+        });
+        EXPECT_EQ(result.attempts, 1u);
+        EXPECT_EQ(result.failure.simulated.count, 1u);
+        EXPECT_EQ(result.failure.cross_rack_bytes.mean, 0);
+    }
+
+    TEST_F(DecodeMeasurement, RepairWithoutStrategyIsAnExperimentError)
+    {
+        EXPECT_THROW(measure(options, code, [](benchmark::Trial &trial) {
+            trial.repair();
+        }), std::logic_error);
+    }
+
+    TEST_F(DecodeMeasurement, UnexpectedStrategyErrorsPropagate)
+    {
+        struct BrokenStrategy : RepairStrategy
+        {
+            const ErasureCode &source;
+            explicit BrokenStrategy(const ErasureCode &code) : source(code) {}
+            const ErasureCode &code() const override { return source; }
+            decode_status repair(const RepairSession &) const override
+            {
+                // The message alone must never classify a simulator fault.
+                throw std::runtime_error("Shard repair failed");
+            }
+        };
+        EXPECT_THROW(measure(options, BrokenStrategy(code), [](benchmark::Trial &trial) {
+            trial.fail_host_of(ShardId{0});
+            trial.repair();
+        }), std::runtime_error);
+        EXPECT_TRUE(output.str().empty());
     }
 
     TEST_F(DecodeMeasurement, FailureIncludesEarlierOperationsAndEndsTheCallback)
