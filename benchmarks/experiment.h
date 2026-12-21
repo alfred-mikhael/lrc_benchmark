@@ -71,11 +71,13 @@ namespace benchmark
         {
             const RepairStrategy &strategy;
             FluidNetworkModel network;
+            const long double initial_cross_rack_bytes;
             std::mt19937_64 disk_rng;
 
             RepairState(const FluidNetworkModel &baseline, const RepairStrategy &strategy,
                         const Options &options, size_t index, size_t retry)
                 : strategy(strategy), network(baseline),
+                  initial_cross_rack_bytes(baseline.cross_rack_bytes()),
                   disk_rng(stream_seed(options.seed, Stream::disk, index, retry)),
                   policy(options.selection(stream_seed(options.seed, Stream::selection, index, retry)))
             {
@@ -160,6 +162,11 @@ namespace benchmark
         size_t operation_count() const { return operations; }
         double simulated_latency_ms() const { return simulated_ms; }
         double wall_clock_ms() const { return wall_ms; }
+        long double cross_rack_bytes() const
+        {
+            if (!repair_state_) return 0;
+            return repair_state_->network.cross_rack_bytes() - repair_state_->initial_cross_rack_bytes;
+        }
 
         // Decode from available helpers in the target extent. Even a healthy
         // explicit target is excluded from its own reconstruction.
@@ -248,12 +255,33 @@ namespace benchmark
             return out.str();
         }
 
+        struct OutcomeSamples
+        {
+            std::vector<double> simulated, wall, bytes, gbps;
+
+            void record(const Trial &trial)
+            {
+                const double ms = trial.simulated_latency_ms();
+                const auto traffic = trial.cross_rack_bytes();
+                simulated.push_back(ms);
+                wall.push_back(trial.wall_clock_ms());
+                bytes.push_back(traffic);
+                // One sample per trial, including computation and disk time.
+                // A zero-duration attempt has no defined throughput.
+                if (ms > 0) gbps.push_back(traffic * 8 / (ms * 1'000'000));
+            }
+
+            OutcomeStatistics statistics() const
+            {
+                return {summarize(simulated), summarize(wall), summarize(bytes), summarize(gbps)};
+            }
+        };
+
         // A failed operation ends the trial and contributes its time. A retry
         // discards the entire attempt, including any earlier operations.
         template <typename Callback>
-        bool run_attempt(Trial &trial, Callback &callback, Measurements &simulated, Measurements &wall)
+        bool run_attempt(Trial &trial, Callback &callback, OutcomeSamples &success, OutcomeSamples &failure)
         {
-            bool success = true;
             try
             {
                 callback(trial);
@@ -264,11 +292,11 @@ namespace benchmark
             }
             catch (const FailedOperation &)
             {
-                success = false;
+                failure.record(trial);
+                return true;
             }
             if (!trial.operation_count()) return false;
-            (success ? simulated.success : simulated.failure).push_back(trial.simulated_latency_ms());
-            (success ? wall.success : wall.failure).push_back(trial.wall_clock_ms());
+            success.record(trial);
             return true;
         }
 
@@ -280,7 +308,7 @@ namespace benchmark
             const auto &options = context.options;
             const size_t count = options.repetitions;
             if (!count) throw std::invalid_argument("Repetitions must be positive");
-            Measurements simulated(count), wall(count);
+            OutcomeSamples success, failure;
             MeasurementStatistics stats;
             stats.label = label;
             stats.seed = options.seed;
@@ -297,11 +325,11 @@ namespace benchmark
                             + "). Check outages and whether the callback runs an operation.");
                     Trial trial(context, args..., index, retry);
                     ++stats.attempts;
-                    if (run_attempt(trial, callback, simulated, wall)) break;
+                    if (run_attempt(trial, callback, success, failure)) break;
                 }
             }
-            stats.success = {summarize(simulated.success), summarize(wall.success)};
-            stats.failure = {summarize(simulated.failure), summarize(wall.failure)};
+            stats.success = success.statistics();
+            stats.failure = failure.statistics();
             print_summary(stats, options.wall_clock, std::cout);
             return stats;
         }

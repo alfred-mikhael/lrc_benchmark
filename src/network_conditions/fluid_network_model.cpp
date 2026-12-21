@@ -257,10 +257,12 @@ std::optional<sim_time::TimePoint> FluidNetworkModel::next_event() const
     return sim_time::after_microseconds(now_, next_completion_delay());
 }
 
-void FluidNetworkModel::progress_flows(long double elapsed_us)
+void FluidNetworkModel::progress_flow(Flow &flow, long double elapsed_us, bool completes)
 {
-    for (auto &flow : flows_)
-        flow.remaining_bytes = std::max(0.L, flow.remaining_bytes - bytes_per_microsecond(flow.rate) * elapsed_us);
+    const auto before = flow.remaining_bytes;
+    flow.remaining_bytes = completes ? 0.L : std::max(0.L, before - bytes_per_microsecond(flow.rate) * elapsed_us);
+    if (flow.src.rack_id != flow.dest.rack_id)
+        cross_rack_bytes_ += before - flow.remaining_bytes;
 }
 
 void FluidNetworkModel::complete_next_flows(long double delay_us)
@@ -268,16 +270,14 @@ void FluidNetworkModel::complete_next_flows(long double delay_us)
     // Remove at least the earliest flow each iteration, including zero-delay
     // events caused by rounding. Relative tolerance only groups numerical ties;
     // there is no absolute tolerance that would erase tiny transfers.
-    std::erase_if(flows_, [&](Flow &flow)
-                  {
-        if (tied(flow.remaining_bytes / bytes_per_microsecond(flow.rate), delay_us))
-        {
-            completed_.push_back(flow.id);
-            EC_LOG("DEBUG", "event=flow_complete network=" << this << " flow=" << flow.id.value << " step_delay_us=" << delay_us);
-            return true;
-        }
-        flow.remaining_bytes = std::max(0.L, flow.remaining_bytes - bytes_per_microsecond(flow.rate) * delay_us);
-        return false; });
+    std::erase_if(flows_, [&](Flow &flow) {
+        const bool completes = tied(flow.remaining_bytes / bytes_per_microsecond(flow.rate), delay_us);
+        progress_flow(flow, delay_us, completes);
+        if (!completes) return false;
+        completed_.push_back(flow.id);
+        EC_LOG("DEBUG", "event=flow_complete network=" << this << " flow=" << flow.id.value << " step_delay_us=" << delay_us);
+        return true;
+    });
     allocate_rates();
 }
 
@@ -293,7 +293,8 @@ void FluidNetworkModel::advance_to(sim_time::TimePoint time)
         const long double delay = next_completion_delay();
         if (delay > elapsed_us)
         {
-            progress_flows(elapsed_us);
+            for (auto &flow : flows_)
+                progress_flow(flow, elapsed_us, false);
             break;
         }
         complete_next_flows(delay);

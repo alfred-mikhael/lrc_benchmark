@@ -23,6 +23,10 @@ public:
     FluidNetworkModel(const ClusterTopology &&, LinkCapacity = {}, LinkCapacity = {}) = delete;
     const ClusterTopology &topology() const noexcept { return topology_; }
 
+    // Cumulative payload sent between racks, counted once per flow. Includes
+    // fractional progress before cancellation and excludes background load.
+    long double cross_rack_bytes() const noexcept { return cross_rack_bytes_; }
+
     // Configuration is fixed after the first sample or transfer. Rack outgoing
     // means toward the fabric; machine outgoing means toward its ToR.
     void set_rack_capacity(RackId rack_id, LinkCapacity link = {});
@@ -79,7 +83,7 @@ private:
     std::vector<LinkDirection> route(MachineLocation src, MachineLocation dest);
     void allocate_rates();
     long double next_completion_delay() const;
-    void progress_flows(long double elapsed_us);
+    void progress_flow(Flow &flow, long double elapsed_us, bool completes);
     void complete_next_flows(long double delay_us);
 
     const ClusterTopology &topology_;
@@ -88,6 +92,7 @@ private:
     std::vector<Flow> flows_;
     std::deque<FlowId> completed_;
     sim_time::TimePoint now_{};
+    long double cross_rack_bytes_ = 0;
     uint64_t next_flow_id_ = 0;
     bool configuration_locked_ = false;
 };

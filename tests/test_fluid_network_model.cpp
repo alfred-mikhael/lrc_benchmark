@@ -29,6 +29,35 @@ Network network(LinkCapacity rack_one = {}, LinkCapacity rack_two = {},
 }
 }
 
+TEST(FluidNetworkModelTest, CrossRackTrafficCountsPartialBytesAndExcludesLocalTraffic)
+{
+    auto net = network();
+    net.initiate_transfer(a, a, 1000);
+    net.initiate_transfer(a, b, 1000);
+    net.advance_to(at(8us));
+    EXPECT_EQ(net.cross_rack_bytes(), 0);
+
+    auto cancelled = net.initiate_transfer(a, c, 1000);
+    net.advance_to(at(10us));
+    EXPECT_EQ(net.cross_rack_bytes(), 250);
+    EXPECT_TRUE(net.cancel_flow(cancelled));
+    net.advance_to(at(20us));
+    EXPECT_EQ(net.cross_rack_bytes(), 250);
+}
+
+TEST(FluidNetworkModelTest, CrossRackTrafficCountsBothDirectionsOnceAcrossCompletions)
+{
+    auto net = network();
+    net.initiate_transfer(a, c, 125);
+    net.initiate_transfer(d, b, 375);
+    net.advance_to(at(1us));
+    EXPECT_EQ(net.cross_rack_bytes(), 250);
+    auto copy = net;
+    copy.advance_to(at(4us));
+    EXPECT_EQ(copy.cross_rack_bytes(), 500);
+    EXPECT_EQ(net.cross_rack_bytes(), 250);
+}
+
 TEST(FluidNetworkModelTest, SingleTransferConvertsKilobitsPerMicrosecond)
 {
     auto net = network();

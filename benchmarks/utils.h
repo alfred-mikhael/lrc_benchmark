@@ -256,7 +256,7 @@ namespace benchmark
         return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
     }
 
-    struct TimingStatistics
+    struct SampleStatistics
     {
         size_t count;
         double mean;
@@ -269,7 +269,7 @@ namespace benchmark
         double maximum;
     };
 
-    inline TimingStatistics compute_statistics(std::span<const double> timings)
+    inline SampleStatistics compute_statistics(std::span<const double> timings)
     {
         if (timings.empty())
             throw std::invalid_argument("Cannot compute timing statistics without samples");
@@ -285,7 +285,8 @@ namespace benchmark
                 samples.front(), samples.back()};
     }
 
-    inline void print_timings(std::string_view label, const TimingStatistics &stats, std::ostream &out)
+    inline void print_distribution(std::string_view label, const SampleStatistics &stats,
+                                   std::string_view unit, std::ostream &out)
     {
         out << label << ": n=" << stats.count;
         if (!stats.count)
@@ -293,27 +294,29 @@ namespace benchmark
             out << " (no samples)\n";
             return;
         }
-        out << ", mean=" << stats.mean << " ms, median=" << stats.median
-            << " ms, variance=" << stats.variance << " ms^2, p90=" << stats.p90
-            << " ms, p95=" << stats.p95 << " ms, p99=" << stats.p99
-            << " ms, min=" << stats.minimum << " ms, max=" << stats.maximum << " ms\n";
+        out << ", mean=" << stats.mean << ' ' << unit << ", median=" << stats.median << ' ' << unit
+            << ", variance=" << stats.variance << ' ' << unit << "^2, p90=" << stats.p90 << ' ' << unit
+            << ", p95=" << stats.p95 << ' ' << unit << ", p99=" << stats.p99 << ' ' << unit
+            << ", min=" << stats.minimum << ' ' << unit << ", max=" << stats.maximum << ' ' << unit << '\n';
     }
 
-    inline TimingStatistics summarize(std::span<const double> samples)
+    inline SampleStatistics summarize(std::span<const double> samples)
     {
-        return samples.empty() ? TimingStatistics{} : compute_statistics(samples);
+        return samples.empty() ? SampleStatistics{} : compute_statistics(samples);
     }
 
     inline void print_statistics(std::string_view label, std::span<const double> samples,
                                  std::ostream &out = std::cout)
     {
-        print_timings(label, summarize(samples), out);
+        print_distribution(label, summarize(samples), "ms", out);
     }
 
     struct OutcomeStatistics
     {
-        TimingStatistics simulated{};
-        TimingStatistics wall_clock{};
+        SampleStatistics simulated{};
+        SampleStatistics wall_clock{};
+        SampleStatistics cross_rack_bytes{};
+        SampleStatistics cross_rack_gbps{};
     };
 
     struct MeasurementStatistics
@@ -341,12 +344,16 @@ namespace benchmark
             << ", measured=" << stats.measured() << ", successes=" << stats.success.simulated.count
             << ", failures=" << stats.failure.simulated.count
             << ", success rate=" << 100 * stats.success_rate() << "%\n";
-        print_timings("Simulated success latency", stats.success.simulated, out);
-        print_timings("Simulated failure latency", stats.failure.simulated, out);
+        print_distribution("Simulated success latency", stats.success.simulated, "ms", out);
+        print_distribution("Simulated failure latency", stats.failure.simulated, "ms", out);
+        print_distribution("Cross-rack success traffic", stats.success.cross_rack_bytes, "bytes", out);
+        print_distribution("Cross-rack failure traffic", stats.failure.cross_rack_bytes, "bytes", out);
+        print_distribution("Cross-rack success throughput", stats.success.cross_rack_gbps, "Gbit/s", out);
+        print_distribution("Cross-rack failure throughput", stats.failure.cross_rack_gbps, "Gbit/s", out);
         if (wall_clock)
         {
-            print_timings("Wall-clock success", stats.success.wall_clock, out);
-            print_timings("Wall-clock failure", stats.failure.wall_clock, out);
+            print_distribution("Wall-clock success", stats.success.wall_clock, "ms", out);
+            print_distribution("Wall-clock failure", stats.failure.wall_clock, "ms", out);
         }
     }
 

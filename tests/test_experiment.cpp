@@ -253,6 +253,7 @@ namespace
         EXPECT_EQ(result.measured(), 1u);
         EXPECT_EQ(result.success_rate(), 1);
         EXPECT_EQ(result.success.simulated.mean, total);
+        EXPECT_EQ(result.success.cross_rack_bytes.mean, 0);
         EXPECT_EQ(result.success.simulated.mean, result.success.wall_clock.mean);
         EXPECT_EQ(result.failure.simulated.count, 0u);
         EXPECT_EQ(output.str().find("Wall-clock"), std::string::npos);
@@ -260,6 +261,30 @@ namespace
         std::ostringstream report;
         benchmark::print_summary(result, false, report);
         EXPECT_EQ(output.str(), report.str());
+    }
+
+    TEST_F(DecodeMeasurement, ReportsOnlyTrafficFromMeasuredAttemptsByOutcome)
+    {
+        options.repetitions = 2;
+        auto cluster = benchmark::make_cluster(2, 1);
+        place_extent(cluster, {0}, 2, SequentialPlacement{});
+        const auto network = benchmark::make_network(cluster.topology(), 1, 1);
+        size_t attempt = 0;
+        auto result = measure(options, cluster, network, DirectStrategy(code), [&](benchmark::Trial &trial) {
+            auto &model = trial.repair_state().network;
+            model.initiate_transfer({0, 0}, {1, 0}, ++attempt * 125);
+            model.advance_to(*model.next_event());
+            if (attempt == 1) return;
+            if (attempt == 3) trial.fail_host_of({0, 1});
+            trial.decode(ShardId{0});
+        });
+        EXPECT_EQ(result.skipped(), 1u);
+        EXPECT_EQ(result.success.cross_rack_bytes.mean, 250);
+        EXPECT_EQ(result.failure.cross_rack_bytes.mean, 375);
+        EXPECT_EQ(network.cross_rack_bytes(), 0);
+        if (result.success.simulated.mean > 0)
+            EXPECT_DOUBLE_EQ(result.success.cross_rack_gbps.mean, 0.002 / result.success.simulated.mean);
+        EXPECT_NE(output.str().find("Cross-rack failure traffic: n=1, mean=375 bytes"), std::string::npos);
     }
 
     TEST_F(DecodeMeasurement, FailureIncludesEarlierOperationsAndEndsTheCallback)
