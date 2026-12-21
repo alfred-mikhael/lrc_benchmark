@@ -160,8 +160,6 @@ verification are excluded.
   their simulated latency and cross-rack distributions. Latencies are in
   milliseconds. Traffic is printed in KiB (1,024 bytes), while
   `cross_rack_bytes` in the returned statistics retains the original bytes.
-  Cross-rack throughput divides transferred bits by simulated trial time.
-  Zero-duration trials contribute bytes but no throughput sample.
 - `--wall-clock` also prints host runtime for the operations. This includes
   repair session setup and cleanup. Wall-clock samples are collected even
   when the report hides them.

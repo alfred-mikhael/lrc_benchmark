@@ -192,12 +192,11 @@ The default code is `rs`. Replication uses one data shard and `--parity`
 additional copies. Azure LRC has a fixed layout of 12 data and 4 parity shards.
 
 Simulated latency includes disk reads, transfers and computation. The summary
-reports latency, cross-rack traffic in KiB and throughput in Gbit/s for
-successful trials. Failure counts are always visible. Add `--failure-metrics`
-to print the same distributions for failed trials. Add `--wall-clock` to
-report how long the repair took to run on
-the host. Encoding, outage and background sampling, network setup and byte
-verification happen outside that timer.
+reports latency in milliseconds and cross-rack traffic in KiB for successful
+trials. Failure counts are always visible. Add `--failure-metrics` to print
+the same distributions for failed trials. Add `--wall-clock` to report how
+long the repair took to run on the host. Encoding, outage and background
+sampling, network setup and byte verification happen outside that timer.
 
 | Option | Default | Meaning |
 |---|---|---|

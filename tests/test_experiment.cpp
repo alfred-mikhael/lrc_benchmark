@@ -340,7 +340,8 @@ namespace
         benchmark::print_summary(result, false, detailed, true);
         EXPECT_NE(detailed.str().find("Simulated failure latency: n=1"), std::string::npos);
         EXPECT_NE(detailed.str().find("Cross-rack failure traffic: n=1, mean=0.375 KiB"), std::string::npos);
-        EXPECT_NE(detailed.str().find("Cross-rack failure throughput: n=1"), std::string::npos);
+        EXPECT_EQ(output.str().find("throughput"), std::string::npos);
+        EXPECT_EQ(detailed.str().find("throughput"), std::string::npos);
     }
 
     TEST_F(DecodeMeasurement, HealthyReadDecodeAndAutomaticRepairShareOneClock)

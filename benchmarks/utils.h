@@ -343,12 +343,8 @@ namespace benchmark
 
         out << '\n';
         print_distribution("Cross-rack success traffic", in_kibibytes(stats.success.cross_rack_bytes), "KiB", out);
-        print_distribution("Cross-rack success throughput", stats.success.cross_rack_gbps, "Gbit/s", out);
         if (failure_metrics)
-        {
             print_distribution("Cross-rack failure traffic", in_kibibytes(stats.failure.cross_rack_bytes), "KiB", out);
-            print_distribution("Cross-rack failure throughput", stats.failure.cross_rack_gbps, "Gbit/s", out);
-        }
         if (wall_clock)
         {
             out << '\n';
