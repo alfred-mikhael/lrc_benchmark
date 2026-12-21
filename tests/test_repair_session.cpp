@@ -1,6 +1,8 @@
 #include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/hedged_read_strategy.h"
 #include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/delivery_scheduler.h"
+#include "src/network_conditions/background_load.h"
 #include "src/repair_session.h"
 #include "src/availability.h"
 #include "src/cluster.h"
@@ -195,6 +197,90 @@ TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
         expect_contents({start({0}, {id}).read(strategy).get(), data.shard_size()});
         EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8us);
     }
+}
+
+TEST_F(RepairSessionTest, SharedReadsAccumulateDiskTimeUntilNextTrial)
+{
+    cluster.set_disk({7, 0}, {0.001L});
+    scheduler.start(network());
+    for (size_t id : {0u, 1u})
+    {
+        RepairSession session(data, {id}, {0}, cluster, availability, scheduler, selection, disks);
+        EXPECT_EQ(session.read(strategy), data.shard({0}));
+        EXPECT_EQ(session.now(), sim_time::TimePoint{} + (id + 1) * 8us);
+    }
+    scheduler.start(network());
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{});
+}
+
+TEST_F(RepairSessionTest, SharedReadsPreserveSampledCapacityAfterCancellingATransfer)
+{
+    auto scenario = network();
+    BackgroundLoad half(0.5, 0.5, 42);
+    scenario.sample_background_load(half);
+    scheduler.start(std::move(scenario));
+    {
+        RepairSession session(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
+        ASSERT_TRUE(session.submit(RequestParameters::direct({3})));
+        EXPECT_FALSE(session.network_wait_until(session.now() + 64ns));
+    }
+    const auto cancelled_at = scheduler.now();
+    {
+        RepairSession session(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
+        ASSERT_TRUE(session.submit(RequestParameters::direct({3})));
+        ASSERT_TRUE(session.receive());
+        EXPECT_EQ(session.now(), cancelled_at + 128ns);
+    }
+}
+
+TEST_F(RepairSessionTest, SharedReadDiscardsQueuedResponsesAndPendingHedges)
+{
+    availability.fail_machine({7, 0});
+    cluster.set_disk({8, 0}, {0.0001L});
+    scheduler.start(network());
+    {
+        RepairSession session(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
+        const auto bytes = session.read(HedgedReadStrategy(code, 1));
+        expect_contents({bytes.get(), data.shard_size()});
+    }
+    const auto finished = scheduler.now();
+    EXPECT_FALSE(scheduler.network_try());
+    EXPECT_FALSE(scheduler.network_wait());
+    EXPECT_EQ(scheduler.now(), finished);
+    {
+        RepairSession session(data, {1}, {2}, cluster, availability, scheduler, selection, disks);
+        EXPECT_EQ(session.read(strategy), data.shard({2}));
+    }
+}
+
+TEST_F(RepairSessionTest, SharedReadExceptionReleasesSchedulerAndCancelsQueuedWork)
+{
+    scheduler.start(network());
+    availability.fail_machine({7, 0});
+    strategy.on_repair = [](const RepairSession &session) -> decode_status {
+        session.submit(RequestParameters::direct({1}));
+        throw std::domain_error("Stopped repair");
+    };
+    EXPECT_THROW(RepairSession(data, {0}, {0}, cluster, availability, scheduler, selection, disks)
+                     .read(strategy), std::domain_error);
+    EXPECT_FALSE(scheduler.network_wait());
+    RepairSession next(data, {0}, {1}, cluster, availability, scheduler, selection, disks);
+    EXPECT_EQ(next.read(strategy), data.shard({1}));
+}
+
+TEST_F(RepairSessionTest, SharedReadsRequireAnIdleMatchingScheduler)
+{
+    auto open = [&] {
+        return RepairSession(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
+    };
+    EXPECT_THROW(open(), std::logic_error);
+    scheduler.start(FluidNetworkModel(layout));
+    EXPECT_THROW(open(), std::invalid_argument);
+    scheduler.start(network());
+    auto first = open();
+    EXPECT_THROW(open(), std::logic_error);
+    EXPECT_THROW(scheduler.start(network()), std::logic_error);
+    EXPECT_EQ(first.read(strategy), data.shard({0}));
 }
 
 TEST_F(RepairSessionTest, ReconstructionCandidatesAreDistinctHealthyExtentHolders)

@@ -3,6 +3,7 @@
 #include "operation.h"
 #include "simulation.h"
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,7 +30,7 @@ public:
     void cancel(OperationId id);
     // Close the session at now(). Published responses remain readable, followed
     // by cancellation outcomes for pending repairs in submission order.
-    // ID waits remain valid until start() opens the next session.
+    // A shared read instead discards its responses and ID outcomes on exit.
     void cancel();
 
     // Blocking waits cannot be called from an event or computation callback.
@@ -45,10 +46,17 @@ public:
     OperationOutcome network_wait(OperationId id);
 
 private:
+    friend class RepairSession;
+    const ClusterTopology &read_topology() const;
+    void begin_read(const ClusterTopology &topology);
+    void finish_read();
+    void cancel_pending();
     std::optional<RepairReception> wait_for_reception(std::optional<sim_time::TimePoint> deadline);
     void complete(const Operation &operation, std::exception_ptr error);
     const std::optional<sim_time::Duration> computation_duration_;
-    bool started_ = false;
+    // The network borrows this same topology. An empty reference means closed.
+    std::optional<std::reference_wrapper<const ClusterTopology>> active_topology_;
+    bool reading_ = false;
     size_t next_operation_id_ = 0;
     std::map<OperationId, std::shared_ptr<Operation>> operations_;
     std::map<OperationId, OperationOutcome> outcomes_;

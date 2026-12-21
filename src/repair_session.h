@@ -15,10 +15,19 @@ class RepairStrategy;
 class RepairSession
 {
 public:
+    // Standalone read. Start a new clock and close the scheduler on exit.
     RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
                   const Cluster &cluster, const Availability &availability,
                   DeliveryScheduler &scheduler,
                   FluidNetworkModel network, MachineSelectionPolicy &selection,
+                  std::mt19937_64 &disk_rng);
+
+    // Shared read. Call scheduler.start(network) once before the first read.
+    // Destroy each session before opening the next. Its remaining work and
+    // responses are discarded, but the clock and network remain in place.
+    RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
+                  const Cluster &cluster, const Availability &availability,
+                  DeliveryScheduler &scheduler, MachineSelectionPolicy &selection,
                   std::mt19937_64 &disk_rng);
 
     ~RepairSession();
@@ -43,7 +52,7 @@ public:
     // empty when there is no more work.
     std::optional<RepairReception> network_wait() const { return scheduler.network_wait(); }
     // Consume the next reception through deadline (inclusive), measured from
-    // session start. Use now() + delay for a relative wait.
+    // scheduler start. Use now() + delay for a relative wait.
     // On timeout, return empty at the deadline without cancelling requests.
     // A past deadline only checks the queue and never moves time backwards.
     std::optional<RepairReception> network_wait_until(sim_time::TimePoint deadline) const
@@ -65,6 +74,12 @@ public:
     const std::shared_ptr<std::byte[]> output;
 
 private:
+    RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
+                  const Cluster &cluster, const Availability &availability,
+                  DeliveryScheduler &scheduler, MachineSelectionPolicy &selection,
+                  std::mt19937_64 &disk_rng, std::optional<FluidNetworkModel> network);
+
+    const bool standalone;
     DeliveryScheduler &scheduler;
     const Cluster &cluster;
     const Availability &availability;

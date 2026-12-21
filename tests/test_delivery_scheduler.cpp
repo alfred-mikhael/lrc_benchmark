@@ -1,4 +1,5 @@
 #include "placed_extent.h"
+#include "src/shard_placement.h"
 #include <type_traits>
 #include <algorithm>
 #include <stdexcept>
@@ -52,6 +53,34 @@ TEST_F(SchedulerDeliveryTest, InvalidDiskDeadlinesPublishNoWorkOrIds)
     EXPECT_EQ(id, OperationId{0});
     EXPECT_FALSE(scheduler.network_try());
     EXPECT_EQ(scheduler.network_wait(id).completed_at, sim_time::TimePoint{});
+}
+
+TEST_F(SchedulerDeliveryTest, SharedReadDropsIdOutcomesAndUnconsumedResponses)
+{
+    ReplicaCode code(1, 2);
+    EncodedExtent data(code, 8);
+    place_extent(cluster, {0}, Placement{a, c});
+    Availability availability(cluster.topology());
+    UniformMachineSelection selection(42);
+    std::mt19937_64 disks(47);
+    scheduler.start(FluidNetworkModel(cluster.topology()));
+    const auto read = [&] {
+        return RepairSession(data, {0}, {0}, cluster, availability, scheduler, selection, disks);
+    };
+    OperationId previous{};
+    {
+        auto session = read();
+        previous = session.submit(RequestParameters::direct({1})).value();
+        EXPECT_EQ(session.network_wait(previous).phase, Operation::Phase::succeeded);
+    }
+    const auto finished = scheduler.now();
+    auto next = read();
+    EXPECT_EQ(next.now(), finished);
+    EXPECT_FALSE(next.network_try());
+    EXPECT_THROW(next.network_wait(previous), std::out_of_range);
+    const auto current = next.submit(RequestParameters::direct({0})).value();
+    EXPECT_GT(current, previous);
+    EXPECT_EQ(next.receive().value().id, current);
 }
 
 TEST_F(SchedulerDeliveryTest, IdleWaitAdvancesWithoutRewinding)

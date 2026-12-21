@@ -6,9 +6,9 @@ namespace
 {
     MachineLocation select_reconstruction(const EncodedExtent &data, ExtentId extent, ShardId target,
                                           const Cluster &cluster, const Availability &availability,
-                                          const FluidNetworkModel &network, MachineSelectionPolicy &selection)
+                                          const ClusterTopology &topology, MachineSelectionPolicy &selection)
     {
-        if (&cluster.topology() != &availability.topology() || &cluster.topology() != &network.topology())
+        if (&cluster.topology() != &availability.topology() || &cluster.topology() != &topology)
             throw std::invalid_argument("Network and availability must share the cluster topology");
         data.shard(target);
         std::vector<MachineLocation> candidates;
@@ -27,17 +27,34 @@ RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId
                              const Cluster &cluster, const Availability &availability,
                              DeliveryScheduler &scheduler, FluidNetworkModel network,
                              MachineSelectionPolicy &selection, std::mt19937_64 &disk_rng)
-    : target(target), reconstruction(select_reconstruction(data, extent, target, cluster, availability, network, selection)),
+    : RepairSession(data, extent, target, cluster, availability, scheduler, selection, disk_rng, std::move(network))
+{}
+
+RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
+                             const Cluster &cluster, const Availability &availability,
+                             DeliveryScheduler &scheduler, MachineSelectionPolicy &selection,
+                             std::mt19937_64 &disk_rng)
+    : RepairSession(data, extent, target, cluster, availability, scheduler, selection, disk_rng, std::nullopt)
+{}
+
+RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
+                             const Cluster &cluster, const Availability &availability,
+                             DeliveryScheduler &scheduler, MachineSelectionPolicy &selection,
+                             std::mt19937_64 &disk_rng, std::optional<FluidNetworkModel> network)
+    : target(target), reconstruction(select_reconstruction(data, extent, target, cluster, availability,
+          network ? network->topology() : scheduler.read_topology(), selection)),
       shard_size(data.shard_size()), output(std::make_shared<std::byte[]>(shard_size)),
-      scheduler(scheduler), cluster(cluster), availability(availability), disk_rng(disk_rng),
+      standalone(network.has_value()), scheduler(scheduler), cluster(cluster), availability(availability), disk_rng(disk_rng),
       extent(extent), selection(selection), data(data)
 {
-    scheduler.start(std::move(network));
+    if (network) scheduler.start(std::move(*network));
+    else scheduler.begin_read(cluster.topology());
 }
 
 RepairSession::~RepairSession()
 {
-    scheduler.cancel();
+    if (standalone) scheduler.cancel();
+    else scheduler.finish_read();
 }
 
 MachineLocation RepairSession::locate(ShardId id) const

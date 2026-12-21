@@ -12,17 +12,41 @@ DeliveryScheduler::DeliveryScheduler(std::optional<sim_time::Duration> computati
 
 void DeliveryScheduler::start(FluidNetworkModel network)
 {
-    if (!operations_.empty())
+    if (reading_ || !operations_.empty())
         throw std::logic_error("Previous session still has pending work");
+    const auto &topology = network.topology();
     simulation_.reset(std::move(network));
     ready_.clear();
     outcomes_.clear();
-    started_ = true;
+    active_topology_ = std::cref(topology);
+}
+
+const ClusterTopology &DeliveryScheduler::read_topology() const
+{
+    if (!active_topology_ || reading_ || !operations_.empty() || !ready_.empty() || !outcomes_.empty())
+        throw std::logic_error("A shared read requires an open, idle scheduler");
+    return active_topology_->get();
+}
+
+void DeliveryScheduler::begin_read(const ClusterTopology &topology)
+{
+    // A user-defined selection policy runs between validation and attachment.
+    if (&read_topology() != &topology)
+        throw std::logic_error("Scheduler topology changed during machine selection");
+    reading_ = true;
+}
+
+void DeliveryScheduler::finish_read()
+{
+    cancel_pending();
+    ready_.clear();
+    outcomes_.clear();
+    reading_ = false;
 }
 
 OperationId DeliveryScheduler::request(detail::ResolvedRequest request)
 {
-    if (!started_)
+    if (!active_topology_)
         throw std::logic_error("Start a session before submitting requests");
     if (request.disk_delays.size() != request.sources.size())
         throw std::invalid_argument("Expected one disk delay per source");
@@ -70,7 +94,12 @@ void DeliveryScheduler::cancel(OperationId id)
 
 void DeliveryScheduler::cancel()
 {
-    started_ = false;
+    active_topology_.reset();
+    cancel_pending();
+}
+
+void DeliveryScheduler::cancel_pending()
+{
     simulation_.cancel_pending();
     // Each cancellation records its outcome and removes the active operation.
     while (!operations_.empty())
