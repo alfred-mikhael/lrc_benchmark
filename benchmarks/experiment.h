@@ -108,14 +108,14 @@ namespace benchmark
         std::mt19937_64 targets;
         std::optional<detail::RepairState> repair_state_;
         size_t operations = 0;
-        double simulated_ms = 0;
-        double wall_ms = 0;
+        sim_time::Duration simulated_total{};
+        sim_time::Duration wall_total{};
 
-        void record_operation(double simulated, double wall, decode_status status)
+        void record_operation(sim_time::Duration simulated, sim_time::Duration wall, decode_status status)
         {
             ++operations;
-            simulated_ms += simulated;
-            wall_ms += wall;
+            simulated_total += simulated;
+            wall_total += wall;
             if (status == decode_status::failure) throw detail::FailedOperation{};
         }
 
@@ -165,8 +165,8 @@ namespace benchmark
         void fail_host_of(ShardId id) { fail_host_of(ShardAddress{0, id}); }
 
         size_t operation_count() const { return operations; }
-        double simulated_latency_ms() const { return simulated_ms; }
-        double wall_clock_ms() const { return wall_ms; }
+        sim_time::Duration simulated_latency() const { return simulated_total; }
+        sim_time::Duration wall_clock_latency() const { return wall_total; }
         long double cross_rack_bytes() const
         {
             if (!repair_state_) return 0;
@@ -183,8 +183,8 @@ namespace benchmark
             const auto before = state.scheduler.now();
             const auto start = Clock::now();
             const auto result = read_shard(state, extent, target);
-            const double wall = elapsed_ms(start);
-            const double simulated = std::chrono::duration<double, std::milli>(state.scheduler.now() - before).count();
+            const auto wall = Clock::now() - start;
+            const auto simulated = state.scheduler.now() - before;
             record_operation(simulated, wall, result ? decode_status::success : decode_status::failure);
             verify_output({result.get(), extent.shard_size()}, {expected.get(), extent.shard_size()});
         }
@@ -218,7 +218,6 @@ namespace benchmark
             const auto start = Clock::now();
             const auto status = code.decode(target.shard_id, data, parity, output);
             const auto duration = Clock::now() - start;
-            const double elapsed = std::chrono::duration<double, std::milli>(duration).count();
             if (repair_state_)
             {
                 // Shared reads finish all pending work before returning. Advance
@@ -227,7 +226,7 @@ namespace benchmark
                 if (scheduler.network_wait_until(sim_time::after(scheduler.now(), duration)))
                     throw std::logic_error("Unexpected pending repair during decode");
             }
-            record_operation(elapsed, elapsed, status);
+            record_operation(duration, duration, status);
             verify_output(output, {expected.get(), bytes});
         }
 
@@ -318,10 +317,11 @@ namespace benchmark
 
             void record(const Trial &trial)
             {
-                const double ms = trial.simulated_latency_ms();
+                using Milliseconds = std::chrono::duration<double, std::milli>;
+                const double ms = Milliseconds(trial.simulated_latency()).count();
                 const auto traffic = trial.cross_rack_bytes();
                 simulated.push_back(ms);
-                wall.push_back(trial.wall_clock_ms());
+                wall.push_back(Milliseconds(trial.wall_clock_latency()).count());
                 bytes.push_back(traffic);
                 // One sample per trial, including computation and disk time.
                 // A zero-duration attempt has no defined throughput.

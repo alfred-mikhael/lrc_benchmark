@@ -10,6 +10,7 @@
 namespace
 {
     using benchmark::Options;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
 
     TEST(ExperimentConfiguration, ShortFormRequiresPlacementForExtentZero)
     {
@@ -251,19 +252,20 @@ namespace
 
     TEST_F(DecodeMeasurement, SumsOnlyOperationsAndReportsTheReturnedStatistics)
     {
-        double total = 0;
+        sim_time::Duration total{};
         auto result = measure("Pair", options, code, [&](benchmark::Trial &trial) {
             trial.decode(ShardId{0});
-            const auto first = trial.simulated_latency_ms();
+            const auto first = trial.simulated_latency();
             trial.fail_host_of({0, 0});
             trial.decode();
             EXPECT_EQ(trial.operation_count(), 2u);
-            total = trial.simulated_latency_ms();
+            total = trial.simulated_latency();
+            EXPECT_EQ(total, trial.wall_clock_latency());
             EXPECT_GE(total, first);
         });
         EXPECT_EQ(result.measured(), 1u);
         EXPECT_EQ(result.success_rate(), 1);
-        EXPECT_EQ(result.success.simulated.mean, total);
+        EXPECT_DOUBLE_EQ(result.success.simulated.mean, Milliseconds(total).count());
         EXPECT_EQ(result.success.cross_rack_bytes.mean, 0);
         EXPECT_EQ(result.success.simulated.mean, result.success.wall_clock.mean);
         EXPECT_EQ(result.failure.simulated.count, 0u);
@@ -316,7 +318,7 @@ namespace
         place_extent(cluster, {0}, 2, SequentialPlacement{});
         cluster.set_disk({0, 0}, {0.001L});
         auto network = benchmark::make_network(cluster.topology(), 1, 2);
-        double total = 0;
+        sim_time::Duration total{};
         auto result = measure(options, cluster, network, DirectStrategy(code), [&](benchmark::Trial &trial) {
             auto &scheduler = trial.repair_state().scheduler;
             trial.repair(ShardId{0});
@@ -324,11 +326,11 @@ namespace
             trial.fail_host_of({0, 0});
             trial.decode();
             trial.repair();
-            total = std::chrono::duration<double, std::milli>(scheduler.now() - sim_time::TimePoint{}).count();
+            total = scheduler.now() - sim_time::TimePoint{};
             EXPECT_EQ(trial.operation_count(), 3u);
-            EXPECT_NEAR(total, trial.simulated_latency_ms(), 1e-9);
+            EXPECT_EQ(total, trial.simulated_latency());
         });
-        EXPECT_NEAR(result.success.simulated.mean, total, 1e-9);
+        EXPECT_DOUBLE_EQ(result.success.simulated.mean, Milliseconds(total).count());
         EXPECT_EQ(result.success.cross_rack_bytes.mean, 0);
     }
 
