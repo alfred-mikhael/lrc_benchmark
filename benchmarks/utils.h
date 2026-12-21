@@ -89,7 +89,7 @@ namespace benchmark
     static_assert(BENCHMARK_NODES_PER_RACK > 0);
     static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
 
-    struct DiskProfile
+    struct DiskPreset
     {
         std::string_view name;
         long double mean; // Decimal kB/us. See readme.md for drive specifications.
@@ -104,11 +104,11 @@ namespace benchmark
     };
 
     // Fit the 1 MiB read p90 and p99 targets in readme.md at fixed mean throughput.
-    inline constexpr DiskProfile disk_profiles[] = {
+    inline constexpr DiskPreset disk_profiles[] = {
         {"off", 0, 0}, {"slow", 0.270L, 2.0357L},
         {"med", 0.560L, 1.1065L}, {"fast", 14.0L, 2.2604L}};
 
-    inline DiskProfile parse_disk_profile(std::string_view name)
+    inline DiskPreset parse_disk_profile(std::string_view name)
     {
         for (auto profile : disk_profiles)
             if (profile.name == name)
@@ -143,7 +143,7 @@ namespace benchmark
         uint64_t target_seed = BENCHMARK_TARGET_SEED;
         uint64_t data_seed = BENCHMARK_DATA_SEED;
         uint64_t disk_seed = BENCHMARK_DISK_SEED;
-        DiskProfile disk = disk_profiles[0];
+        DiskPreset disk = disk_profiles[0];
     };
 
     inline size_t parse_positive_integer(std::string_view value)
@@ -390,11 +390,11 @@ namespace benchmark
 
     inline StorageConditions make_conditions(const ClusterTopology &topology,
                                              uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED,
-                                             DiskProfile disk = disk_profiles[0],
+                                             DiskPreset disk = disk_profiles[0],
                                              uint64_t disk_seed = BENCHMARK_DISK_SEED)
     {
         StorageConditions conditions(topology, {}, availability_seed, disk_seed,
-                                     {true, disk.mean, disk.variance()});
+                                     {true, {disk.mean, disk.variance()}});
         size_t machines = 0;
         for (const auto &[id, nodes] : topology.racks())
             machines += nodes.size();
@@ -410,7 +410,7 @@ namespace benchmark
 
     // Returned models borrow the layout, so it must survive the factory call.
     StorageConditions make_conditions(const ClusterTopology &&, uint64_t = BENCHMARK_AVAILABILITY_SEED,
-                                      DiskProfile = disk_profiles[0], uint64_t = BENCHMARK_DISK_SEED) = delete;
+                                      DiskPreset = disk_profiles[0], uint64_t = BENCHMARK_DISK_SEED) = delete;
     FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
 
     inline ShardId choose_offline_target(StorageConditions &conditions,

@@ -125,7 +125,7 @@ TEST_F(RepairSessionTest, HealthyReadsUseLocalTransfersWithoutSelection)
 TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
 {
     StorageConditions disks(layout);
-    disks.set_machine_info({7, 0}, {true, 0.001L});
+    disks.set_machine_info({7, 0}, {true, {0.001L}});
     for (size_t id = 0; id < 4; ++id)
         disks.add_shard({{0}, {id}}, {{7}, {0}});
     for (size_t id : {0u, 1u})

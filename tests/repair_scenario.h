@@ -27,7 +27,7 @@ struct RepairScenario
         for (size_t i = 0; i < count; ++i)
         {
             const MachineLocation location{{i % racks}, {i}};
-            storage.set_machine_info(location, {true, 0.001L / (reverse ? count - i : i + 1)});
+            storage.set_machine_info(location, {true, {0.001L / (reverse ? count - i : i + 1)}});
             storage.add_shard({{0}, {i}}, location);
         }
     }

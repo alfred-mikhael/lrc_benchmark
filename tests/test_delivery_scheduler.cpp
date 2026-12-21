@@ -230,7 +230,7 @@ TEST_F(SchedulerDeliveryTest, ResolvedRequestRetainsCallerBuffersWithoutCopyingB
 TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 {
     StorageConditions disks(layout);
-    disks.set_machine_info(b, {true, 0.25L});
+    disks.set_machine_info(b, {true, {0.25L}});
     PlacedExtent extent(disks, {c, a, b});
     auto session = extent.start(scheduler, network());
     const auto first = session.submit(RequestParameters::direct({1})).value();

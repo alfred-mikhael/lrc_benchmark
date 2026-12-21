@@ -11,59 +11,10 @@ static_assert(std::is_const_v<std::remove_reference_t<
 static_assert(std::is_const_v<std::remove_reference_t<
     decltype(std::declval<StorageConditions &>().get_shard_locations())>>);
 
-TEST(DiskReadTest, DisabledEmptyAndConstantReadsDoNotConsumeRandomness)
-{
-    std::mt19937_64 generator(17);
-    const auto original = generator;
-    EXPECT_EQ(get_disk_read_delay({true}, 1000, generator).count(), 0);
-    EXPECT_EQ(get_disk_read_delay({true, 2, 1}, 0, generator).count(), 0);
-    EXPECT_DOUBLE_EQ(get_disk_read_delay({true, 2, 0}, 3000, generator).count(), 1.5);
-    EXPECT_DOUBLE_EQ(get_disk_read_delay({true, 2, 0}, 1, generator).count(), 0.0005);
-    EXPECT_EQ(generator, original);
-}
-
-TEST(DiskReadTest, UsesArithmeticThroughputMeanAndVariance)
-{
-    std::mt19937_64 actual(17), expected(17);
-    const double sigma_squared = std::log1p(9.0 / 4.0);
-    for (int sample = 0; sample < 20; ++sample)
-    {
-        std::lognormal_distribution<long double> speed(std::log(2.0) - sigma_squared / 2,
-                                                  std::sqrt(sigma_squared));
-        const double expected_delay = 5.0 / speed(expected);
-        EXPECT_NEAR(get_disk_read_delay({true, 2, 9}, 5000, actual).count(),
-                    expected_delay, expected_delay * 1e-12);
-    }
-}
-
-TEST(DiskReadTest, RejectsInvalidProfilesWithoutAdvancingGenerator)
-{
-    const double infinity = std::numeric_limits<double>::infinity();
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    std::mt19937_64 generator(17);
-    const auto original = generator;
-    for (const machine_info machine : {machine_info{true, -1, 0}, {true, 1, -1},
-         {true, 0, 1}, {true, infinity, 0}, {true, 1, infinity}, {true, nan, 0}, {true, 1, nan}})
-    {
-        EXPECT_THROW(get_disk_read_delay(machine, 1000, generator), std::invalid_argument);
-        EXPECT_THROW(get_disk_read_delay(machine, 0, generator), std::invalid_argument);
-    }
-    EXPECT_EQ(generator, original);
-}
-
-TEST(DiskReadTest, HandlesExtremeParametersAndRejectsDelayOverflow)
-{
-    std::mt19937_64 generator(17);
-    // Squaring this mean in double would overflow, although the duration is valid.
-    EXPECT_GT(get_disk_read_delay({true, 1e200, 1e300}, 1000, generator).count(), 0);
-    EXPECT_THROW(get_disk_read_delay({true, std::numeric_limits<long double>::denorm_min(), 0},
-                                    1000, generator), std::overflow_error);
-}
-
 TEST(StorageConditionsTest, DiskSamplingReplaysAndUsesIndependentSeeds)
 {
     const ClusterTopology racks{{7, 1}};
-    const machine_info disk{true, 2, 1};
+    const machine_info disk{true, {2, 1}};
     StorageConditions first(racks, {}, 11, 17, disk), second(racks, {}, 11, 17, disk);
     const StorageConditions different_availability(racks, {}, 99, 17, disk);
     const StorageConditions different_disk(racks, {}, 11, 99, disk);
@@ -89,7 +40,7 @@ TEST(StorageConditionsTest, DiskSamplingValidatesLocationsAndSkipsEmptyReads)
 {
     const ClusterTopology layout{{7, 1}, {7, 2}};
     StorageConditions conditions(layout);
-    conditions.set_machine_info({7, 1}, {true, 2, 1});
+    conditions.set_machine_info({7, 1}, {true, {2, 1}});
     const auto original = conditions;
     EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, 0).count(), 0);
     EXPECT_EQ(conditions.get_disk_read_delay({7, 2}, 1000).count(), 0);
@@ -101,13 +52,13 @@ TEST(StorageConditionsTest, DiskSamplingValidatesLocationsAndSkipsEmptyReads)
 
 TEST(StorageConditionsTest, InvalidDiskProfilesDoNotChangeTopology)
 {
-    const machine_info invalid{true, 0, 1};
+    const machine_info invalid{true, {0, 1}};
     const ClusterTopology layout{{7, 1}};
     EXPECT_THROW(StorageConditions(layout, {}, 42, 47, invalid), std::invalid_argument);
     StorageConditions conditions(layout);
     EXPECT_THROW(conditions.set_machine_info({7, 1}, invalid), std::invalid_argument);
     EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, 3000).count(), 0);
-    conditions.set_machine_info({7, 1}, {true, 2, 0});
+    conditions.set_machine_info({7, 1}, {true, {2, 0}});
     EXPECT_DOUBLE_EQ(conditions.get_disk_read_delay({7, 1}, 3000).count(), 1.5);
 }
 

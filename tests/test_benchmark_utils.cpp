@@ -286,8 +286,8 @@ TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
         for (const auto &[rack_id, rack] : storage.get_racks())
             for (const auto &[id, machine] : rack.nodes)
             {
-                EXPECT_EQ(machine.disk_read_mean, mean);
-                EXPECT_EQ(machine.disk_read_var, options.disk.variance());
+                EXPECT_EQ(machine.disk.mean, mean);
+                EXPECT_EQ(machine.disk.variance, options.disk.variance());
             }
     }
 }
@@ -295,7 +295,7 @@ TEST(BenchmarkOptionsTest, DiskReadsDefaultToOffAndApplyToEveryMachine)
 TEST(BenchmarkOptionsTest, OneMiBReadLatencyMatchesFittedPercentiles)
 {
     // For lognormal throughput, reciprocal throughput has the same log variance.
-    auto latency_ms = [](benchmark::DiskProfile disk, long double z) {
+    auto latency_ms = [](benchmark::DiskPreset disk, long double z) {
         const auto v = std::log1p(disk.variance() / (disk.mean * disk.mean));
         return 1.048576L / disk.mean * std::exp(v / 2 + z * std::sqrt(v));
     };
