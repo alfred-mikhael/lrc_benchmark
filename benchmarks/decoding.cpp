@@ -1,113 +1,69 @@
 #include "experiment.h"
-#include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
-#include <memory>
+#include "src/codes/reed_solomon/reed_solomon.h"
+#include <algorithm>
+#include <utility>
 
 namespace
 {
     using namespace benchmark;
-    std::vector<shard> make_shards(const ErasureCode &code, size_t extent_size, uint64_t seed)
+
+    void measure_decoding(std::string_view label, Options &options, const Cluster &cluster,
+                          const ErasureCode &code)
     {
-        const size_t data_count = code.num_data_shards();
-        const size_t bytes = padded_shard_bytes(extent_size, code.get_layout_info());
-        std::vector<shard> buffers;
-        buffers.reserve(shard_count(code));
-        size_t remaining = extent_size;
-        std::mt19937_64 generator(seed);
-        std::vector<std::span<const std::byte>> data;
-        std::vector<std::span<std::byte>> parity;
-        for (size_t id = 0; id < shard_count(code); ++id)
-        {
-            auto buffer = std::make_shared<std::byte[]>(bytes);
-            buffers.push_back({ShardId{id}, buffer, bytes});
-            if (id >= data_count)
-            {
-                parity.emplace_back(buffer.get(), bytes);
-                continue;
-            }
-            const size_t used = std::min(remaining, bytes);
-            for (size_t offset = 0; offset < used; ++offset)
-                buffer[offset] = static_cast<std::byte>(generator() & 255);
-            remaining -= used;
-            data.push_back(buffers.back().view());
-        }
-        code.encode(data, parity);
-        return buffers;
+        size_t expected_failures = 0;
+        const auto results = measure(label, options, cluster, code, [&](Trial &trial) {
+            const auto target = trial.select_target();
+            if (!target) return;
+
+            // Each available shard is a helper because the target is offline.
+            const auto helpers = std::ranges::count_if(cluster.get_shard_locations(), [&](const auto &entry) {
+                return trial.availability.available(entry.second);
+            });
+            const bool recoverable = std::cmp_greater_equal(helpers, code.num_data_shards());
+            if (!recoverable) ++expected_failures;
+            trial.decode(*target);
+            if (!recoverable) throw std::runtime_error("Decoded with fewer than k helpers");
+        });
+        // Failed decodes end the callback, so check for unexpected failures here.
+        if (results.failure.simulated.count != expected_failures)
+            throw std::runtime_error("Reed-Solomon decoding failed with at least k helpers");
     }
 
-    struct Helpers
+    void run_experiment(Options &options)
     {
-        std::vector<shard> data;
-        std::vector<shard> parity;
-    };
+        auto &args = options.args;
+        const auto data = get_positive<uint8_t>(args, "data", BENCHMARK_DATA_SHARDS, "Data shards");
+        const auto parity = get_positive<uint8_t>(args, "parity", 4, "Parity shards");
+        const auto cauchy = get(args, "cauchy", false, "Use Cauchy Reed-Solomon");
+        const auto nodes = get_positive(args, "nodes-per-rack", options.nodes_per_rack, "Machines per rack");
+        const size_t shards = data + parity;
+        const auto machine_failure = get(args, "node-failure", 2.0 / shards, "Machine failure probability");
+        const auto rack_failure = get(args, "rack-failure", 0.0, "Rack failure probability");
+        if (!finish_parameters(args)) return;
 
-    Helpers select_helpers(const Cluster &cluster, const Availability &availability,
-                           const std::vector<shard> &buffers, size_t data_count)
-    {
-        Helpers helpers;
-        for (size_t id = 0; id < buffers.size(); ++id)
-        {
-            if (availability.available(cluster.locate({0, id})))
-            {
-                auto &destination = id < data_count ? helpers.data : helpers.parity;
-                destination.push_back(buffers[id]);
-            }
-        }
-        return helpers;
-    }
+        if (shards > 256) throw std::invalid_argument("Data and parity shards must total at most 256");
+        if (machine_failure == 0 && rack_failure == 0)
+            throw std::invalid_argument("Automatic decoding requires a positive failure probability");
+        options.failures = FailureProbability{machine_failure, rack_failure};
 
-    void measure_decode(const ErasureCode &code, const Helpers &helpers, ShardId target,
-                        std::span<const std::byte> expected, Measurements &measurements)
-    {
-        std::vector<std::byte> output(expected.size()); // Exclude output allocation/zeroing.
-        const auto start = Clock::now();
-        const auto status = code.decode(target, helpers.data, helpers.parity, output);
-        const double duration = elapsed_ms(start);
-        const bool recoverable = helpers.data.size() + helpers.parity.size() >= code.num_data_shards();
-        if ((status == decode_status::success) != recoverable)
-            throw std::runtime_error("Reed-Solomon decoding status contradicts available helper count");
-        if (status == decode_status::failure)
+        // Use exactly one machine per shard, including a partial final rack.
+        auto cluster = make_cluster(make_topology(shards, nodes));
+        place_extent(cluster, {0}, shards, RoundRobinPlacement{});
+        if (cauchy)
         {
-            measurements.failure.push_back(duration);
-            return;
+            CauchyReedSolomonCode code(data, parity, 8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);
+            measure_decoding("Cauchy Reed-Solomon decoding", options, cluster, code);
         }
-        measurements.success.push_back(duration);
-        verify_output(output, expected);
-    }
-
-    void run_benchmark(const ExampleOptions &options)
-    {
-        const auto implementation = make_code(options);
-        const auto &code = *implementation;
-        const size_t data_count = code.num_data_shards();
-        const auto buffers = make_shards(code, options.extent_size, options.data_seed);
-        const auto cluster = make_cluster(make_topology(buffers.size(), options.nodes_per_rack), buffers.size());
-        std::mt19937_64 availability_rng(options.availability_seed);
-        std::mt19937_64 target_generator(options.target_seed);
-        Measurements measurements(options.repetitions);
-        for (size_t trial = 0; trial < options.repetitions; ++trial)
+        else
         {
-            const auto [target, availability] = choose_offline_target(
-                cluster, data_count, {options.node_failure, options.rack_failure},
-                availability_rng, target_generator, measurements.time_steps);
-            const auto helpers = select_helpers(cluster, availability, buffers, data_count);
-            measure_decode(code, helpers, target, buffers[target.id].view(), measurements);
+            ReedSolomonCode code(data, parity, options.thread_count);
+            measure_decoding("Reed-Solomon decoding", options, cluster, code);
         }
-        std::cout << "Decoding only: includes validation, helper selection inside decode, and scratch allocation;"
-                     " excludes delivery, encoding, output zeroing, and verification.\n";
-        print_summary(options.code == "cauchy" ? "Cauchy Reed-Solomon decoding" : "Reed-Solomon decoding", code, measurements, options);
     }
 }
 
 int main(int argc, char **argv)
 {
-    return benchmark::run(argc, argv, [](Options &config)
-    {
-        const auto options = example_options(config, false);
-        if (!finish_parameters(config.args)) return;
-        std::cout << "Threads: " << options.thread_count << '\n';
-        if (options.code == "cauchy")
-            std::cout << "Cauchy layout: w=8, strips=" << BENCHMARK_CAUCHY_STRIPS << '\n';
-        run_benchmark(options);
-    });
+    return benchmark::run(argc, argv, run_experiment);
 }

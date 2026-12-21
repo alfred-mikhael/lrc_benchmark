@@ -184,7 +184,7 @@ namespace benchmark
             const auto start = Clock::now();
             const auto result = read_shard(state, extent, target);
             const double wall = elapsed_ms(start);
-            const double simulated = elapsed_ms(before, state.scheduler.now());
+            const double simulated = std::chrono::duration<double, std::milli>(state.scheduler.now() - before).count();
             record_operation(simulated, wall, result ? decode_status::success : decode_status::failure);
             verify_output({result.get(), extent.shard_size()}, {expected.get(), extent.shard_size()});
         }

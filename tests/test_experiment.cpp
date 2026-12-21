@@ -324,7 +324,7 @@ namespace
             trial.fail_host_of({0, 0});
             trial.decode();
             trial.repair();
-            total = benchmark::elapsed_ms(sim_time::TimePoint{}, scheduler.now());
+            total = std::chrono::duration<double, std::milli>(scheduler.now() - sim_time::TimePoint{}).count();
             EXPECT_EQ(trial.operation_count(), 3u);
             EXPECT_NEAR(total, trial.simulated_latency_ms(), 1e-9);
         });

@@ -107,6 +107,37 @@ For Reed–Solomon and Cauchy, decoding starts after the first `k` arrivals.
 
 ## Building and running
 
+### Decoding benchmark
+
+```sh
+make build/benchmarks/decoding
+build/benchmarks/decoding --help
+build/benchmarks/decoding --data 4 --parity 3 --extent-size 4096 --repetitions 10 --seed 42
+build/benchmarks/decoding --cauchy --data 4 --parity 3 --extent-size 4096 --repetitions 10 --seed 42
+bash tests/test_decoding.sh
+```
+
+The default code is Reed–Solomon. Add `--cauchy` for the Cauchy variant
+with 8-bit symbols and 8 strips (adjustable at build time with
+`BENCHMARK_CAUCHY_STRIPS`). Both use 12 data and 4 parity shards by default.
+Each count must be positive and their sum cannot exceed 256.
+
+The benchmark places one shard per machine, round-robin across racks of
+up to `--nodes-per-rack` machines (default 4). The default `--node-failure`
+probability is 2 divided by the total shard count. `--rack-failure` defaults
+to zero. Both probabilities must be in [0, 1] and at least one must be positive.
+Each trial selects an unavailable data shard uniformly. Attempts without a
+target are retried, up to 1,000 attempts per requested trial.
+
+Only the call to `decode()` is timed. Encoding, collecting available helpers,
+zeroing the output and verifying bytes are excluded. The benchmark checks that
+decoding succeeds exactly when at least as many helpers as data shards are
+available. Simulated latency equals decode time. Use `--wall-clock` to print
+the wall-clock summary too. Use `--threads` to set the coding thread count
+and `--seed` to replay the data, outages and targets.
+
+### End-to-end benchmark
+
 ```sh
 make test
 make benchmark
@@ -122,13 +153,8 @@ includes endpoint selection, output clearing, disk sampling, event processing,
 computation and cleanup. Encoding, failure and background sampling, scenario
 copying and byte verification happen outside the timer.
 
-`build/benchmarks/decoding` measures only `decode()`; use `--cauchy` to select
-Cauchy. It includes validation and scratch allocation inside decoding, but
-excludes delivery, encoding, output allocation/zeroing, and verification. Network
-and selection options do not affect this compute-only path.
-
-Both executables accept `-n threads`, `-d data`, `-p parity`, `-e extent_bytes`,
-and the options below, except that disk options require the end-to-end benchmark.
+The end-to-end executable accepts `-n threads`, `-d data`, `-p parity`, `-e extent_bytes`,
+and the options below.
 `-n` controls coding computation threads. Replica requires one data shard. Cauchy's strip count defaults to 8 and
 can be changed with `BENCHMARK_CAUCHY_STRIPS` at compilation.
 
@@ -196,7 +222,6 @@ seed reproduces disk samples given the same read order and standard library.
 build/benchmarks/e2e rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0 --disk-read med --disk-seed 47
 build/benchmarks/e2e cauchy -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0.5
 build/benchmarks/e2e replica -p 3 -e 1024 --repetitions 10 --nodes-per-rack 2
-build/benchmarks/decoding --cauchy -d 4 -p 3 -e 4096 --repetitions 10
 ```
 
 The summary records dimensions, topology grouping, threads, seeds, failure
