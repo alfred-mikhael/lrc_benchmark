@@ -20,8 +20,6 @@ namespace benchmark
         uint64_t seed = BENCHMARK_SEED;
         size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         bool wall_clock = false;
-        std::reference_wrapper<std::ostream> output = std::cout;
-        std::function<Clock::time_point()> now = Clock::now;
 
         // Used only when measure builds a single-extent cluster for the caller.
         size_t racks = 4;
@@ -104,7 +102,6 @@ namespace benchmark
     {
         std::mt19937_64 targets;
         std::optional<detail::RepairState> repair_state_;
-        const Options &options;
         size_t operations = 0;
         double simulated_ms = 0;
         double wall_ms = 0;
@@ -126,9 +123,10 @@ namespace benchmark
         Trial(const detail::TrialContext &&, size_t, size_t = 0) = delete;
         Trial(const detail::TrialContext &context, size_t index, size_t retry = 0)
             : targets(stream_seed(context.options.seed, Stream::target, index, retry)),
-              options(context.options), cluster(context.cluster), code(context.code), extents(context.extents),
+              cluster(context.cluster), code(context.code), extents(context.extents),
               availability(cluster.topology())
         {
+            const auto &options = context.options;
             std::mt19937_64 outages(stream_seed(options.seed, Stream::outages, index, retry));
             std::visit([&](auto failures) { availability.sample_failures(failures, outages); }, options.failures);
         }
@@ -180,9 +178,9 @@ namespace benchmark
                 helpers.push_back({id, extent.shard(id), bytes});
             }
             std::vector<std::byte> output(bytes);
-            const auto start = options.now();
+            const auto start = Clock::now();
             const auto status = code.decode(target.shard_id, data, parity, output);
-            const double elapsed = elapsed_ms(start, options.now());
+            const double elapsed = elapsed_ms(start);
             record_operation(elapsed, elapsed, status);
             verify_output(output, {expected.get(), bytes});
         }
@@ -304,7 +302,7 @@ namespace benchmark
             }
             stats.success = {summarize(simulated.success), summarize(wall.success)};
             stats.failure = {summarize(simulated.failure), summarize(wall.failure)};
-            print_summary(stats, options.wall_clock, options.output.get());
+            print_summary(stats, options.wall_clock, std::cout);
             return stats;
         }
     }
@@ -376,7 +374,6 @@ namespace benchmark
         try
         {
             auto options = parse_options(argc, argv);
-            options.output = out;
             omp_set_dynamic(0);
             omp_set_num_threads(options.thread_count);
             experiment(options);

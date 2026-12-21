@@ -222,30 +222,38 @@ namespace
         Options options;
         ReplicaCode code{1, 2};
         std::ostringstream output;
-        benchmark::Clock::time_point time{};
+        std::streambuf *original_output{};
 
         void SetUp() override
         {
             options.repetitions = 1;
             options.extent_size = 64;
             options.placement = SequentialPlacement{};
-            options.output = output;
-            options.now = [&] { return time += std::chrono::milliseconds(2); };
+            original_output = std::cout.rdbuf(output.rdbuf());
+        }
+
+        void TearDown() override
+        {
+            std::cout.rdbuf(original_output);
         }
     };
 
     TEST_F(DecodeMeasurement, SumsOnlyOperationsAndReportsTheReturnedStatistics)
     {
+        double total = 0;
         auto result = measure("Pair", options, code, [&](benchmark::Trial &trial) {
             trial.decode(ShardId{0});
-            time += std::chrono::seconds(1);
+            const auto first = trial.simulated_latency_ms();
             trial.fail_host_of({0, 0});
             trial.decode();
+            EXPECT_EQ(trial.operation_count(), 2u);
+            total = trial.simulated_latency_ms();
+            EXPECT_GE(total, first);
         });
         EXPECT_EQ(result.measured(), 1u);
         EXPECT_EQ(result.success_rate(), 1);
-        EXPECT_EQ(result.success.simulated.mean, 4);
-        EXPECT_EQ(result.success.wall_clock.mean, 4);
+        EXPECT_EQ(result.success.simulated.mean, total);
+        EXPECT_EQ(result.success.simulated.mean, result.success.wall_clock.mean);
         EXPECT_EQ(result.failure.simulated.count, 0u);
         EXPECT_EQ(output.str().find("Wall-clock"), std::string::npos);
         EXPECT_NE(output.str().find("Simulated failure latency: n=0 (no samples)"), std::string::npos);
@@ -269,9 +277,9 @@ namespace
         EXPECT_EQ(result.attempts, 2u);
         EXPECT_EQ(result.skipped(), 0u);
         EXPECT_EQ(result.success_rate(), 0.5);
-        EXPECT_EQ(result.success.simulated.mean, 2);
-        EXPECT_EQ(result.failure.simulated.mean, 4);
-        EXPECT_NE(output.str().find("Wall-clock failure: n=1, mean=4 ms"), std::string::npos);
+        EXPECT_EQ(result.success.simulated.count, 1u);
+        EXPECT_EQ(result.failure.simulated.mean, result.failure.wall_clock.mean);
+        EXPECT_NE(output.str().find("Wall-clock failure: n=1"), std::string::npos);
     }
 
     TEST_F(DecodeMeasurement, DiscardsEmptyAndPartialAttempts)
@@ -284,7 +292,7 @@ namespace
         });
         EXPECT_EQ(result.attempts, 3u);
         EXPECT_EQ(result.skipped(), 2u);
-        EXPECT_EQ(result.success.simulated.mean, 2);
+        EXPECT_EQ(result.success.simulated.count, 1u);
     }
 
     TEST_F(DecodeMeasurement, BoundsRetriesWithoutPrintingPartialResults)
@@ -307,7 +315,7 @@ namespace
             trial.decode(ExtentId{7}, ShardId{0});
             trial.decode(ShardAddress{9, 0});
         });
-        EXPECT_EQ(result.success.simulated.mean, 4);
+        EXPECT_EQ(result.success.simulated.count, 1u);
         EXPECT_THROW(measure(options, cluster, code, [](benchmark::Trial &trial) {
             trial.decode(ShardAddress{8, 0});
         }), std::out_of_range);

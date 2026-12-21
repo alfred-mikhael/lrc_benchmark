@@ -243,9 +243,9 @@ namespace benchmark
         return units * layout.pad_to;
     }
 
-    inline double elapsed_ms(Clock::time_point start, Clock::time_point end = Clock::now())
+    inline double elapsed_ms(Clock::time_point start)
     {
-        return std::chrono::duration<double, std::milli>(end - start).count();
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
 
     inline double percentile(const std::vector<double> &sorted, double fraction)
