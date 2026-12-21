@@ -4,6 +4,30 @@
 
 namespace benchmark
 {
+    inline void read_failure_parameters(Options &options)
+    {
+        auto &args = options.args;
+        const FailureCount counts{
+            get<size_t>(args, "node-failures", 0, "Exact node failures outside failed racks"),
+            get<size_t>(args, "rack-failures", 0, "Exact rack failures")};
+        const FailureProbability probabilities{
+            get(args, "node-failure-probability", 0.0, "Failure probability per node"),
+            get(args, "rack-failure-probability", 0.0, "Failure probability per rack")};
+
+        if (probabilities.machine != 0 || probabilities.rack != 0)
+        {
+            if (counts.machines || counts.racks)
+                throw std::invalid_argument("Choose either exact failure counts or failure probabilities");
+            options.failures = probabilities;
+        }
+        else
+        {
+            if (!args.help && !counts.machines && !counts.racks)
+                throw std::invalid_argument("Automatic target selection needs an outage. Try --node-failures 1");
+            options.failures = counts;
+        }
+    }
+
     // Both examples repair a single extent with one machine per shard.
     inline std::pair<uint8_t, uint8_t> read_example_parameters(Options &options, std::string_view code)
     {
@@ -17,11 +41,7 @@ namespace benchmark
             throw std::invalid_argument("Azure LRC requires 12 data and 4 parity shards");
 
         options.nodes_per_rack = get_positive(args, "nodes-per-rack", options.nodes_per_rack, "Machines per rack");
-        const auto machine = get(args, "node-failure", 2.0 / (data + parity), "Machine failure probability");
-        const auto rack = get(args, "rack-failure", 0.0, "Rack failure probability");
-        if (machine == 0 && rack == 0)
-            throw std::invalid_argument("Automatic target selection requires a positive failure probability");
-        options.failures = FailureProbability{machine, rack};
+        read_failure_parameters(options);
         return {data, parity};
     }
 

@@ -9,7 +9,7 @@ namespace
 {
     auto dimensions(std::initializer_list<const char *> arguments)
     {
-        std::vector<const char *> argv{"benchmark"};
+        std::vector<const char *> argv{"benchmark", "--node-failures", "1"};
         argv.insert(argv.end(), arguments);
         auto options = benchmark::parse_options(argv.size(), argv.data());
         auto code = get(options.args, "code", "rs");
@@ -29,7 +29,7 @@ TEST(BenchmarkOptionsTest, ParsesDimensionsAndCodeInEitherOrder)
     EXPECT_THROW(dimensions({"--code", "replica", "--data", "2"}), std::invalid_argument);
     EXPECT_THROW(dimensions({"--code", "azure", "--parity", "2"}), std::invalid_argument);
     EXPECT_THROW(dimensions({"--data", "255", "--parity", "2"}), std::invalid_argument);
-    EXPECT_THROW(dimensions({"--node-failure", "0", "--rack-failure", "0"}), std::invalid_argument);
+    EXPECT_THROW(dimensions({"--node-failure-probability", "0.2"}), std::invalid_argument);
     EXPECT_THROW(dimensions({"--disk-read", "fast"}), std::invalid_argument);
 }
 

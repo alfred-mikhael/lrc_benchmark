@@ -112,8 +112,8 @@ For Reed–Solomon and Cauchy, decoding starts after the first `k` arrivals.
 ```sh
 make build/benchmarks/decoding
 build/benchmarks/decoding --help
-build/benchmarks/decoding --data 4 --parity 3 --extent-size 4096 --repetitions 10 --seed 42
-build/benchmarks/decoding --cauchy --data 4 --parity 3 --extent-size 4096 --repetitions 10 --seed 42
+build/benchmarks/decoding --data 4 --parity 3 --extent-size 4096 --node-failures 1 --repetitions 10 --seed 42
+build/benchmarks/decoding --cauchy --data 4 --parity 3 --extent-size 4096 --node-failures 1 --repetitions 10 --seed 42
 bash tests/test_decoding.sh
 ```
 
@@ -123,9 +123,21 @@ with 8-bit symbols and 8 strips (adjustable at build time with
 Each count must be positive and their sum cannot exceed 256.
 
 The benchmark places one shard per machine, round-robin across racks of
-up to `--nodes-per-rack` machines (default 4). The default `--node-failure`
-probability is 2 divided by the total shard count. `--rack-failure` defaults
-to zero. Both probabilities must be in [0, 1] and at least one must be positive.
+up to `--nodes-per-rack` machines (default 4). Both examples accept these failure options.
+All four default to zero.
+
+| Option | Meaning |
+|---|---|
+| `--rack-failures` | Exact number of distinct racks to take offline |
+| `--node-failures` | Exact number of additional nodes to take offline outside those racks |
+| `--rack-failure-probability` | Independent probability of failure for each rack, from 0 to 1 |
+| `--node-failure-probability` | Independent probability of failure for each node, from 0 to 1 |
+
+Choose either exact counts or probabilities. Set at least one value above
+zero so the benchmark can select an offline data shard. For example, use
+`--node-failures 1` for a single outage or `--node-failure-probability 0.1`
+for a 10% chance of failure per node.
+
 Each trial selects an unavailable data shard uniformly. Attempts without a
 target are retried, up to 1,000 attempts per requested trial.
 
@@ -143,14 +155,14 @@ make test
 make benchmark
 bash tests/test_e2e.sh
 build/benchmarks/e2e --help
-build/benchmarks/e2e --code rs --strategy rack-aggregation --extent-size 4096 --repetitions 10
-build/benchmarks/e2e --code cauchy --strategy hedged --extra-reads 2 --extent-size 4096 --repetitions 10
-build/benchmarks/e2e --code azure --strategy local --extent-size 4096 --repetitions 10
-build/benchmarks/e2e --code replica --parity 3 --strategy direct --extent-size 4096 --repetitions 10
+build/benchmarks/e2e --code rs --strategy rack-aggregation --extent-size 4096 --node-failures 1 --repetitions 10
+build/benchmarks/e2e --code cauchy --strategy hedged --extra-reads 2 --extent-size 4096 --node-failures 1 --repetitions 10
+build/benchmarks/e2e --code azure --strategy local --extent-size 4096 --node-failures 1 --repetitions 10
+build/benchmarks/e2e --code replica --parity 3 --strategy direct --extent-size 4096 --node-failures 1 --repetitions 10
 ```
 
 Each trial repairs one unavailable data shard. The example uses the same
-placement, failure probabilities and retry limit as the decoding benchmark.
+placement, failure options and retry limit as the decoding benchmark.
 The default code is `rs`. Replication uses one data shard and `--parity`
 additional copies. Azure LRC has a fixed layout of 12 data and 4 parity shards.
 
@@ -174,7 +186,8 @@ Link speeds must be finite and positive. Background fractions must satisfy
 ### Updating existing commands
 
 Use `--code rs` in place of a positional code name in the end-to-end example.
-The decoding example still accepts `--cauchy`. Replace `-n`, `-d`, `-p` and `-e`
+Replace `--node-failure` and `--rack-failure` with `--node-failure-probability`
+and `--rack-failure-probability`. The decoding example still accepts `--cauchy`. Replace `-n`, `-d`, `-p` and `-e`
 with `--threads`, `--data`, `--parity` and `--extent-size` respectively.
 Both examples default to one thread, 1,000 trials and a 12 MiB extent.
 
@@ -215,7 +228,7 @@ Disk delays advance simulated time without sleeping on the host. A helper
 samples once per accepted read in request order.
 
 ```sh
-build/benchmarks/e2e --code rs --data 4 --parity 3 --extent-size 4096 --repetitions 10 --background-max 0 --disk-read med --seed 47 --wall-clock
+build/benchmarks/e2e --code rs --data 4 --parity 3 --extent-size 4096 --node-failures 1 --repetitions 10 --background-max 0 --disk-read med --seed 47 --wall-clock
 ```
 
 Every successful reconstruction is byte-verified. Insufficient helpers and
