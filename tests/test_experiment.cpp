@@ -90,6 +90,131 @@ namespace
         EXPECT_EQ(options.selection(42)->select(locations), (MachineLocation{7, 9}));
     }
 
+    TEST(TrialSetup, RequiresCompletePlacementsForEveryExtent)
+    {
+        ReedSolomonCode code(2, 1, 1);
+        auto cluster = benchmark::make_cluster(1, 3);
+        EXPECT_THROW(benchmark::encode_extents(cluster, code, 64, 42), std::invalid_argument);
+        place_extent(cluster, {9}, 3, SequentialPlacement{});
+        cluster.add_shard({7, 0}, {0, 0});
+        EXPECT_THROW(benchmark::encode_extents(cluster, code, 64, 42), std::invalid_argument);
+        cluster.add_shard({7, 1}, {0, 1});
+        cluster.add_shard({7, 3}, {0, 2});
+        EXPECT_THROW(benchmark::encode_extents(cluster, code, 64, 42), std::invalid_argument);
+    }
+
+    TEST(TrialSetup, ManualFailuresAffectEveryExtentOnTheHost)
+    {
+        Options options;
+        options.extent_size = 64;
+        ReedSolomonCode code(2, 1, 1);
+        auto cluster = benchmark::make_cluster(1, 3);
+        place_extent(cluster, {9}, 3, SequentialPlacement{});
+        place_extent(cluster, {7}, 3, SequentialPlacement{});
+        const benchmark::detail::TrialContext setup{options, cluster, code};
+        benchmark::Trial trial(setup, 0);
+        EXPECT_THROW(trial.repair_state(), std::logic_error);
+        EXPECT_FALSE(trial.select_target());
+        const ShardAddress parity{9, 2};
+        EXPECT_EQ(trial.select_target(parity), parity);
+        trial.fail_host_of(parity);
+        EXPECT_FALSE(trial.select_target());
+        trial.fail_host_of({9, 1});
+        EXPECT_EQ(trial.unavailable_data_shards(), (std::vector<ShardAddress>{{7, 1}, {9, 1}}));
+        EXPECT_THROW(trial.select_target(ShardAddress{0, 0}), std::out_of_range);
+        benchmark::Trial next(setup, 1);
+        EXPECT_FALSE(next.select_target());
+        EXPECT_EQ(&next.extents, &trial.extents);
+    }
+
+    TEST(TrialSetup, ManualFailuresSupplementSampledRackOutages)
+    {
+        Options options;
+        options.extent_size = 64;
+        options.failures = FailureCount{.racks = 1};
+        options.racks = 2;
+        options.nodes_per_rack = 2;
+        options.placement = RoundRobinPlacement{};
+        ReedSolomonCode code(2, 2, 1);
+        const auto cluster = make_cluster(options, code);
+        const benchmark::detail::TrialContext setup{options, cluster, code};
+        benchmark::Trial trial(setup, 0);
+        auto target = trial.select_target();
+        ASSERT_TRUE(target);
+        EXPECT_FALSE(trial.availability.available(cluster.locate(*target).rack_id));
+        trial.fail_host_of({0, 1 - target->shard_id.id});
+        EXPECT_EQ(trial.unavailable_data_shards().size(), 2u);
+    }
+
+    TEST(TrialSetup, RepairRequiresMatchingTopologyAndSelectionPolicy)
+    {
+        using benchmark::detail::TrialContext;
+        Options options;
+        options.extent_size = 64;
+        ReedSolomonCode code(2, 1, 1);
+        DirectStrategy strategy(code);
+        auto cluster = benchmark::make_cluster(1, 3);
+        place_extent(cluster, {0}, 3, SequentialPlacement{});
+        const auto other = cluster;
+        const FluidNetworkModel wrong(other.topology());
+        const TrialContext context(options, cluster, code);
+        EXPECT_THROW(benchmark::Trial(context, wrong, strategy, 0), std::invalid_argument);
+        const FluidNetworkModel network(cluster.topology());
+        ReedSolomonCode other_code(2, 1, 1);
+        DirectStrategy other_strategy(other_code);
+        EXPECT_THROW(benchmark::Trial(context, network, other_strategy, 0), std::invalid_argument);
+        options.selection = {};
+        EXPECT_THROW(benchmark::Trial(context, network, strategy, 0), std::invalid_argument);
+        options.selection = [](uint64_t) { return std::unique_ptr<MachineSelectionPolicy>{}; };
+        EXPECT_THROW(benchmark::Trial(context, network, strategy, 0), std::invalid_argument);
+    }
+
+    TEST(TrialSetup, ReplaysByTrialAndRetryRegardlessOfEarlierReads)
+    {
+        Options options;
+        options.extent_size = 128;
+        options.failures = FailureProbability{.machine = 0.5};
+        options.background_max = 0.6;
+        options.placement = random_placement(options);
+        ReedSolomonCode code(4, 2, 1);
+        DirectStrategy strategy(code);
+        const auto cluster = make_cluster(options, code);
+        EXPECT_EQ(cluster.get_shard_locations(), make_cluster(options, code).get_shard_locations());
+        const auto network = benchmark::make_network(cluster.topology(), 1, 2);
+        const benchmark::detail::TrialContext first{options, cluster, strategy.code()};
+        const benchmark::detail::TrialContext replay{options, cluster, strategy.code()};
+        const auto &data = first.extents.at({0});
+        EXPECT_TRUE(std::equal(data.shard({0}).get(), data.shard({0}).get() + data.shard_size(),
+                               replay.extents.at({0}).shard({0}).get()));
+        const std::vector<MachineLocation> candidates{{0, 0}, {1, 0}};
+        benchmark::Trial earlier(first, network, strategy, 0);
+        for (int i = 0; i < 10; ++i)
+        {
+            earlier.select_target();
+            earlier.repair_state().disk_rng();
+            earlier.repair_state().selection().select(candidates);
+        }
+        earlier.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
+        for (size_t retry : {0, 1})
+        {
+            benchmark::Trial a(first, network, strategy, 1, retry);
+            benchmark::Trial b(replay, network, strategy, 1, retry);
+            EXPECT_EQ(a.unavailable_data_shards(), b.unavailable_data_shards());
+            static_cast<void>(a.select_target(ShardAddress{0, 0}));
+            EXPECT_EQ(a.select_target(), b.select_target());
+            EXPECT_EQ(a.repair_state().disk_rng(), b.repair_state().disk_rng());
+            EXPECT_EQ(a.repair_state().selection().select(candidates), b.repair_state().selection().select(candidates));
+            EXPECT_FALSE(a.repair_state().network.next_event());
+            a.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
+            b.repair_state().network.initiate_transfer({0, 0}, {1, 0}, 1000);
+            EXPECT_EQ(a.repair_state().network.next_event(), b.repair_state().network.next_event());
+        }
+        EXPECT_FALSE(network.next_event());
+        benchmark::Trial initial(first, network, strategy, 1, 0);
+        benchmark::Trial retry(first, network, strategy, 1, 1);
+        EXPECT_NE(initial.repair_state().disk_rng(), retry.repair_state().disk_rng());
+    }
+
     Options parse(std::initializer_list<const char *> args)
     {
         return benchmark::parse_options(static_cast<int>(args.size()), args.begin());

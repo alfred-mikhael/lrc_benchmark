@@ -17,6 +17,7 @@
 #include "src/shard_placement.h"
 #include "src/availability.h"
 #include "src/cluster.h"
+#include "src/encoded_extent.h"
 #include "src/network_conditions/fluid_network_model.h"
 #include <algorithm>
 #include <chrono>
@@ -339,6 +340,47 @@ namespace benchmark
                                  {machine_kb_per_us, machine_kb_per_us});
     }
     FluidNetworkModel make_network(const ClusterTopology &&, long double, long double) = delete;
+
+    // Index streams by trial and retry instead of advancing shared generators.
+    // Data and placement use the extent ID in place of the trial index.
+    enum class Stream : uint32_t { data, placement, outages, target, background, selection, disk };
+
+    inline uint64_t stream_seed(uint64_t seed, Stream stream, uint64_t index, uint64_t retry = 0)
+    {
+        std::seed_seq sequence{uint32_t(seed), uint32_t(seed >> 32), uint32_t(stream),
+                               uint32_t(index), uint32_t(index >> 32), uint32_t(retry), uint32_t(retry >> 32)};
+        uint32_t words[2];
+        sequence.generate(words, words + 2);
+        return (uint64_t{words[0]} << 32) | words[1];
+    }
+
+    // Validate every placement before allocating data. The map also gives
+    // target selection a stable order independent of shard insertion order.
+    inline std::map<ExtentId, EncodedExtent> encode_extents(const Cluster &cluster, const ErasureCode &code,
+                                                           size_t bytes, uint64_t seed)
+    {
+        const size_t expected = shard_count(code);
+        std::map<ExtentId, size_t> counts;
+        for (const auto &[address, location] : cluster.get_shard_locations())
+        {
+            if (address.shard_id.id >= expected)
+                throw std::invalid_argument("Placed shard does not belong to this code");
+            ++counts[address.extent_id];
+        }
+        if (counts.empty()) throw std::invalid_argument("Place at least one extent before measuring");
+        for (const auto &[extent, count] : counts)
+            if (count != expected) throw std::invalid_argument("Incomplete extent placement");
+
+        std::map<ExtentId, EncodedExtent> extents;
+        for (const auto &[extent, count] : counts)
+        {
+            std::mt19937_64 data(stream_seed(seed, Stream::data, extent.id));
+            extents.try_emplace(extent, code, bytes, [&](std::span<std::byte> buffer) {
+                for (auto &byte : buffer) byte = static_cast<std::byte>(data() & 255);
+            });
+        }
+        return extents;
+    }
 
     // Return the exact snapshot used to choose the unavailable data shard.
     inline std::pair<ShardId, Availability> choose_offline_target(

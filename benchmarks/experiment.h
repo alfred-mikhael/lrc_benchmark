@@ -2,6 +2,7 @@
 
 #include "utils.h"
 #include "src/machine_selection.h"
+#include "src/network_conditions/background_load.h"
 #include "src/repair/strategies/repair_strategy.h"
 #include <functional>
 #include <memory>
@@ -35,6 +36,13 @@ namespace benchmark
             [](uint64_t seed) { return std::make_unique<UniformMachineSelection>(seed); };
     };
 
+    // Use options.placement = random_placement(options) for seeded shuffling.
+    // Explicit placements can use a different permutation for each extent.
+    inline RandomPlacement random_placement(const Options &options, ExtentId extent = {0})
+    {
+        return RandomPlacement{stream_seed(options.seed, Stream::placement, extent.id)};
+    }
+
     inline Cluster make_cluster(const Options &options, const ErasureCode &code)
     {
         if (!options.placement) throw std::invalid_argument("Missing placement policy");
@@ -45,12 +53,129 @@ namespace benchmark
 
     namespace detail
     {
-        // The synchronous trial loop will supply the statistics return type.
-        template <typename Callback>
-        auto measure_trials(std::string_view label, Options &options, const Cluster &cluster,
-                            const FluidNetworkModel *network, const ErasureCode &code,
-                            const RepairStrategy *strategy, Callback &&trial);
+        // Borrow the caller's configuration and own the encoded data for all attempts.
+        struct TrialContext
+        {
+            const Options &options;
+            const Cluster &cluster;
+            const ErasureCode &code;
+            const std::map<ExtentId, EncodedExtent> extents;
+
+            TrialContext(const Options &options, const Cluster &cluster, const ErasureCode &code)
+                : options(options), cluster(cluster), code(code),
+                  extents(encode_extents(cluster, code, options.extent_size, options.seed)) {}
+        };
+
+        // Construct the entire repair environment together, only for repair trials.
+        struct RepairState
+        {
+            const RepairStrategy &strategy;
+            FluidNetworkModel network;
+            std::mt19937_64 disk_rng;
+
+            RepairState(const FluidNetworkModel &baseline, const RepairStrategy &strategy,
+                        const Options &options, size_t index, size_t retry)
+                : strategy(strategy), network(baseline),
+                  disk_rng(stream_seed(options.seed, Stream::disk, index, retry)),
+                  policy(options.selection(stream_seed(options.seed, Stream::selection, index, retry)))
+            {
+                if (!policy) throw std::invalid_argument("Machine selection factory returned null");
+                BackgroundLoad load(options.background_min, options.background_max,
+                                    stream_seed(options.seed, Stream::background, index, retry));
+                network.sample_background_load(load);
+            }
+
+            MachineSelectionPolicy &selection() { return *policy; }
+
+        private:
+            std::unique_ptr<MachineSelectionPolicy> policy;
+        };
+
+        // All attempts in one measurement share the same encoded extents.
+        template <typename Callback, typename... TrialArgs>
+        auto measure_trials(std::string_view label, const TrialContext &context, Callback &&trial,
+                            const TrialArgs &...args);
     }
+
+    // One independent attempt. Manual failures affect only this attempt and
+    // are applied on top of the outages sampled before the callback starts.
+    class Trial
+    {
+        std::mt19937_64 targets;
+        std::optional<detail::RepairState> repair_state_;
+
+    public:
+        const Cluster &cluster;
+        const ErasureCode &code;
+        const std::map<ExtentId, EncodedExtent> &extents;
+        Availability availability;
+
+        Trial(const detail::TrialContext &&, size_t, size_t = 0) = delete;
+        Trial(const detail::TrialContext &context, size_t index, size_t retry = 0)
+            : targets(stream_seed(context.options.seed, Stream::target, index, retry)),
+              cluster(context.cluster), code(context.code), extents(context.extents),
+              availability(cluster.topology())
+        {
+            const auto &options = context.options;
+            std::mt19937_64 outages(stream_seed(options.seed, Stream::outages, index, retry));
+            std::visit([&](auto failures) { availability.sample_failures(failures, outages); }, options.failures);
+        }
+
+        Trial(const detail::TrialContext &&, const FluidNetworkModel &, const RepairStrategy &,
+              size_t, size_t = 0) = delete;
+        Trial(const detail::TrialContext &context, const FluidNetworkModel &network,
+              const RepairStrategy &strategy, size_t index, size_t retry = 0)
+            : Trial(context, index, retry)
+        {
+            if (&network.topology() != &cluster.topology())
+                throw std::invalid_argument("Network must use the supplied cluster's topology");
+            if (&strategy.code() != &code)
+                throw std::invalid_argument("Strategy must use the code that encoded the extents");
+            if (!context.options.selection) throw std::invalid_argument("Missing machine selection policy");
+            repair_state_.emplace(network, strategy, context.options, index, retry);
+        }
+
+        // Decode-only trials have no network, disk generator or selection policy.
+        detail::RepairState &repair_state()
+        {
+            if (!repair_state_) throw std::logic_error("Repair requires a network and strategy");
+            return *repair_state_;
+        }
+
+        void fail_host_of(ShardAddress target)
+        {
+            availability.fail_machine(cluster.locate(target));
+        }
+
+        // Recompute after manual changes. Each data shard is a separate
+        // candidate, including those sharing a machine or a rack.
+        std::vector<ShardAddress> unavailable_data_shards() const
+        {
+            std::vector<ShardAddress> missing;
+            for (const auto &[extent, data] : extents)
+                for (ShardId id : code.get_data_shards())
+                {
+                    ShardAddress address{extent, id};
+                    if (!availability.available(cluster.locate(address))) missing.push_back(address);
+                }
+            return missing;
+        }
+
+        // Explicit targets may be healthy or parity shards. An empty automatic
+        // selection tells the trial loop to resample, without changing outages.
+        std::optional<ShardAddress> select_target(std::optional<ShardAddress> target = std::nullopt)
+        {
+            if (target)
+            {
+                cluster.locate(*target);
+                return target;
+            }
+            const auto missing = unavailable_data_shards();
+            if (missing.empty()) return std::nullopt;
+            std::uniform_int_distribution<size_t> pick(0, missing.size() - 1);
+            return missing[pick(targets)];
+        }
+    };
 
     // With an explicit cluster, the caller places all extents before measuring.
     // Decode from memory using the supplied placement without a network.
@@ -58,8 +183,8 @@ namespace benchmark
     auto measure(std::string_view label, Options &options, const Cluster &cluster,
                  const ErasureCode &code, Callback &&trial)
     {
-        return detail::measure_trials(label, options, cluster, nullptr, code, nullptr,
-                                      std::forward<Callback>(trial));
+        const detail::TrialContext context{options, cluster, code};
+        return detail::measure_trials(label, context, std::forward<Callback>(trial));
     }
 
     // The network must borrow this cluster's layout. All extents use the
@@ -68,11 +193,8 @@ namespace benchmark
     auto measure(std::string_view label, Options &options, const Cluster &cluster,
                  const FluidNetworkModel &network, const RepairStrategy &strategy, Callback &&trial)
     {
-        if (&network.topology() != &cluster.topology())
-            throw std::invalid_argument("Network must use the supplied cluster's topology");
-        if (!options.selection) throw std::invalid_argument("Missing machine selection policy");
-        return detail::measure_trials(label, options, cluster, &network, strategy.code(), &strategy,
-                                      std::forward<Callback>(trial));
+        const detail::TrialContext context{options, cluster, strategy.code()};
+        return detail::measure_trials(label, context, std::forward<Callback>(trial), network, strategy);
     }
 
     // Short forms use the configured placement policy for extent 0.
