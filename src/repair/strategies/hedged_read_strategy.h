@@ -9,6 +9,7 @@ public:
     // Issue spare requests immediately. Zero disables hedging.
     explicit HedgedReadStrategy(const ErasureCode &code, size_t extra_reads = 1)
         : code_(code), extra_reads(extra_reads) {}
+    HedgedReadStrategy(const ErasureCode &&, size_t = 1) = delete;
 
     [[nodiscard]] const ErasureCode &code() const override { return code_; }
 

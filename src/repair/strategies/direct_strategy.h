@@ -7,6 +7,7 @@ class DirectStrategy final : public RepairStrategy
 {
 public:
     explicit DirectStrategy(const ErasureCode &code) : code_(code) {}
+    DirectStrategy(const ErasureCode &&) = delete;
 
     [[nodiscard]] const ErasureCode &code() const override { return code_; }
 

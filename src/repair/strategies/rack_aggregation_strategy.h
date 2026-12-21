@@ -8,6 +8,7 @@ class RackAggregationStrategy final : public RepairStrategy
 {
 public:
     explicit RackAggregationStrategy(const LinearCode &code) : code_(code) {}
+    RackAggregationStrategy(const LinearCode &&) = delete;
 
     // Minimize the number of racks, preferring lower rack IDs on ties.
     [[nodiscard]] std::vector<ShardId> select_helpers(const RepairSession &session) const;

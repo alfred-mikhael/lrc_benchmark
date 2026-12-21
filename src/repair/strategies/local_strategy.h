@@ -8,6 +8,7 @@ class LocalStrategy final : public RepairStrategy
 {
 public:
     explicit LocalStrategy(const LRC &code) : code_(code) {}
+    LocalStrategy(const LRC &&) = delete;
 
     [[nodiscard]] const LRC &code() const override { return code_; }
 

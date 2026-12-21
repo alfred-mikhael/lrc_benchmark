@@ -63,6 +63,7 @@ namespace benchmark
             const ErasureCode &code;
             const std::map<ExtentId, EncodedExtent> extents;
 
+            TrialContext(const Options &, const Cluster &, const ErasureCode &&) = delete;
             TrialContext(const Options &options, const Cluster &cluster, const ErasureCode &code)
                 : options(options), cluster(cluster), code(code),
                   extents(encode_extents(cluster, code, options.extent_size, options.seed)) {}
@@ -76,6 +77,7 @@ namespace benchmark
             const long double initial_cross_rack_bytes;
             std::mt19937_64 disk_rng;
 
+            RepairState(const FluidNetworkModel &, const RepairStrategy &&, const Options &, size_t, size_t) = delete;
             RepairState(const FluidNetworkModel &baseline, const RepairStrategy &strategy,
                         const Options &options, size_t index, size_t retry)
                 : strategy(strategy),
@@ -140,6 +142,8 @@ namespace benchmark
             if (probabilities.machine || probabilities.rack) availability.sample_failures(probabilities, outages);
         }
 
+        Trial(const detail::TrialContext &, const FluidNetworkModel &, const RepairStrategy &&,
+              size_t, size_t = 0) = delete;
         Trial(const detail::TrialContext &&, const FluidNetworkModel &, const RepairStrategy &,
               size_t, size_t = 0) = delete;
         Trial(const detail::TrialContext &context, const FluidNetworkModel &network,
