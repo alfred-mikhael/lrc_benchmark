@@ -20,8 +20,9 @@ namespace benchmark
         uint64_t seed = BENCHMARK_SEED;
         size_t extent_size = size_t{BENCHMARK_DATA_SHARDS} * shard_bytes;
         bool wall_clock = false;
+        bool failure_metrics = false;
 
-        // Used only when measure builds a single-extent cluster for the caller.
+        // Defaults for clusters and networks built by the framework.
         size_t racks = 4;
         size_t nodes_per_rack = 4;
         DiskSpeed disk_speed = DiskSpeed::off;
@@ -293,21 +294,48 @@ namespace benchmark
 
     namespace detail
     {
-        inline std::string describe_configuration(const TrialContext &context)
+        enum class NetworkSource { none, options, custom };
+
+        inline std::string_view disk_name(const Cluster &cluster)
+        {
+            const auto &racks = cluster.topology().racks();
+            const auto disk = cluster.disk(cluster.get_shard_locations().begin()->second);
+            for (const auto &[rack, nodes] : racks)
+                for (auto node : nodes)
+                {
+                    const auto profile = cluster.disk({rack, node});
+                    if (profile.mean != disk.mean || profile.variance != disk.variance) return "mixed";
+                }
+            for (const auto &preset : disk_profiles)
+                if (disk.mean == preset.mean && disk.variance == preset.variance()) return preset.name;
+            return "custom";
+        }
+
+        inline std::string describe_configuration(const TrialContext &context, NetworkSource network)
         {
             const auto &options = context.options;
             const auto &racks = context.cluster.topology().racks();
             size_t machines = 0;
             for (const auto &[rack, nodes] : racks) machines += nodes.size();
+
             std::ostringstream out;
-            out << context.code.num_data_shards() << " data + " << context.code.num_parity_shards()
-                << " parity, extents=" << context.extents.size() << ", bytes/extent=" << options.extent_size
-                << ", racks=" << racks.size() << ", machines=" << machines
-                << ", threads=" << options.thread_count << ", repetitions=" << options.repetitions;
-            out << ", machine failures=" << options.failure_counts.machines
-                << ", rack failures=" << options.failure_counts.racks
-                << ", machine failure probability=" << options.failure_probabilities.machine
-                << ", rack failure probability=" << options.failure_probabilities.rack;
+            out << "Run: repetitions=" << options.repetitions << ", threads=" << options.thread_count
+                << ", seed=" << options.seed
+                << "\nNetwork: racks=" << racks.size() << ", machines=" << machines;
+            if (network == NetworkSource::options)
+                out << ", machine=" << options.machine_speed << " kb/us, rack=" << options.rack_speed << " kb/us";
+            if (network != NetworkSource::none)
+                out << ", background=uniform[" << options.background_min << ", " << options.background_max << ']';
+            if (options.failure_counts.racks) out << ", rack failures=" << options.failure_counts.racks;
+            if (options.failure_probabilities.rack)
+                out << ", rack failure probability=" << options.failure_probabilities.rack;
+
+            out << "\nStorage: " << context.code.num_data_shards() << " data + " << context.code.num_parity_shards()
+                << " parity, extents=" << context.extents.size() << ", bytes/extent=" << options.extent_size;
+            if (network != NetworkSource::none) out << ", disk=" << disk_name(context.cluster);
+            if (options.failure_counts.machines) out << ", node failures=" << options.failure_counts.machines;
+            if (options.failure_probabilities.machine)
+                out << ", node failure probability=" << options.failure_probabilities.machine;
             return out.str();
         }
 
@@ -359,7 +387,7 @@ namespace benchmark
 
         template <typename Callback, typename... TrialArgs>
         MeasurementStatistics measure_trials(std::string_view label, const TrialContext &context,
-                                             Callback &&callback, const TrialArgs &...args)
+                                             NetworkSource network, Callback &&callback, const TrialArgs &...args)
         {
             constexpr size_t max_attempts = 1000;
             const auto &options = context.options;
@@ -369,7 +397,7 @@ namespace benchmark
             MeasurementStatistics stats;
             stats.label = label;
             stats.seed = options.seed;
-            stats.configuration = describe_configuration(context);
+            stats.configuration = describe_configuration(context, network);
             for (size_t index = 0; index < count; ++index)
             {
                 for (size_t retry = 0; ; ++retry)
@@ -387,7 +415,7 @@ namespace benchmark
             }
             stats.success = success.statistics();
             stats.failure = failure.statistics();
-            print_summary(stats, options.wall_clock, std::cout);
+            print_summary(stats, options.wall_clock, std::cout, options.failure_metrics);
             return stats;
         }
     }
@@ -400,7 +428,7 @@ namespace benchmark
     {
         if (!finish_parameters(options.args)) return {};
         const detail::TrialContext context{options, cluster, code};
-        return detail::measure_trials(label, context, std::forward<Callback>(trial));
+        return detail::measure_trials(label, context, detail::NetworkSource::none, std::forward<Callback>(trial));
     }
 
     // The network must borrow this cluster's layout. All extents use the
@@ -411,7 +439,20 @@ namespace benchmark
     {
         if (!finish_parameters(options.args)) return {};
         const detail::TrialContext context{options, cluster, strategy.code()};
-        return detail::measure_trials(label, context, std::forward<Callback>(trial), network, strategy);
+        return detail::measure_trials(label, context, detail::NetworkSource::custom,
+                                      std::forward<Callback>(trial), network, strategy);
+    }
+
+    // Use the caller's placement with the link speeds configured in Options.
+    template <typename Callback>
+    MeasurementStatistics measure(std::string_view label, Options &options, const Cluster &cluster,
+                                  const RepairStrategy &strategy, Callback &&trial)
+    {
+        if (!finish_parameters(options.args)) return {};
+        const auto network = make_network(cluster.topology(), options.machine_speed, options.rack_speed);
+        const detail::TrialContext context{options, cluster, strategy.code()};
+        return detail::measure_trials(label, context, detail::NetworkSource::options,
+                                      std::forward<Callback>(trial), network, strategy);
     }
 
     // Short forms use the configured placement policy for extent 0.
@@ -428,8 +469,7 @@ namespace benchmark
     {
         if (!finish_parameters(options.args)) return {};
         const auto cluster = make_cluster(options, strategy.code());
-        const auto network = make_network(cluster.topology(), options.machine_speed, options.rack_speed);
-        return measure(label, options, cluster, network, strategy, std::forward<Callback>(trial));
+        return measure(label, options, cluster, strategy, std::forward<Callback>(trial));
     }
 
     template <typename... Args>
@@ -448,6 +488,7 @@ namespace benchmark
         options.seed = get(args, "seed", options.seed, "Base random seed");
         options.extent_size = get_positive(args, "extent-size", options.extent_size, "Extent size in bytes");
         options.wall_clock = get(args, "wall-clock", options.wall_clock, "Report wall-clock timings");
+        options.failure_metrics = get(args, "failure-metrics", false, "Report failed-trial latency and cross-rack metrics");
         args.usage << "Experiment options:\n";
         return options;
     }

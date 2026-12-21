@@ -42,7 +42,7 @@ From the repository root, build just this program and try two runs.
 make build/benchmarks/repair_demo
 build/benchmarks/repair_demo --help
 build/benchmarks/repair_demo --extent-size 4096 --repetitions 10 --seed 42
-build/benchmarks/repair_demo --extent-size 4096 --repetitions 10 --seed 42 --node-failures 3 --wall-clock
+build/benchmarks/repair_demo --extent-size 4096 --repetitions 10 --seed 42 --node-failures 3 --failure-metrics --wall-clock
 ```
 
 With one outage, attempts that lose only parity are skipped. All ten measured
@@ -56,8 +56,8 @@ If you have commands for the older examples, see the
 ## Choose parameters
 
 The runner supplies `--threads` (1), `--repetitions` (1,000), `--seed` (42),
-`--extent-size` (12 MiB by default, specified in bytes) and `--wall-clock`
-(off). Each experiment declares its own additional flags.
+`--extent-size` (12 MiB by default, specified in bytes), `--failure-metrics`
+and `--wall-clock` (both off). Each experiment declares its own additional flags.
 
 - `get(options.args, "load", 0.25, "Background load")` reads `--load` as a
   double and returns 0.25 when omitted. Use `get_positive` for values above zero.
@@ -156,7 +156,10 @@ verification are excluded.
 - Decode latency measures the code's `decode` call on the host. Helper
   collection and output buffer preparation are excluded. This duration
   also advances the simulated clock in a mixed trial.
-- The summary separates successes and failures. Latencies are in milliseconds.
+- The summary always counts failures. Use `--failure-metrics` to include
+  their simulated latency and cross-rack distributions. Latencies are in
+  milliseconds. Traffic is printed in KiB (1,024 bytes), while
+  `cross_rack_bytes` in the returned statistics retains the original bytes.
   Cross-rack throughput divides transferred bits by simulated trial time.
   Zero-duration trials contribute bytes but no throughput sample.
 - `--wall-clock` also prints host runtime for the operations. This includes

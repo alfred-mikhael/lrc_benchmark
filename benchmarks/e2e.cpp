@@ -72,16 +72,12 @@ namespace
         const auto code = make_code(name, data, parity, options.thread_count);
         const auto strategy = make_strategy(*code, strategy_name, extra);
         const auto cluster = make_example_cluster(options, shard_count(*code));
-        const auto network = make_network(cluster.topology(), options.machine_speed, options.rack_speed);
 
         std::ostringstream label;
         label << "End-to-end repair (" << name << "), strategy=" << strategy_name;
         if (hedged) label << ", extra reads=" << extra;
         if (name == "cauchy") label << ", strips=" << BENCHMARK_CAUCHY_STRIPS;
-        label << ", disk=" << disk << "\nNetwork: machine=" << options.machine_speed
-              << " kb/us, rack=" << options.rack_speed << " kb/us, background=uniform["
-              << options.background_min << ", " << options.background_max << ']';
-        measure(label.str(), options, cluster, network, *strategy, [&](Trial &trial) {
+        measure(label.str(), options, cluster, *strategy, [&](Trial &trial) {
             if (auto target = example_target(options, trial)) trial.repair(*target);
         });
     }

@@ -314,22 +314,44 @@ namespace benchmark
         }
     };
 
-    inline void print_summary(const MeasurementStatistics &stats, bool wall_clock, std::ostream &out)
+    inline SampleStatistics in_kibibytes(SampleStatistics bytes)
+    {
+        constexpr double bytes_per_kib = 1024;
+        bytes.mean /= bytes_per_kib;
+        bytes.median /= bytes_per_kib;
+        bytes.variance /= bytes_per_kib * bytes_per_kib;
+        bytes.p90 /= bytes_per_kib;
+        bytes.p95 /= bytes_per_kib;
+        bytes.p99 /= bytes_per_kib;
+        bytes.minimum /= bytes_per_kib;
+        bytes.maximum /= bytes_per_kib;
+        return bytes;
+    }
+
+    inline void print_summary(const MeasurementStatistics &stats, bool wall_clock, std::ostream &out,
+                              bool failure_metrics = false)
     {
         if (!stats.label.empty()) out << stats.label << '\n';
-        out << stats.configuration << ", seed=" << stats.seed << '\n'
+        out << stats.configuration << '\n'
             << "Attempts=" << stats.attempts << ", skipped=" << stats.skipped()
             << ", measured=" << stats.measured() << ", successes=" << stats.success.simulated.count
             << ", failures=" << stats.failure.simulated.count
-            << ", success rate=" << 100 * stats.success_rate() << "%\n";
+            << ", success rate=" << 100 * stats.success_rate() << "%\n\n";
         print_distribution("Simulated success latency", stats.success.simulated, "ms", out);
-        print_distribution("Simulated failure latency", stats.failure.simulated, "ms", out);
-        print_distribution("Cross-rack success traffic", stats.success.cross_rack_bytes, "bytes", out);
-        print_distribution("Cross-rack failure traffic", stats.failure.cross_rack_bytes, "bytes", out);
+        if (failure_metrics)
+            print_distribution("Simulated failure latency", stats.failure.simulated, "ms", out);
+
+        out << '\n';
+        print_distribution("Cross-rack success traffic", in_kibibytes(stats.success.cross_rack_bytes), "KiB", out);
         print_distribution("Cross-rack success throughput", stats.success.cross_rack_gbps, "Gbit/s", out);
-        print_distribution("Cross-rack failure throughput", stats.failure.cross_rack_gbps, "Gbit/s", out);
+        if (failure_metrics)
+        {
+            print_distribution("Cross-rack failure traffic", in_kibibytes(stats.failure.cross_rack_bytes), "KiB", out);
+            print_distribution("Cross-rack failure throughput", stats.failure.cross_rack_gbps, "Gbit/s", out);
+        }
         if (wall_clock)
         {
+            out << '\n';
             print_distribution("Wall-clock success", stats.success.wall_clock, "ms", out);
             print_distribution("Wall-clock failure", stats.failure.wall_clock, "ms", out);
         }

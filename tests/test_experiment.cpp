@@ -292,7 +292,9 @@ namespace
         EXPECT_EQ(result.success.simulated.mean, result.success.wall_clock.mean);
         EXPECT_EQ(result.failure.simulated.count, 0u);
         EXPECT_EQ(output.str().find("Wall-clock"), std::string::npos);
-        EXPECT_NE(output.str().find("Simulated failure latency: n=0 (no samples)"), std::string::npos);
+        EXPECT_EQ(output.str().find("Simulated failure latency"), std::string::npos);
+        EXPECT_EQ(output.str().find("Cross-rack failure"), std::string::npos);
+        EXPECT_NE(output.str().find("\n\nCross-rack success traffic"), std::string::npos);
         std::ostringstream report;
         benchmark::print_summary(result, false, report);
         EXPECT_EQ(output.str(), report.str());
@@ -331,7 +333,14 @@ namespace
         EXPECT_EQ(result.failure.cross_rack_bytes.mean, 384);
         EXPECT_EQ(network.cross_rack_bytes(), 0);
         EXPECT_DOUBLE_EQ(result.success.cross_rack_gbps.mean, 0.002048 / result.success.simulated.mean);
-        EXPECT_NE(output.str().find("Cross-rack failure traffic: n=1, mean=384 bytes"), std::string::npos);
+        EXPECT_NE(output.str().find("Cross-rack success traffic: n=1, mean=0.25 KiB"), std::string::npos);
+        EXPECT_EQ(output.str().find("Cross-rack failure"), std::string::npos);
+        EXPECT_EQ(output.str().find("Simulated failure latency"), std::string::npos);
+        std::ostringstream detailed;
+        benchmark::print_summary(result, false, detailed, true);
+        EXPECT_NE(detailed.str().find("Simulated failure latency: n=1"), std::string::npos);
+        EXPECT_NE(detailed.str().find("Cross-rack failure traffic: n=1, mean=0.375 KiB"), std::string::npos);
+        EXPECT_NE(detailed.str().find("Cross-rack failure throughput: n=1"), std::string::npos);
     }
 
     TEST_F(DecodeMeasurement, HealthyReadDecodeAndAutomaticRepairShareOneClock)

@@ -87,6 +87,18 @@ TEST(BenchmarkStatisticsTest, HandlesSingletonAndEmptySamples)
     EXPECT_EQ(output.str(), "Failure: n=0 (no samples)\n");
 }
 
+TEST(BenchmarkStatisticsTest, ScalesTrafficVarianceInSquaredKibibytes)
+{
+    const std::array<double, 2> bytes{1024, 3072};
+    const auto stats = benchmark::in_kibibytes(benchmark::summarize(bytes));
+    EXPECT_EQ(stats.count, 2u);
+    EXPECT_EQ(stats.mean, 2);
+    EXPECT_EQ(stats.variance, 1);
+    EXPECT_DOUBLE_EQ(stats.p90, 2.8);
+    EXPECT_EQ(stats.minimum, 1);
+    EXPECT_EQ(stats.maximum, 3);
+}
+
 TEST(BenchmarkStatisticsTest, FormatsAllStatisticsWithUnits)
 {
     const std::array<double, 4> samples{1.0, 2.0, 3.0, 4.0};

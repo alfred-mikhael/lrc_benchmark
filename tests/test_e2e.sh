@@ -23,14 +23,20 @@ check_strategy cauchy hedged --strategy hedged --extra-reads 2
 
 output=$("$e2e" "${common[@]}")
 grep -F 'Attempts=10, skipped=0, measured=10, successes=10, failures=0' <<< "$output"
-grep -q 'Cross-rack success traffic: n=10, mean=0 bytes' <<< "$output"
+grep -Fx 'Run: repetitions=10, threads=1, seed=42' <<< "$output"
+grep -Fx 'Network: racks=4, machines=16, machine=1 kb/us, rack=2 kb/us, background=uniform[0, 0.5]' <<< "$output"
+grep -Fx 'Storage: 12 data + 4 parity, extents=1, bytes/extent=4096, disk=off' <<< "$output"
+grep -q 'Cross-rack success traffic: n=10, mean=0 KiB' <<< "$output"
 
-output=$("$e2e" "${common[@]}" --node-failures 1 --rack-failure-probability 1)
+output=$("$e2e" "${common[@]}" --node-failures 1 --rack-failure-probability 1 --failure-metrics)
 grep -F 'measured=10, successes=0, failures=10' <<< "$output"
+grep -q 'Simulated failure latency: n=10' <<< "$output"
+grep -q 'Cross-rack failure traffic: n=10' <<< "$output"
 
 output=$("$e2e" "${common[@]}" --node-failure-probability 0.125 --strategy direct --wall-clock --disk-read med \
     --machine-speed 2 --rack-speed 3 --background-min 0.1 --background-max 0.6)
-grep -F 'strategy=direct, disk=med' <<< "$output"
+grep -F 'strategy=direct' <<< "$output"
+grep -F 'disk=med, node failure probability=0.125' <<< "$output"
 grep -F 'machine=2 kb/us, rack=3 kb/us, background=uniform[0.1, 0.6]' <<< "$output"
 grep -q 'Wall-clock success' <<< "$output"
 
