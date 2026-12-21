@@ -71,7 +71,8 @@ namespace
         });
         const auto cluster = make_cluster(make_topology(storage.num_shards(), options.nodes_per_rack),
                                           storage.num_shards(), options.disk);
-        StorageConditions conditions(cluster, options.availability_seed, options.disk_seed);
+        StorageConditions conditions(cluster, options.disk_seed);
+        std::mt19937_64 availability_rng(options.availability_seed);
         const auto baseline_network = make_network(cluster.topology(), options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
         UniformMachineSelection selection(options.selection_seed);
@@ -79,8 +80,8 @@ namespace
         Measurements wall_clock(options.repetitions), simulated(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
-            const auto target = choose_offline_target(conditions, code.num_data_shards(), options.node_failure,
-                target_generator, wall_clock.time_steps, options.rack_failure);
+            const auto target = choose_offline_target(conditions, code.num_data_shards(),
+                {options.node_failure, options.rack_failure}, availability_rng, target_generator, wall_clock.time_steps);
             auto scenario = baseline_network;
             scenario.sample_background_load(background);
             measure_repair(storage, strategy, conditions, std::move(scenario), selection,

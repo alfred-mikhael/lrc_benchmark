@@ -1,72 +1,43 @@
 #pragma once
+#include "availability.h"
 #include "cluster.h"
-#include <cmath>
 #include <cstdint>
-#include <map>
 #include <random>
+#include <utility>
 
 class StorageConditions
 {
-    struct RackStatus
-    {
-        bool alive = true;
-        std::map<MachineId, bool> nodes;
-    };
-
     const Cluster &cluster_;
-    std::map<RackId, RackStatus> cluster_info;
-    std::mt19937_64 availability_generator;
+    Availability availability_;
     mutable std::mt19937_64 disk_read_generator;
 
 public:
-    // All components start online. The cluster must outlive these conditions
-    // and their copies. Only change placement or disks between sessions.
-    explicit StorageConditions(const Cluster &cluster, std::uint64_t availability_seed = 42,
-                               std::uint64_t disk_read_seed = 47)
-        : cluster_(cluster), availability_generator(availability_seed),
-          disk_read_generator(disk_read_seed)
-    {
-        for (const auto &[id, nodes] : topology().racks())
-        {
-            auto &rack = cluster_info[id];
-            for (auto node : nodes)
-                rack.nodes.emplace(node, true);
-        }
-    }
+    // The cluster must outlive these conditions and their copies.
+    explicit StorageConditions(const Cluster &cluster, std::uint64_t disk_read_seed = 47)
+        : cluster_(cluster), availability_(cluster.topology()), disk_read_generator(disk_read_seed) {}
 
-    StorageConditions(const Cluster &&, std::uint64_t = 42, std::uint64_t = 47) = delete;
+    StorageConditions(const Cluster &&, std::uint64_t = 47) = delete;
 
     const ClusterTopology &topology() const noexcept { return cluster_.topology(); }
 
-    // Changes availability only. Mutations must not overlap reads or repairs.
+    // Only replace or modify outages between sessions.
+    void set_availability(Availability availability)
+    {
+        if (&availability.topology() != &topology())
+            throw std::invalid_argument("Availability belongs to another topology");
+        availability_ = std::move(availability);
+    }
+
     void change_machine_status(MachineLocation location, bool alive)
     {
-        cluster_info.at(location.rack_id).nodes.at(location.machine_id) = alive;
+        if (alive) availability_.restore_machine(location);
+        else availability_.fail_machine(location);
     }
 
-    // Rack outages do not overwrite individual node states.
-    void change_rack_status(RackId rack_id, bool alive)
+    void change_rack_status(RackId rack, bool alive)
     {
-        cluster_info.at(rack_id).alive = alive;
-    }
-
-    // Resample rack and node states independently at each discrete time step.
-    // Traverse rack IDs in order, sampling each rack then its nodes in ID order.
-    // Nodes are sampled even in offline racks; an outage only masks their states.
-    // Call only between reads/repairs. Shard locations remain unchanged.
-    void advance_availability(double node_failure_probability, double rack_failure_probability = 0.0)
-    {
-        for (double p : {node_failure_probability, rack_failure_probability})
-            if (!std::isfinite(p) || p < 0.0 || p > 1.0)
-                throw std::invalid_argument("Failure probability must be between zero and one");
-        std::bernoulli_distribution node_failed(node_failure_probability);
-        std::bernoulli_distribution rack_failed(rack_failure_probability);
-        for (auto &[rack_id, rack] : cluster_info)
-        {
-            rack.alive = !rack_failed(availability_generator);
-            for (auto &[machine_id, machine] : rack.nodes)
-                machine = !node_failed(availability_generator);
-        }
+        if (alive) availability_.restore_rack(rack);
+        else availability_.fail_rack(rack);
     }
 
     // Samples a disk duration without changing machine configuration. Calls
@@ -81,11 +52,6 @@ public:
     }
 
     MachineLocation get_shard_location(ShardAddress shard_index) const { return cluster_.locate(shard_index); }
-    bool get_rack_status(RackId rack_id) const { return cluster_info.at(rack_id).alive; }
-    bool get_machine_status(MachineLocation location) const
-    {
-        // Validate the node even when its rack is offline.
-        const bool alive = cluster_info.at(location.rack_id).nodes.at(location.machine_id);
-        return get_rack_status(location.rack_id) && alive;
-    }
+    bool get_rack_status(RackId rack) const { return availability_.available(rack); }
+    bool get_machine_status(MachineLocation machine) const { return availability_.available(machine); }
 };

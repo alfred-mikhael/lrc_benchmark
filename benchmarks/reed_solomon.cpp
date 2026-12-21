@@ -83,13 +83,15 @@ namespace
         const size_t data_count = code.num_data_shards();
         const auto buffers = make_shards(code, options.extent_size, options.data_seed);
         const auto cluster = make_cluster(make_topology(buffers.size(), options.nodes_per_rack), buffers.size());
-        StorageConditions conditions(cluster, options.availability_seed);
+        StorageConditions conditions(cluster);
+        std::mt19937_64 availability_rng(options.availability_seed);
         std::mt19937_64 target_generator(options.target_seed);
         Measurements measurements(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
             const ShardId target = choose_offline_target(
-                conditions, data_count, options.node_failure, target_generator, measurements.time_steps, options.rack_failure);
+                conditions, data_count, {options.node_failure, options.rack_failure},
+                availability_rng, target_generator, measurements.time_steps);
             const auto helpers = select_helpers(conditions, buffers, data_count);
             measure_decode(code, helpers, target, buffers[target.id].view(), measurements);
         }

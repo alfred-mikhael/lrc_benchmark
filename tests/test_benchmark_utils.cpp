@@ -173,14 +173,15 @@ TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
         const auto layout = benchmark::make_topology(7, 2);
         const auto cluster = benchmark::make_cluster(layout, 7);
         StorageConditions first(cluster), second(cluster);
+        std::mt19937_64 failures(42), replay(42);
         std::mt19937_64 generator(123), reference(123);
         size_t steps = 0, reference_steps = 0;
         for (size_t trial = 0; trial < 20; ++trial)
         {
             const double node_p = rack_failures ? 0 : 0.5;
             const double rack_p = rack_failures ? 0.5 : 0;
-            const auto target = benchmark::choose_offline_target(first, 4, node_p, generator, steps, rack_p);
-            EXPECT_EQ(target, benchmark::choose_offline_target(second, 4, node_p, reference, reference_steps, rack_p));
+            const auto target = benchmark::choose_offline_target(first, 4, {node_p, rack_p}, failures, generator, steps);
+            EXPECT_EQ(target, benchmark::choose_offline_target(second, 4, {node_p, rack_p}, replay, reference, reference_steps));
             EXPECT_LT(target.id, 4u);
             EXPECT_FALSE(first.get_machine_status(first.get_shard_location({0, target})));
             if (rack_failures)
@@ -263,8 +264,7 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
     const auto options = parse_arguments({});
     const auto layout = benchmark::make_topology(4, 2);
     const auto cluster = benchmark::make_cluster(layout, 4);
-    StorageConditions storage(cluster, options.availability_seed);
-    auto reference = storage;
+    std::mt19937_64 failures(options.availability_seed), replay(options.availability_seed);
     BackgroundLoad background(0, 0.5, options.background_seed), expected(0, 0.5, options.background_seed);
     UniformMachineSelection selection(options.selection_seed);
     const std::array<MachineLocation, 2> candidates{{{0, 0}, {1, 0}}};
@@ -278,10 +278,11 @@ TEST(BenchmarkTopologyTest, SelectionCallsDoNotChangeBackgroundOrAvailabilityStr
         network.initiate_transfer({0, 0}, {1, 0}, 1000);
         paired.initiate_transfer({0, 0}, {1, 0}, 1000);
         EXPECT_EQ(network.next_event(), paired.next_event());
-        storage.advance_availability(0.5, 0.1);
-        reference.advance_availability(0.5, 0.1);
+        Availability storage(cluster.topology()), reference(cluster.topology());
+        storage.sample_failures(FailureProbability{0.5, 0.1}, failures);
+        reference.sample_failures(FailureProbability{0.5, 0.1}, replay);
         for (const auto &[address, location] : cluster.get_shard_locations())
-            EXPECT_EQ(storage.get_machine_status(location), reference.get_machine_status(location));
+            EXPECT_EQ(storage.available(location), reference.available(location));
     }
 }
 
@@ -332,9 +333,9 @@ TEST(BenchmarkOptionsTest, DiskSeedReplaysSamplesAndIsReported)
     const auto options = parse_arguments({"--disk-read", "med", "--disk-seed", "987"}, true);
     const auto layout = benchmark::make_topology(1, 1);
     const auto cluster = benchmark::make_cluster(layout, 1, options.disk);
-    StorageConditions first(cluster, 42, options.disk_seed);
-    StorageConditions replay(cluster, 21, options.disk_seed);
-    StorageConditions other(cluster, 42, 988);
+    StorageConditions first(cluster, options.disk_seed);
+    StorageConditions replay(cluster, options.disk_seed);
+    StorageConditions other(cluster, 988);
     const auto delay = first.get_disk_read_delay({{0}, {0}}, 1000);
     EXPECT_GT(delay.count(), 0);
     EXPECT_EQ(delay, replay.get_disk_read_delay({{0}, {0}}, 1000));

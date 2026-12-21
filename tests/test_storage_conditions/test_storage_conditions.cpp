@@ -6,26 +6,44 @@
 #include "src/storage_conditions.h"
 
 static_assert(!std::is_abstract_v<StorageConditions>);
+
+TEST(StorageConditionsTest, SharesOnlyTheTopologyWithSampledAvailability)
+{
+    const Cluster cluster(ClusterTopology{{7, 1}});
+    const Cluster other(cluster);
+    StorageConditions conditions(cluster);
+    Availability state(cluster.topology());
+    state.fail_machine({7, 1});
+    conditions.set_availability(state);
+    state.restore_machine({7, 1});
+    EXPECT_THROW(conditions.set_availability(Availability(other.topology())), std::invalid_argument);
+    EXPECT_FALSE(conditions.get_machine_status({7, 1}));
+}
+
 TEST(StorageConditionsTest, DiskSamplingReplaysAndUsesIndependentSeeds)
 {
     const ClusterTopology racks{{7, 1}};
     const Cluster cluster(racks, {2, 1});
-    StorageConditions first(cluster, 11, 17), second(cluster, 11, 17);
-    const StorageConditions different_availability(cluster, 99, 17);
-    const StorageConditions different_disk(cluster, 11, 99);
+    StorageConditions first(cluster, 17), second(cluster, 17);
+    const StorageConditions disk_only(cluster, 17);
+    std::mt19937_64 failures(11), replay(11);
+    const StorageConditions different_disk(cluster, 99);
     const auto initial_delay = first.get_disk_read_delay({7, 1}, 1000).count();
     EXPECT_EQ(initial_delay, second.get_disk_read_delay({7, 1}, 1000).count());
-    EXPECT_EQ(initial_delay, different_availability.get_disk_read_delay({7, 1}, 1000).count());
+    EXPECT_EQ(initial_delay, disk_only.get_disk_read_delay({7, 1}, 1000).count());
     EXPECT_NE(initial_delay, different_disk.get_disk_read_delay({7, 1}, 1000).count());
     for (int sample = 0; sample < 20; ++sample)
     {
         first.get_disk_read_delay({7, 1}, 1000);
-        first.advance_availability(0.5, 0.5);
-        second.advance_availability(0.5, 0.5);
+        Availability a(cluster.topology()), b(cluster.topology());
+        a.sample_failures(FailureProbability{0.5, 0.5}, failures);
+        b.sample_failures(FailureProbability{0.5, 0.5}, replay);
+        first.set_availability(a);
+        second.set_availability(b);
         EXPECT_EQ(first.get_rack_status({7}), second.get_rack_status({7}));
         EXPECT_EQ(first.get_machine_status({7, 1}), second.get_machine_status({7, 1}));
         EXPECT_EQ(second.get_disk_read_delay({7, 1}, 1000),
-                  different_availability.get_disk_read_delay({7, 1}, 1000));
+                  disk_only.get_disk_read_delay({7, 1}, 1000));
     }
     const auto copy = first;
     EXPECT_EQ(first.get_disk_read_delay({7, 1}, 1000), copy.get_disk_read_delay({7, 1}, 1000));

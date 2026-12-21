@@ -404,21 +404,22 @@ namespace benchmark
     // Returned models borrow the layout, so it must survive the factory call.
     FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
 
-    inline ShardId choose_offline_target(StorageConditions &conditions,
-                                         size_t data_count, double p,
-                                         std::mt19937_64 &generator, size_t &time_steps,
-                                         double rack_failure_probability = BENCHMARK_RACK_FAILURE_PROBABILITY)
+    inline ShardId choose_offline_target(StorageConditions &conditions, size_t data_count,
+                                         FailureProbability failures, std::mt19937_64 &availability_rng,
+                                         std::mt19937_64 &target_rng, size_t &time_steps)
     {
         for (size_t attempt = 0; attempt < 10000; ++attempt)
         {
-            conditions.advance_availability(p, rack_failure_probability);
+            Availability availability(conditions.topology());
+            availability.sample_failures(failures, availability_rng);
+            conditions.set_availability(std::move(availability));
             ++time_steps;
             std::vector<ShardId> candidates;
             for (size_t id = 0; id < data_count; ++id)
                 if (!conditions.get_machine_status(conditions.get_shard_location({0, id})))
                     candidates.push_back(ShardId{id});
             if (!candidates.empty())
-                return candidates[std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(generator)];
+                return candidates[std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(target_rng)];
         }
         throw std::runtime_error("No offline data machine after 10000 availability steps");
     }
