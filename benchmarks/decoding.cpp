@@ -1,4 +1,4 @@
-#include "experiment.h"
+#include "examples.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include <algorithm>
@@ -32,24 +32,11 @@ namespace
 
     void run_experiment(Options &options)
     {
-        auto &args = options.args;
-        const auto data = get_positive<uint8_t>(args, "data", BENCHMARK_DATA_SHARDS, "Data shards");
-        const auto parity = get_positive<uint8_t>(args, "parity", 4, "Parity shards");
-        const auto cauchy = get(args, "cauchy", false, "Use Cauchy Reed-Solomon");
-        const auto nodes = get_positive(args, "nodes-per-rack", options.nodes_per_rack, "Machines per rack");
-        const size_t shards = data + parity;
-        const auto machine_failure = get(args, "node-failure", 2.0 / shards, "Machine failure probability");
-        const auto rack_failure = get(args, "rack-failure", 0.0, "Rack failure probability");
-        if (!finish_parameters(args)) return;
+        const auto cauchy = get(options.args, "cauchy", false, "Use Cauchy Reed-Solomon");
+        const auto [data, parity] = read_example_parameters(options, cauchy ? "cauchy" : "rs");
+        if (!finish_parameters(options.args)) return;
 
-        if (shards > 256) throw std::invalid_argument("Data and parity shards must total at most 256");
-        if (machine_failure == 0 && rack_failure == 0)
-            throw std::invalid_argument("Automatic decoding requires a positive failure probability");
-        options.failures = FailureProbability{machine_failure, rack_failure};
-
-        // Use exactly one machine per shard, including a partial final rack.
-        auto cluster = make_cluster(make_topology(shards, nodes));
-        place_extent(cluster, {0}, shards, RoundRobinPlacement{});
+        const auto cluster = make_example_cluster(options, data + parity);
         if (cauchy)
         {
             CauchyReedSolomonCode code(data, parity, 8, BENCHMARK_CAUCHY_STRIPS, options.thread_count);

@@ -141,48 +141,49 @@ and `--seed` to replay the data, outages and targets.
 ```sh
 make test
 make benchmark
-build/benchmarks/e2e rs --strategy rack-aggregation
-build/benchmarks/e2e cauchy --strategy hedged --extra-reads 2
-build/benchmarks/e2e azure --strategy local
+bash tests/test_e2e.sh
+build/benchmarks/e2e --help
+build/benchmarks/e2e --code rs --strategy rack-aggregation --extent-size 4096 --repetitions 10
+build/benchmarks/e2e --code cauchy --strategy hedged --extra-reads 2 --extent-size 4096 --repetitions 10
+build/benchmarks/e2e --code azure --strategy local --extent-size 4096 --repetitions 10
+build/benchmarks/e2e --code replica --parity 3 --strategy direct --extent-size 4096 --repetitions 10
 ```
 
-`build/benchmarks/e2e` reports simulated repair latency and wall-clock runtime
-for `rs`, `cauchy`, `replica`, and `azure`. Simulated time includes disk reads,
-network transfers and computation through final decoding. Wall-clock time
-includes endpoint selection, output clearing, disk sampling, event processing,
-computation and cleanup. Encoding, failure and background sampling, scenario
-copying and byte verification happen outside the timer.
+Each trial repairs one unavailable data shard. The example uses the same
+placement, failure probabilities and retry limit as the decoding benchmark.
+The default code is `rs`. Replication uses one data shard and `--parity`
+additional copies. Azure LRC has a fixed layout of 12 data and 4 parity shards.
 
-The end-to-end executable accepts `-n threads`, `-d data`, `-p parity`, `-e extent_bytes`,
-and the options below.
-`-n` controls coding computation threads. Replica requires one data shard. Cauchy's strip count defaults to 8 and
-can be changed with `BENCHMARK_CAUCHY_STRIPS` at compilation.
+Simulated latency includes disk reads, transfers and computation. The summary
+also reports cross-rack bytes and throughput for successful and failed trials
+separately. Add `--wall-clock` to report how long the repair took to run on
+the host. Encoding, outage and background sampling, network setup and byte
+verification happen outside that timer.
 
-| Option | Default | Compile-time default override |
+| Option | Default | Meaning |
 |---|---|---|
-| `--repetitions` | 1000 | `BENCHMARK_REPETITIONS` |
-| `--nodes-per-rack` | 4 | `BENCHMARK_NODES_PER_RACK` |
-| `--machine-speed` | 1 kb/us | `BENCHMARK_MACHINE_SPEED` |
-| `--rack-speed` | 1 kb/us | `BENCHMARK_RACK_SPEED` |
-| `--background-min` | 0 | `BENCHMARK_BACKGROUND_MIN` |
-| `--background-max` | 0.5 | `BENCHMARK_BACKGROUND_MAX` |
-| `--node-failure` | 2 / total shards | `BENCHMARK_FAILURE_PROBABILITY` |
-| `--rack-failure` | 0 | `BENCHMARK_RACK_FAILURE_PROBABILITY` |
-| `--availability-seed` | 42 | `BENCHMARK_AVAILABILITY_SEED` |
-| `--background-seed` | 43 | `BENCHMARK_BACKGROUND_SEED` |
-| `--selection-seed` | 44 | `BENCHMARK_SELECTION_SEED` |
-| `--target-seed` | 45 | `BENCHMARK_TARGET_SEED` |
-| `--data-seed` | 46 | `BENCHMARK_DATA_SEED` |
-| `--disk-read` | `off` | — |
-| `--disk-seed` | 47 | `BENCHMARK_DISK_SEED` |
+| `--machine-speed` | 1 | Machine link speed in kilobits per microsecond |
+| `--rack-speed` | 2 | Rack link speed in kilobits per microsecond |
+| `--background-min` | 0 | Minimum fraction of each link reserved for background traffic |
+| `--background-max` | 0.5 | Maximum reserved fraction |
+| `--disk-read` | `off` | Disk throughput preset |
 
-`BENCHMARK_SEED` defaults to 42 and provides the base for the six default
-seeds (offsets 0 through 5). Each component owns a separate RNG: consuming more
-endpoint selections does not change subsequent background or availability draws.
-Probabilities must be finite and in `[0, 1]`; at least one failure probability
-must be positive because trials select offline targets. Each trial searches up
-to 10,000 availability steps for an offline data shard. Speeds must be finite
-and positive. Seed zero is valid.
+Link speeds must be finite and positive. Background fractions must satisfy
+`0 <= min <= max < 1`. Set both bounds to zero to disable background traffic.
+
+### Updating existing commands
+
+Use `--code rs` in place of a positional code name in the end-to-end example.
+The decoding example still accepts `--cauchy`. Replace `-n`, `-d`, `-p` and `-e`
+with `--threads`, `--data`, `--parity` and `--extent-size` respectively.
+Both examples default to one thread, 1,000 trials and a 12 MiB extent.
+
+Use `--seed` (default 42) in place of `--availability-seed`, `--background-seed`,
+`--selection-seed`, `--target-seed`, `--data-seed` and `--disk-seed`. Each
+component gets an independent random stream. The new streams do not reproduce
+the old sequence of samples. With the same seed and topology, extra machine
+selections during one trial leave later trials' outages and background loads
+unchanged.
 
 ### Disk read presets
 
@@ -209,35 +210,19 @@ latency targets. These are simulated disk-only reads of 1 MiB (1,048,576 bytes).
 | `fast` | 2.2604 | 0.9 / 5 | 1.04 / 4.23 |
 
 The spreads are modeling assumptions. Samples can exceed the rated speed.
-The benchmark prints decimal kB/us (1 kB/us = 1,000 MB/s)
-and variance in (kB/us)^2. Each read takes its byte count divided by its sampled
-throughput. Disk delays advance simulated time without sleeping on the host.
-
-`--disk-seed` controls the benchmark’s disk generator. The session borrows it
-and samples once per accepted helper in request order. Reusing the
-seed reproduces disk samples given the same read order and standard library.
+Each simulated read takes its byte count divided by the sampled throughput.
+Disk delays advance simulated time without sleeping on the host. A helper
+samples once per accepted read in request order.
 
 ```sh
-# Small runs; every successful reconstruction is byte-verified.
-build/benchmarks/e2e rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0 --disk-read med --disk-seed 47
-build/benchmarks/e2e cauchy -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0.5
-build/benchmarks/e2e replica -p 3 -e 1024 --repetitions 10 --nodes-per-rack 2
+build/benchmarks/e2e --code rs --data 4 --parity 3 --extent-size 4096 --repetitions 10 --background-max 0 --disk-read med --seed 47 --wall-clock
 ```
 
-The summary records dimensions, topology grouping, threads, seeds, failure
-probabilities, and availability-step count. End-to-end runs also report link
-capacities, background bounds, redundancy, and strip count. Success and failure
-timings are reported separately with population variance and interpolated
-percentiles. Failures from insufficient helpers or no healthy reconstruction
-machine are expected samples; unexpected execution errors fail the benchmark.
-
-To make paired comparisons with identical topology, copy the same already
-sampled `FluidNetworkModel` scenario for each repair; each copy tracks its own
-flows. These executables measure one code per run, not paired trials. Equal seeds
-alone do not give identical scenarios across different topologies: the number
-and order of draws depend on links and machines. Replay also requires the same
-configuration, call sequence, build settings, and standard-library implementation.
-Wall-clock timings and redundant-request arrival order are not deterministic.
+Every successful reconstruction is byte-verified. Insufficient helpers and
+unavailable reconstruction hosts count as failed trials. Unexpected execution
+errors stop the benchmark. To replay a run, keep the configuration, call
+sequence, build settings and standard library the same. Wall-clock timings
+and the arrival order of redundant requests can still vary.
 
 ## References
 

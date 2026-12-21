@@ -69,11 +69,11 @@ namespace benchmark
         {"off", 0, 0}, {"slow", 0.270L, 2.0357L},
         {"med", 0.560L, 1.1065L}, {"fast", 14.0L, 2.2604L}};
 
-    inline DiskPreset parse_disk_profile(std::string_view name)
+    inline DiskSpeed parse_disk_speed(std::string_view name)
     {
-        for (auto profile : disk_profiles)
-            if (profile.name == name)
-                return profile;
+        for (size_t i = 0; i < std::size(disk_profiles); ++i)
+            if (disk_profiles[i].name == name)
+                return static_cast<DiskSpeed>(i);
         throw std::invalid_argument("--disk-read expects off, slow, med or fast");
     }
 
@@ -232,22 +232,6 @@ namespace benchmark
         return value;
     }
 
-    inline size_t padded_shard_bytes(size_t extent_size, layout_info const &layout)
-    {
-        if (layout.num_data_shards == 0 || layout.pad_to == 0)
-            throw std::invalid_argument("Invalid shard layout");
-        const size_t bytes = extent_size / layout.num_data_shards + (extent_size % layout.num_data_shards != 0);
-        const size_t units = bytes / layout.pad_to + (bytes % layout.pad_to != 0);
-        if (units > std::numeric_limits<size_t>::max() / layout.pad_to)
-            throw std::overflow_error("Padded shard size overflows size_t");
-        return units * layout.pad_to;
-    }
-
-    inline double elapsed_ms(Clock::time_point start)
-    {
-        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    }
-
     inline double percentile(const std::vector<double> &sorted, double fraction)
     {
         const double index = fraction * (sorted.size() - 1);
@@ -303,12 +287,6 @@ namespace benchmark
     inline SampleStatistics summarize(std::span<const double> samples)
     {
         return samples.empty() ? SampleStatistics{} : compute_statistics(samples);
-    }
-
-    inline void print_statistics(std::string_view label, std::span<const double> samples,
-                                 std::ostream &out = std::cout)
-    {
-        print_distribution(label, summarize(samples), "ms", out);
     }
 
     struct OutcomeStatistics
@@ -443,45 +421,9 @@ namespace benchmark
         return extents;
     }
 
-    // Return the exact snapshot used to choose the unavailable data shard.
-    inline std::pair<ShardId, Availability> choose_offline_target(
-        const Cluster &cluster, size_t data_count, FailureProbability failures,
-        std::mt19937_64 &availability_rng, std::mt19937_64 &target_rng, size_t &time_steps)
-    {
-        for (size_t attempt = 0; attempt < 10000; ++attempt)
-        {
-            Availability availability(cluster.topology());
-            availability.sample_failures(failures, availability_rng);
-            ++time_steps;
-            std::vector<ShardId> candidates;
-            for (size_t id = 0; id < data_count; ++id)
-                if (!availability.available(cluster.locate({0, id})))
-                    candidates.push_back(ShardId{id});
-            if (!candidates.empty())
-            {
-                std::uniform_int_distribution<size_t> pick(0, candidates.size() - 1);
-                return {candidates[pick(target_rng)], std::move(availability)};
-            }
-        }
-        throw std::runtime_error("No offline data machine after 10000 availability steps");
-    }
-
     inline void verify_output(std::span<const std::byte> actual, std::span<const std::byte> expected)
     {
         if (!std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()))
             throw std::runtime_error("Reconstructed bytes do not match original data");
     }
-
-    struct Measurements
-    {
-        std::vector<double> success;
-        std::vector<double> failure;
-        size_t time_steps = 0;
-
-        explicit Measurements(size_t repetitions)
-        {
-            success.reserve(repetitions);
-            failure.reserve(repetitions);
-        }
-    };
 }
