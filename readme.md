@@ -110,19 +110,19 @@ For Reed–Solomon and Cauchy, decoding starts after the first `k` arrivals.
 ```sh
 make test
 make benchmark
-build/benchmarks/main rs --strategy rack-aggregation
-build/benchmarks/main cauchy --strategy hedged --extra-reads 2
-build/benchmarks/main azure --strategy local
+build/benchmarks/e2e rs --strategy rack-aggregation
+build/benchmarks/e2e cauchy --strategy hedged --extra-reads 2
+build/benchmarks/e2e azure --strategy local
 ```
 
-`build/benchmarks/main` reports simulated repair latency and wall-clock runtime
+`build/benchmarks/e2e` reports simulated repair latency and wall-clock runtime
 for `rs`, `cauchy`, `replica`, and `azure`. Simulated time includes disk reads,
 network transfers and computation through final decoding. Wall-clock time
 includes endpoint selection, output clearing, disk sampling, event processing,
 computation and cleanup. Encoding, failure and background sampling, scenario
 copying and byte verification happen outside the timer.
 
-`build/benchmarks/reed_solomon` measures only `decode()`; use `--cauchy` to select
+`build/benchmarks/decoding` measures only `decode()`; use `--cauchy` to select
 Cauchy. It includes validation and scratch allocation inside decoding, but
 excludes delivery, encoding, output allocation/zeroing, and verification. Network
 and selection options do not affect this compute-only path.
@@ -193,10 +193,10 @@ seed reproduces disk samples given the same read order and standard library.
 
 ```sh
 # Small runs; every successful reconstruction is byte-verified.
-build/benchmarks/main rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0 --disk-read med --disk-seed 47
-build/benchmarks/main cauchy -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0.5
-build/benchmarks/main replica -p 3 -e 1024 --repetitions 10 --nodes-per-rack 2
-build/benchmarks/reed_solomon --cauchy -d 4 -p 3 -e 4096 --repetitions 10
+build/benchmarks/e2e rs -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0 --disk-read med --disk-seed 47
+build/benchmarks/e2e cauchy -d 4 -p 3 -e 4096 --repetitions 10 --background-max 0.5
+build/benchmarks/e2e replica -p 3 -e 1024 --repetitions 10 --nodes-per-rack 2
+build/benchmarks/decoding --cauchy -d 4 -p 3 -e 4096 --repetitions 10
 ```
 
 The summary records dimensions, topology grouping, threads, seeds, failure
