@@ -4,8 +4,8 @@
 
 std::vector<ShardId> HedgedReadStrategy::select_helpers(const RepairSession &session) const
 {
-    const auto candidates = repair::available_helpers(code, session);
-    const auto required = repair::recovery_count(code, candidates.size());
+    const auto candidates = repair::available_helpers(code_, session);
+    const auto required = repair::recovery_count(code_, candidates.size());
     const auto spares = std::min(extra_reads, candidates.size() - required);
     const auto racks = repair::group_by_rack(session, candidates);
     std::vector<ShardId> helpers;
@@ -25,12 +25,12 @@ std::vector<ShardId> HedgedReadStrategy::select_helpers(const RepairSession &ses
 decode_status HedgedReadStrategy::repair(const RepairSession &session) const
 {
     const auto candidates = select_helpers(session);
-    const auto required = repair::recovery_count(code, candidates.size());
+    const auto required = repair::recovery_count(code_, candidates.size());
     repair::PendingReads pending;
     std::vector<shard> received;
     if (!required || !repair::submit_reads(session, candidates, pending))
         return decode_status::failure;
     if (!repair::receive_shards(session, pending, received, required))
         return decode_status::failure;
-    return repair::decode(code, session, std::move(received));
+    return repair::decode(code_, session, std::move(received));
 }

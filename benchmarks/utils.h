@@ -17,6 +17,7 @@
 #include "src/shard_placement.h"
 #include "src/availability.h"
 #include "src/cluster.h"
+#include "src/network_conditions/fluid_network_model.h"
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -45,6 +46,8 @@ namespace benchmark
     inline constexpr size_t shard_bytes = BENCHMARK_SHARD_BYTES;
     static_assert(shard_bytes > 0);
     static_assert(BENCHMARK_CAUCHY_STRIPS > 0 && BENCHMARK_CAUCHY_STRIPS <= 255);
+
+    enum class DiskSpeed { off, slow, med, fast };
 
     struct DiskPreset
     {
@@ -312,12 +315,30 @@ namespace benchmark
         return topology;
     }
 
-    inline Cluster make_cluster(ClusterTopology topology, size_t shards, DiskPreset disk = disk_profiles[0])
+    // Placement is chosen separately, after the experiment's code is known.
+    inline Cluster make_cluster(ClusterTopology topology, DiskSpeed speed = DiskSpeed::off)
     {
-        Cluster cluster(std::move(topology), {disk.mean, disk.variance()});
-        place_extent(cluster, ExtentId{0}, shards, RoundRobinPlacement{});
-        return cluster;
+        const auto index = static_cast<size_t>(speed);
+        if (index >= std::size(disk_profiles)) throw std::invalid_argument("Unknown disk speed");
+        const auto &disk = disk_profiles[index];
+        return Cluster(std::move(topology), {disk.mean, disk.variance()});
     }
+
+    inline Cluster make_cluster(size_t racks, size_t nodes_per_rack, DiskSpeed speed = DiskSpeed::off)
+    {
+        if (nodes_per_rack && racks > std::numeric_limits<size_t>::max() / nodes_per_rack)
+            throw std::overflow_error("Machine count overflows size_t");
+        return make_cluster(make_topology(racks * nodes_per_rack, nodes_per_rack), speed);
+    }
+
+    // The supplied layout must outlive this network and all copies of it.
+    inline FluidNetworkModel make_network(const ClusterTopology &layout, long double machine_kb_per_us,
+                                          long double rack_kb_per_us)
+    {
+        return FluidNetworkModel(layout, {rack_kb_per_us, rack_kb_per_us},
+                                 {machine_kb_per_us, machine_kb_per_us});
+    }
+    FluidNetworkModel make_network(const ClusterTopology &&, long double, long double) = delete;
 
     // Return the exact snapshot used to choose the unavailable data shard.
     inline std::pair<ShardId, Availability> choose_offline_target(

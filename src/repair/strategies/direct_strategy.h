@@ -6,7 +6,9 @@
 class DirectStrategy final : public RepairStrategy
 {
 public:
-    explicit DirectStrategy(const ErasureCode &code) : code(code) {}
+    explicit DirectStrategy(const ErasureCode &code) : code_(code) {}
+
+    [[nodiscard]] const ErasureCode &code() const override { return code_; }
 
     [[nodiscard]] decode_status repair(const RepairSession &session) const override;
 
@@ -15,5 +17,5 @@ public:
                                        std::span<const ShardId> helpers) const;
 
 private:
-    const ErasureCode &code;
+    const ErasureCode &code_;
 };

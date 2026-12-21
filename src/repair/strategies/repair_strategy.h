@@ -10,8 +10,10 @@ class RepairStrategy
 public:
     virtual ~RepairStrategy() = default;
 
+    // The caller keeps the code alive for the lifetime of the strategy.
+    [[nodiscard]] virtual const ErasureCode &code() const = 0;
+
     // Reconstruct the target into the session's zeroed output and wait for
     // the final computation. Session teardown cancels outstanding requests.
-    // Strategies borrow the code used to encode the extent.
     [[nodiscard]] virtual decode_status repair(const RepairSession &session) const = 0;
 };

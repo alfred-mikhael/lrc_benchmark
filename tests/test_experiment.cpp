@@ -1,9 +1,94 @@
 #include "benchmarks/experiment.h"
+#include "src/codes/lrc/azure_lrc.h"
+#include "src/codes/reed_solomon/reed_solomon.h"
+#include "src/repair/strategies/direct_strategy.h"
+#include "src/repair/strategies/local_strategy.h"
 #include <gtest/gtest.h>
 
 namespace
 {
     using benchmark::Options;
+
+    TEST(ExperimentConfiguration, ShortFormRequiresPlacementForExtentZero)
+    {
+        Options options;
+        ReedSolomonCode code(4, 2, options.thread_count);
+        EXPECT_THROW(make_cluster(options, code), std::invalid_argument);
+        options.racks = 2;
+        options.nodes_per_rack = 3;
+        options.disk_speed = benchmark::DiskSpeed::fast;
+        options.placement = RoundRobinPlacement{};
+        auto cluster = make_cluster(options, code);
+        EXPECT_EQ(cluster.get_shard_locations().size(), 6u);
+        EXPECT_EQ(cluster.locate({0, 1}), (MachineLocation{1, 0}));
+        EXPECT_GT(cluster.disk({1, 2}).mean, 0);
+        EXPECT_EQ(std::get<FailureCount>(options.failures).machines, 0u);
+        EXPECT_EQ(std::get<FailureCount>(options.failures).racks, 0u);
+        EXPECT_EQ(options.background_min, 0);
+        EXPECT_EQ(options.background_max, 0);
+        auto policy = options.selection(42);
+        EXPECT_NE(dynamic_cast<UniformMachineSelection *>(policy.get()), nullptr);
+    }
+
+    TEST(ExperimentConfiguration, StrategiesExposeTheCodeTheyBorrow)
+    {
+        AzureLRC code(1);
+        DirectStrategy direct(code);
+        LocalStrategy local(code);
+        const RepairStrategy &strategy = local;
+        EXPECT_EQ(&direct.code(), &strategy.code());
+        EXPECT_EQ(&local.code(), &code);
+    }
+
+    TEST(ExperimentConfiguration, ExplicitClusterAllowsDifferentPlacementsPerExtent)
+    {
+        auto cluster = benchmark::make_cluster(2, 3);
+        place_extent(cluster, {7}, 6, SequentialPlacement{});
+        place_extent(cluster, {9}, 6, RoundRobinPlacement{});
+        auto network = benchmark::make_network(cluster.topology(), 1, 2);
+        EXPECT_EQ(&network.topology(), &cluster.topology());
+        EXPECT_EQ(cluster.locate({7, 1}), (MachineLocation{0, 1}));
+        EXPECT_EQ(cluster.locate({9, 1}), (MachineLocation{1, 0}));
+        EXPECT_THROW(benchmark::make_cluster(0, 3), std::invalid_argument);
+        EXPECT_THROW(benchmark::make_network(cluster.topology(), 0, 2), std::invalid_argument);
+    }
+
+    TEST(ExperimentConfiguration, AcceptsCustomImplementations)
+    {
+        struct CustomCode : ReedSolomonCode
+        {
+            CustomCode() : ErasureCode(4, 2), ReedSolomonCode(4, 2, 1) {}
+        };
+        struct CustomStrategy : RepairStrategy
+        {
+            const CustomCode &source;
+            explicit CustomStrategy(const CustomCode &code) : source(code) {}
+            const CustomCode &code() const override { return source; }
+            decode_status repair(const RepairSession &) const override { return decode_status::failure; }
+        };
+        struct FirstMachine : MachineSelectionPolicy
+        {
+            MachineLocation select(std::span<const MachineLocation> machines) override
+            {
+                return machines.front();
+            }
+        };
+
+        Options options;
+        CustomCode code;
+        CustomStrategy strategy(code);
+        EXPECT_EQ(&strategy.code(), &code);
+        options.selection = [](uint64_t) { return std::make_unique<FirstMachine>(); };
+        options.placement = [](const Cluster &, ExtentId, size_t count)
+        {
+            return Placement(count, MachineLocation{7, 9});
+        };
+        options.failures = FailureProbability{.machine = 0.25};
+        Cluster cluster(ClusterTopology{{7, 9}});
+        auto locations = options.placement(cluster, {0}, 6);
+        EXPECT_EQ(locations.size(), 6u);
+        EXPECT_EQ(options.selection(42)->select(locations), (MachineLocation{7, 9}));
+    }
 
     Options parse(std::initializer_list<const char *> args)
     {

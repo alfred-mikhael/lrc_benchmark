@@ -63,8 +63,9 @@ namespace
         verify_output({result.get(), storage.shard_size()}, {storage.shard(target).get(), storage.shard_size()});
     }
 
-    void run_benchmark(const ErasureCode &code, const RepairStrategy &strategy, const ExampleOptions &options)
+    void run_benchmark(const RepairStrategy &strategy, const ExampleOptions &options)
     {
+        const auto &code = strategy.code();
         std::mt19937_64 generator(options.data_seed);
         EncodedExtent storage(code, options.extent_size, [&](auto bytes) {
             for (auto &byte : bytes) byte = static_cast<std::byte>(generator() & 255);
@@ -111,6 +112,6 @@ int main(int argc, char **argv)
         const auto code = benchmark::make_code(options);
         std::cout << "Threads: " << options.thread_count << '\n';
         const auto strategy = make_strategy(*code, options);
-        run_benchmark(*code, *strategy, options);
+        run_benchmark(*strategy, options);
     });
 }

@@ -7,10 +7,12 @@
 class LocalStrategy final : public RepairStrategy
 {
 public:
-    explicit LocalStrategy(const LRC &code) : code(code) {}
+    explicit LocalStrategy(const LRC &code) : code_(code) {}
+
+    [[nodiscard]] const LRC &code() const override { return code_; }
 
     [[nodiscard]] decode_status repair(const RepairSession &session) const override;
 
 private:
-    const LRC &code;
+    const LRC &code_;
 };

@@ -3,8 +3,8 @@
 
 decode_status DirectStrategy::repair(const RepairSession &session) const
 {
-    auto helpers = repair::available_helpers(code, session);
-    helpers.resize(repair::recovery_count(code, helpers.size()));
+    auto helpers = repair::available_helpers(code_, session);
+    helpers.resize(repair::recovery_count(code_, helpers.size()));
     return repair(session, helpers);
 }
 
@@ -16,5 +16,5 @@ decode_status DirectStrategy::repair(const RepairSession &session, std::span<con
         return decode_status::failure;
     if (!repair::receive_shards(session, pending, received, helpers.size()))
         return decode_status::failure;
-    return repair::decode(code, session, std::move(received));
+    return repair::decode(code_, session, std::move(received));
 }

@@ -6,7 +6,7 @@
 
 std::vector<ShardId> RackAggregationStrategy::select_helpers(const RepairSession &session) const
 {
-    const auto available = repair::available_helpers(code, session);
+    const auto available = repair::available_helpers(code_, session);
     const auto racks = repair::group_by_rack(session, available);
 
     // Stable sorting preserves rack ID order on ties and encoding order within racks.
@@ -15,7 +15,7 @@ std::vector<ShardId> RackAggregationStrategy::select_helpers(const RepairSession
         groups.emplace_back(ids);
     std::ranges::stable_sort(groups, std::greater{}, &std::span<const ShardId>::size);
 
-    auto remaining = repair::recovery_count(code, available.size());
+    auto remaining = repair::recovery_count(code_, available.size());
     std::vector<ShardId> helpers;
     for (auto group : groups)
     {
@@ -32,7 +32,7 @@ decode_status RackAggregationStrategy::repair(const RepairSession &session) cons
 {
     auto helpers = select_helpers(session);
     repair::PendingAggregates pending;
-    if (!repair::submit_aggregate_reads(code, session, helpers, pending))
+    if (!repair::submit_aggregate_reads(code_, session, helpers, pending))
         return decode_status::failure;
 
     std::vector<std::shared_ptr<const uint8_t[]>> parts;
@@ -50,7 +50,7 @@ decode_status RackAggregationStrategy::repair(const RepairSession &session) cons
 
     // Each rack already applied its weights. Add the contributions with
     // unit coefficients using the same layout as the original shards.
-    auto combine = [&code = code, parts = std::move(parts), output = session.output,
+    auto combine = [&code = code_, parts = std::move(parts), output = session.output,
                     bytes = session.shard_size](auto, auto) {
         std::vector<std::span<const uint8_t>> inputs;
         for (const auto &part : parts)

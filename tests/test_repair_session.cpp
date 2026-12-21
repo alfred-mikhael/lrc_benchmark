@@ -23,12 +23,18 @@ using namespace std::chrono_literals;
 class ControlledStrategy : public RepairStrategy
 {
 public:
+    explicit ControlledStrategy(const ErasureCode &code) : code_(code) {}
+    const ErasureCode &code() const override { return code_; }
+
     std::function<decode_status(const RepairSession &)> on_repair;
 
     decode_status repair(const RepairSession &context) const override
     {
         return on_repair(context);
     }
+
+private:
+    const ErasureCode &code_;
 };
 
 const Computation copy_first_input = [](auto inputs, auto outputs)
@@ -64,7 +70,7 @@ class RepairSessionTest : public ::testing::Test
 {
 protected:
     ReplicaCode code{1, 4};
-    ControlledStrategy strategy;
+    ControlledStrategy strategy{code};
     EncodedExtent data{code, 8, [](auto bytes) {
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = std::byte(i + 1);
     }};
