@@ -33,9 +33,9 @@ namespace
     }
 
     void measure_repair(const EncodedExtent &storage, const RepairStrategy &strategy,
-                        const StorageConditions &conditions,
+                        const Cluster &cluster, const Availability &availability,
                         FluidNetworkModel scenario, MachineSelectionPolicy &selection,
-                        ShardId target,
+                        ShardId target, std::mt19937_64 &disk_rng,
                         Measurements &wall_clock, Measurements &simulated)
     {
         DeliveryScheduler scheduler;
@@ -46,7 +46,8 @@ namespace
         const auto start = Clock::now();
         try
         {
-            RepairSession session(storage, {0}, target, conditions, scheduler, std::move(scenario), selection);
+            RepairSession session(storage, {0}, target, cluster, availability, scheduler,
+                                  std::move(scenario), selection, disk_rng);
             result = session.read(strategy);
         }
         catch (const std::runtime_error &error)
@@ -71,7 +72,7 @@ namespace
         });
         const auto cluster = make_cluster(make_topology(storage.num_shards(), options.nodes_per_rack),
                                           storage.num_shards(), options.disk);
-        StorageConditions conditions(cluster, options.disk_seed);
+        std::mt19937_64 disk_rng(options.disk_seed);
         std::mt19937_64 availability_rng(options.availability_seed);
         const auto baseline_network = make_network(cluster.topology(), options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
@@ -80,12 +81,12 @@ namespace
         Measurements wall_clock(options.repetitions), simulated(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
-            const auto target = choose_offline_target(conditions, code.num_data_shards(),
+            const auto [target, availability] = choose_offline_target(cluster, code.num_data_shards(),
                 {options.node_failure, options.rack_failure}, availability_rng, target_generator, wall_clock.time_steps);
             auto scenario = baseline_network;
             scenario.sample_background_load(background);
-            measure_repair(storage, strategy, conditions, std::move(scenario), selection,
-                           target, wall_clock, simulated);
+            measure_repair(storage, strategy, cluster, availability, std::move(scenario),
+                           selection, target, disk_rng, wall_clock, simulated);
         }
         std::cout << "End-to-end repair (" << options.code << "): wall-clock time includes endpoint selection,"
                      " output allocation and zeroing, event processing, computation, decoding, and scheduler cleanup.\n"

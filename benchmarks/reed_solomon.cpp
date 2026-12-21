@@ -42,13 +42,13 @@ namespace
         std::vector<shard> parity;
     };
 
-    Helpers select_helpers(const StorageConditions &conditions,
+    Helpers select_helpers(const Cluster &cluster, const Availability &availability,
                            const std::vector<shard> &buffers, size_t data_count)
     {
         Helpers helpers;
         for (size_t id = 0; id < buffers.size(); ++id)
         {
-            if (conditions.get_machine_status(conditions.get_shard_location({0, id})))
+            if (availability.available(cluster.locate({0, id})))
             {
                 auto &destination = id < data_count ? helpers.data : helpers.parity;
                 destination.push_back(buffers[id]);
@@ -83,16 +83,15 @@ namespace
         const size_t data_count = code.num_data_shards();
         const auto buffers = make_shards(code, options.extent_size, options.data_seed);
         const auto cluster = make_cluster(make_topology(buffers.size(), options.nodes_per_rack), buffers.size());
-        StorageConditions conditions(cluster);
         std::mt19937_64 availability_rng(options.availability_seed);
         std::mt19937_64 target_generator(options.target_seed);
         Measurements measurements(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)
         {
-            const ShardId target = choose_offline_target(
-                conditions, data_count, {options.node_failure, options.rack_failure},
+            const auto [target, availability] = choose_offline_target(
+                cluster, data_count, {options.node_failure, options.rack_failure},
                 availability_rng, target_generator, measurements.time_steps);
-            const auto helpers = select_helpers(conditions, buffers, data_count);
+            const auto helpers = select_helpers(cluster, availability, buffers, data_count);
             measure_decode(code, helpers, target, buffers[target.id].view(), measurements);
         }
         std::cout << "Decoding only: includes validation, helper selection inside decode, and scratch allocation;"

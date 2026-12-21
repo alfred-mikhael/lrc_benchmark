@@ -29,15 +29,17 @@ namespace
         for (size_t i = 0; i < extent.num_shards(); ++i)
             layout.add_machine({{i % 2}, {i}});
         Cluster cluster(std::move(layout));
-        StorageConditions storage(cluster);
+        Availability availability(cluster.topology());
+        std::mt19937_64 disks(47);
         for (size_t i = 0; i < extent.num_shards(); ++i)
             cluster.add_shard({{0}, {i}}, {{i % 2}, {i}});
-        storage.change_machine_status({{0}, {0}}, false);
+        availability.fail_machine({{0}, {0}});
         if (lose_second)
-            storage.change_machine_status({{1}, {1}}, false);
+            availability.fail_machine({{1}, {1}});
         UniformMachineSelection selection(42);
         DeliveryScheduler scheduler(std::chrono::microseconds(1));
-        RepairSession session(extent, {0}, {0}, storage, scheduler, FluidNetworkModel(cluster.topology()), selection);
+        RepairSession session(extent, {0}, {0}, cluster, availability, scheduler,
+                              FluidNetworkModel(cluster.topology()), selection, disks);
         ASSERT_EQ(repair(session), expected);
         if (expected == decode_status::success)
         {

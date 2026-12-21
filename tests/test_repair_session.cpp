@@ -2,7 +2,9 @@
 #include "src/repair/strategies/rack_aggregation_strategy.h"
 #include "src/delivery_scheduler.h"
 #include "src/repair_session.h"
-#include "src/storage_conditions.h"
+#include "src/availability.h"
+#include "src/cluster.h"
+#include "src/shard_placement.h"
 #include "src/codes/lrc/replica_code.h"
 #include "src/codes/reed_solomon/reed_solomon.h"
 #include "src/codes/reed_solomon/cauchy_rs.h"
@@ -69,7 +71,8 @@ protected:
     std::shared_ptr<const std::byte[]> result;
     const ClusterTopology layout{{7, 0}, {7, 1}, {7, 2}, {8, 0}, {8, 9}};
     Cluster cluster{layout};
-    StorageConditions conditions{cluster};
+    Availability availability{cluster.topology()};
+    std::mt19937_64 disks{47};
     RecordingSelection selection;
     DeliveryScheduler scheduler{5us};
 
@@ -88,9 +91,15 @@ protected:
         result.set_machine_capacity({7, 2}, {helper_speed, helper_speed});
         return result;
     }
-    std::span<const std::byte> read(FluidNetworkModel scenario = {})
+    RepairSession start(ExtentId extent, ShardId target)
     {
-        result = RepairSession(data, {0}, {0}, conditions, scheduler, std::move(scenario), selection).read(strategy);
+        return RepairSession(data, extent, target, cluster, availability, scheduler,
+                             network(), selection, disks);
+    }
+
+    std::span<const std::byte> read(FluidNetworkModel scenario)
+    {
+        result = RepairSession(data, {0}, {0}, cluster, availability, scheduler, std::move(scenario), selection, disks).read(strategy);
         return {result.get(), data.shard_size()};
     }
     void expect_contents(std::span<const std::byte> actual)
@@ -109,18 +118,65 @@ protected:
 };
 }
 
+TEST_F(RepairSessionTest, RejectsMismatchedTopologyBeforeSelectingAMachine)
+{
+    const Cluster other(cluster);
+    Availability wrong(other.topology());
+    availability.fail_machine({7, 0});
+    wrong.fail_machine({7, 0});
+    EXPECT_THROW(RepairSession(data, {0}, {0}, cluster, wrong, scheduler,
+                               network(), selection, disks), std::invalid_argument);
+    EXPECT_THROW(read(FluidNetworkModel(other.topology())), std::invalid_argument);
+    EXPECT_TRUE(selection.calls.empty());
+}
+
+TEST_F(RepairSessionTest, OneOutageAffectsTwoPlacementsOfTheSameBytesDifferently)
+{
+    place_extent(cluster, {2}, data.num_shards(), SequentialPlacement{});
+    place_extent(cluster, {3}, data.num_shards(), RoundRobinPlacement{});
+    availability.fail_machine({7, 1});
+    {
+        auto session = start({2}, {1});
+        EXPECT_FALSE(session.available({1}));
+        expect_contents({session.read(DirectStrategy(code)).get(), data.shard_size()});
+    }
+    auto session = start({3}, {1});
+    EXPECT_TRUE(session.available({1}));
+    EXPECT_EQ(session.read(strategy), data.shard({1}));
+    EXPECT_FALSE(availability.available({7, 1}));
+}
+
 TEST_F(RepairSessionTest, HealthyReadsUseLocalTransfersWithoutSelection)
 {
     for (size_t extent = 0; extent < 2; ++extent)
         for (size_t shard = 0; shard < 4; ++shard)
         {
-            EXPECT_EQ(RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).reconstruction,
-                      conditions.get_shard_location({{extent}, {shard}}));
-            expect_contents({RepairSession(data, {extent}, {shard}, conditions, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
+            auto session = start({extent}, {shard});
+            EXPECT_EQ(session.reconstruction, cluster.locate({{extent}, {shard}}));
+            expect_contents({session.read(strategy).get(), data.shard_size()});
         }
     EXPECT_TRUE(selection.calls.empty());
     scheduler.start(network());
     EXPECT_FALSE(scheduler.network_wait());
+}
+
+TEST_F(RepairSessionTest, FreshSessionsAdvanceOnlyTheBorrowedDiskStream)
+{
+    cluster.set_disk({7, 0}, {2, 1});
+    auto reference = disks;
+    std::mt19937_64 failures(11);
+    for (int trial = 0; trial < 10; ++trial)
+    {
+        availability = Availability(cluster.topology());
+        availability.sample_failures(FailureProbability{0.5, 0.5}, failures);
+        availability.restore_rack({7});
+        availability.restore_machine({7, 0});
+        const auto expected = get_disk_read_delay(cluster.disk({7, 0}), data.shard_size(), reference);
+        auto session = start({0}, {0});
+        EXPECT_EQ(session.read(strategy), data.shard({0}));
+        EXPECT_EQ(session.now(), sim_time::after_microseconds({}, expected.count()));
+        EXPECT_EQ(disks, reference);
+    }
 }
 
 TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
@@ -130,37 +186,37 @@ TEST_F(RepairSessionTest, HealthyReadChargesDiskTimeAndResetsBetweenReads)
         cluster.move_shard({{0}, {id}}, {{7}, {0}});
     for (size_t id : {0u, 1u})
     {
-        expect_contents({RepairSession(data, {0}, {id}, conditions, scheduler, network(), selection).read(strategy).get(), data.shard_size()});
+        expect_contents({start({0}, {id}).read(strategy).get(), data.shard_size()});
         EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 8us);
     }
 }
 
 TEST_F(RepairSessionTest, ReconstructionCandidatesAreDistinctHealthyExtentHolders)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     cluster.move_shard({{0}, {2}}, {{7}, {1}});
-    EXPECT_EQ(RepairSession(data, {0}, {0}, conditions, scheduler, network(), selection).reconstruction, (MachineLocation{{7}, {1}}));
+    EXPECT_EQ(start({0}, {0}).reconstruction, (MachineLocation{{7}, {1}}));
     ASSERT_EQ(selection.calls.size(), 1u);
     EXPECT_EQ(selection.calls.front(), (std::vector<MachineLocation>{{{7}, {1}}, {{8}, {0}}}));
-    conditions.change_rack_status({7}, false);
-    EXPECT_EQ(RepairSession(data, {0}, {0}, conditions, scheduler, network(), selection).reconstruction, (MachineLocation{{8}, {0}}));
-    conditions.change_rack_status({8}, false);
-    EXPECT_THROW(read(), std::runtime_error);
+    availability.fail_rack({7});
+    EXPECT_EQ(start({0}, {0}).reconstruction, (MachineLocation{{8}, {0}}));
+    availability.fail_rack({8});
+    EXPECT_THROW(read(network()), std::runtime_error);
     EXPECT_EQ(selection.calls.size(), 2u);
 }
 
 TEST_F(RepairSessionTest, ValidatesIndicesAndCompletePlacementBeforeSelection)
 {
-    EXPECT_THROW(RepairSession(data, {2}, {0}, conditions, scheduler, network(), selection).reconstruction, std::out_of_range);
-    EXPECT_THROW(RepairSession(data, {0}, {4}, conditions, scheduler, network(), selection).reconstruction, std::out_of_range);
+    EXPECT_THROW(start({2}, {0}).reconstruction, std::out_of_range);
+    EXPECT_THROW(start({0}, {4}).reconstruction, std::out_of_range);
     cluster.add_shard({{2}, {0}}, {{7}, {0}});
-    EXPECT_THROW(RepairSession(data, {2}, {0}, conditions, scheduler, network(), selection).read(strategy), std::out_of_range);
+    EXPECT_THROW(start({2}, {0}).read(strategy), std::out_of_range);
     EXPECT_TRUE(selection.calls.empty());
 }
 
 TEST_F(RepairSessionTest, RejectsIneligiblePolicyResult)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     selection.choose = [](auto) { return MachineLocation{{7}, {0}}; };
     EXPECT_THROW(read(network()), std::invalid_argument);
     scheduler.start(network());
@@ -185,7 +241,7 @@ TEST(MachineSelectionTest, SeededUniformPolicyReplaysWithoutWeightingDuplicateMa
 
 TEST_F(RepairSessionTest, RejectsOutputOverflowBeforeAllocation)
 {
-    RepairSession session(data, {0}, {0}, conditions, scheduler, network(), selection);
+    RepairSession session(data, {0}, {0}, cluster, availability, scheduler, network(), selection, disks);
     auto request = RequestParameters::direct({{1}}, copy_first_input, std::numeric_limits<size_t>::max());
     EXPECT_THROW(session.submit(request), std::overflow_error);
     EXPECT_FALSE(session.network_wait());
@@ -193,7 +249,7 @@ TEST_F(RepairSessionTest, RejectsOutputOverflowBeforeAllocation)
 
 TEST_F(RepairSessionTest, DirectRequestsUseReconstructionAndAllowAdaptiveSubmissions)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     selection.choose = [](auto candidates) { return candidates.back(); };
     strategy.on_repair = [&](const RepairSession &context) {
         for (size_t id : {1u, 2u})
@@ -206,12 +262,12 @@ TEST_F(RepairSessionTest, DirectRequestsUseReconstructionAndAllowAdaptiveSubmiss
     expect_contents(read(network()));
     EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 10us + 128ns);
     EXPECT_EQ(selection.calls.size(), 1u);
-    EXPECT_EQ(conditions.get_shard_location({{0}, {0}}), (MachineLocation{{7}, {0}}));
+    EXPECT_EQ(cluster.locate({{0}, {0}}), (MachineLocation{{7}, {0}}));
 }
 
 TEST_F(RepairSessionTest, AggregationWaitsForInputsThenTransfersOutputFromSelectedHelper)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     selection.choose = [&](auto candidates) {
         return selection.calls.size() == 1 ? candidates.back() : candidates.front();
     };
@@ -234,23 +290,22 @@ TEST_F(RepairSessionTest, AggregationWaitsForInputsThenTransfersOutputFromSelect
 
 TEST_F(RepairSessionTest, AggregatorCandidatesDeduplicateHelpersAndLocalInputsAreReady)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     cluster.move_shard({{0}, {2}}, {{7}, {1}});
     strategy.on_repair = [&](const RepairSession &context) {
         if (!context.submit(RequestParameters::aggregated({{1}, {2}}, copy_first_input))) return decode_status::failure;
         return receive(context);
     };
-    static const ClusterTopology single{{7, 1}};
-    FluidNetworkModel local(single); // Accidental remote routing fails.
-    expect_contents(read(local));
+    expect_contents(read(network()));
+    EXPECT_EQ(scheduler.now(), sim_time::TimePoint{} + 5us);
     ASSERT_EQ(selection.calls.size(), 2u);
     EXPECT_EQ(selection.calls.back(), (std::vector<MachineLocation>{{{7}, {1}}}));
 }
 
 TEST_F(RepairSessionTest, UnavailableHelperRejectsWholeRequestWithoutSelectionOrComputation)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
-    conditions.change_machine_status({{7}, {1}}, false);
+    availability.fail_machine({{7}, {0}});
+    availability.fail_machine({{7}, {1}});
     strategy.on_repair = [&](const RepairSession &context) {
         auto rejected = RequestParameters::aggregated({{1}, {2}}, [](auto, auto) {
             ADD_FAILURE() << "Rejected request computed";
@@ -271,24 +326,23 @@ TEST_F(RepairSessionTest, OnlyAcceptedHelpersConsumeDiskSamplesInRequestOrder)
     // from the second sample, even though its shard ID sorts first.
     cluster.set_disk({7, 1}, {0.00001L, 1e-11L});
     cluster.set_disk({7, 2}, {3, 0.4});
-    conditions.change_machine_status({7, 0}, false);
-    const auto reference = conditions;
-    RepairSession session(data, {0}, {1}, conditions, scheduler, network(), selection);
+    availability.fail_machine({7, 0});
+    auto reference = disks;
+    RepairSession session(data, {0}, {1}, cluster, availability, scheduler, network(), selection, disks);
     EXPECT_FALSE(session.submit(RequestParameters::direct_batch({{1}, {0}})));
     EXPECT_THROW(session.submit(RequestParameters::direct_batch({{1}, {1}})), std::invalid_argument);
     EXPECT_THROW(session.submit(RequestParameters::direct_batch({{1}, {3}})), std::invalid_argument);
     const auto id = session.submit(RequestParameters::direct_batch({{2}, {1}}));
     ASSERT_TRUE(id);
-    reference.get_disk_read_delay({7, 2}, data.shard_size());
-    const auto local = reference.get_disk_read_delay({7, 1}, data.shard_size());
+    get_disk_read_delay(cluster.disk({7, 2}), data.shard_size(), reference);
+    const auto local = get_disk_read_delay(cluster.disk({7, 1}), data.shard_size(), reference);
     EXPECT_EQ(session.network_wait(*id).completed_at, sim_time::after_microseconds({}, local.count()));
-    EXPECT_EQ(conditions.get_disk_read_delay({7, 1}, data.shard_size()),
-              reference.get_disk_read_delay({7, 1}, data.shard_size()));
+    EXPECT_EQ(disks, reference);
 }
 
 TEST_F(RepairSessionTest, DirectRequestCanDeliverUnmodifiedInput)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &context) {
         if (!context.submit(RequestParameters::direct({1}))) return decode_status::failure;
         const auto batch = context.receive();
@@ -303,7 +357,7 @@ TEST_F(RepairSessionTest, DirectRequestCanDeliverUnmodifiedInput)
 
 TEST_F(RepairSessionTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &context) {
         auto request = RequestParameters::direct({{1}}, [](auto, auto) -> bool {
             throw std::runtime_error("Compute exception");
@@ -323,7 +377,7 @@ TEST_F(RepairSessionTest, CallbackFailurePropagatesAndSchedulerCanBeReused)
 
 TEST_F(RepairSessionTest, RepairExceptionCancelsQueuedComputationAndPreservesFailure)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &) -> decode_status {
         scheduler.request(detail::ResolvedRequest::computation([](auto, auto) {
             ADD_FAILURE() << "Discarded computation ran";
@@ -337,7 +391,7 @@ TEST_F(RepairSessionTest, RepairExceptionCancelsQueuedComputationAndPreservesFai
 
 TEST_F(RepairSessionTest, FailedDecodeCancelsPendingRead)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &context) {
         auto request = RequestParameters::direct({{2}}, [](auto, auto) {
             ADD_FAILURE() << "Cancelled computation ran";
@@ -355,7 +409,7 @@ TEST_F(RepairSessionTest, FailedDecodeCancelsPendingRead)
 
 TEST_F(RepairSessionTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 {
-    conditions.change_rack_status({7}, false);
+    availability.fail_rack({7});
     strategy.on_repair = [&](const RepairSession &context) {
         if (!context.submit(RequestParameters::aggregated({{3}}, copy_first_input))) return decode_status::failure;
         return receive(context);
@@ -368,7 +422,7 @@ TEST_F(RepairSessionTest, RepairAcrossRackOutageUsesHealthyLocalHelper)
 
 TEST_F(RepairSessionTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferViews)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &context) {
         std::vector<const uint8_t *> addresses;
         auto request = RequestParameters::aggregated({{1}, {2}}, [&](auto inputs, auto outputs) {
@@ -396,7 +450,7 @@ TEST_F(RepairSessionTest, MultiOutputRequestDeliversOneBatchWithOriginalBufferVi
 
 TEST_F(RepairSessionTest, SubmissionExceptionFinalizesEarlierWork)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     strategy.on_repair = [&](const RepairSession &context) {
         context.submit(RequestParameters::direct({{2}}, copy_first_input));
         context.submit(RequestParameters::direct({{1}, {3}}, copy_first_input)); // Mixed racks.
@@ -410,7 +464,7 @@ TEST_F(RepairSessionTest, SubmissionExceptionFinalizesEarlierWork)
 
 TEST_F(RepairSessionTest, RejectedStartDoesNotCancelExistingSchedulerSession)
 {
-    conditions.change_machine_status({{7}, {0}}, false);
+    availability.fail_machine({{7}, {0}});
     scheduler.start(network());
     const auto id = scheduler.request(detail::ResolvedRequest::computation([](auto, auto) { return true; }));
     EXPECT_THROW(read(network()), std::logic_error);
@@ -426,7 +480,8 @@ protected:
     std::unique_ptr<EncodedExtent> storage;
     std::shared_ptr<const std::byte[]> result;
     std::optional<Cluster> cluster;
-    std::unique_ptr<StorageConditions> placement;
+    std::optional<Availability> availability;
+    std::mt19937_64 disks{47};
     std::optional<DeliveryScheduler> scheduler;
     UniformMachineSelection selection{123};
     std::vector<std::vector<std::byte>> originals;
@@ -442,14 +497,14 @@ protected:
         });
         const size_t total = code->num_data_shards() + code->num_parity_shards();
         scheduler.reset();
-        placement.reset();
+        availability.reset();
         ClusterTopology layout;
         for (size_t rack = 0; rack < racks; ++rack)
             layout.add_rack({rack});
         for (size_t id = 0; id < total; ++id)
             layout.add_machine({id % racks, id / racks});
         cluster.emplace(std::move(layout));
-        placement = std::make_unique<StorageConditions>(*cluster);
+        availability.emplace(cluster->topology());
         scheduler.emplace();
         for (size_t id = 0; id < total; ++id)
             cluster->add_shard({0, id}, {id % racks, id / racks});
@@ -464,7 +519,7 @@ protected:
     std::span<const std::byte> read(size_t id)
     {
         FluidNetworkModel scenario(cluster->topology(), {0.1, 0.1}, {0.1, 0.1});
-        RepairSession session(*storage, {0}, {id}, *placement, *scheduler, std::move(scenario), selection);
+        RepairSession session(*storage, {0}, {id}, *cluster, *availability, *scheduler, std::move(scenario), selection, disks);
         result = GetParam() == 0 ? session.read(DirectStrategy(*code))
                                  : session.read(RackAggregationStrategy(*code));
         return {result.get(), storage->shard_size()};
@@ -472,11 +527,11 @@ protected:
 
     void expect_repaired(size_t target)
     {
-        const auto old_location = placement->get_shard_location({{0}, {target}});
+        const auto old_location = cluster->locate({{0}, {target}});
         const auto repaired = read(target);
         EXPECT_TRUE(std::ranges::equal(repaired, originals[target]));
         EXPECT_NE(repaired.data(), storage->shard({target}).get());
-        EXPECT_EQ(placement->get_shard_location({{0}, {target}}), old_location);
+        EXPECT_EQ(cluster->locate({{0}, {target}}), old_location);
     }
 };
 
@@ -489,15 +544,15 @@ TEST_P(RealCodeRecoveryTest, ReconstructsBytesAcrossMachineFailuresAndRackLayout
         for (size_t target = 0; target < targets; ++target)
         {
             SCOPED_TRACE(::testing::Message() << "racks=" << racks << " target=" << target);
-            const auto failed = placement->get_shard_location({{0}, {target}});
+            const auto failed = cluster->locate({{0}, {target}});
             const size_t other = (target + 1) % originals.size();
-            const auto second = placement->get_shard_location({{0}, {other}});
-            placement->change_machine_status(failed, false);
+            const auto second = cluster->locate({{0}, {other}});
+            availability->fail_machine(failed);
             expect_repaired(target);
-            placement->change_machine_status(second, false);
+            availability->fail_machine(second);
             expect_repaired(target);
-            placement->change_machine_status(second, true);
-            placement->change_machine_status(failed, true);
+            availability->restore_machine(second);
+            availability->restore_machine(failed);
             EXPECT_TRUE(std::ranges::equal(read(target), originals[target]));
         }
     }
@@ -506,15 +561,15 @@ TEST_P(RealCodeRecoveryTest, ReconstructsBytesAcrossMachineFailuresAndRackLayout
 TEST_P(RealCodeRecoveryTest, RackOutagesAndInsufficientHelpersLeaveSchedulerReusable)
 {
     initialize(3);
-    placement->change_rack_status({0}, false);
+    availability->fail_rack({0});
     expect_repaired(0);
-    placement->change_rack_status({1}, false);
+    availability->fail_rack({1});
     if (GetParam() == 0) expect_repaired(0);
     else EXPECT_THROW(read(0), std::runtime_error);
-    placement->change_rack_status({2}, false);
+    availability->fail_rack({2});
     EXPECT_THROW(read(0), std::runtime_error);
-    for (size_t rack = 0; rack < 3; ++rack) placement->change_rack_status({rack}, true);
-    placement->change_machine_status(placement->get_shard_location({{0}, {0}}), false);
+    for (size_t rack = 0; rack < 3; ++rack) availability->restore_rack({rack});
+    availability->fail_machine(cluster->locate({{0}, {0}}));
     expect_repaired(0);
 }
 

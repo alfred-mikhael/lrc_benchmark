@@ -67,7 +67,7 @@ TEST_F(SchedulerDeliveryTest, IdleWaitAdvancesWithoutRewinding)
 TEST_F(SchedulerDeliveryTest, TimeoutDuringComputationPreservesQueuedResultForPastDeadline)
 {
     PlacedExtent extent(cluster, {a}, 1);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto request = RequestParameters::direct({}, [](auto, auto) { return true; }, 0);
     auto id = session.submit(std::move(request)).value();
     EXPECT_FALSE(scheduler.network_wait_until(sim_time::TimePoint{} + 2us));
@@ -101,7 +101,7 @@ TEST_F(SchedulerDeliveryTest, EmptySessionsAndLifecycleValidation)
 TEST_F(SchedulerDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 {
     PlacedExtent extent(cluster, {c, a}, 12500, 42);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto input = extent.data.shard({1});
     const auto id = session.submit(RequestParameters::direct({1})).value();
     EXPECT_FALSE(scheduler.network_try());
@@ -123,7 +123,7 @@ TEST_F(SchedulerDeliveryTest, DirectTransferPublishesSharedInputAfterArrival)
 TEST_F(SchedulerDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCopying)
 {
     PlacedExtent extent(cluster, {c, a, b}, 2, 78);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto first = extent.data.shard({2});
     auto second = extent.data.shard({1});
     const auto id = session.submit(RequestParameters::direct_batch({{2}, {1}})).value();
@@ -145,7 +145,7 @@ TEST_F(SchedulerDeliveryTest, DirectBatchPreservesOperationAndShardIdsWithoutCop
 TEST_F(SchedulerDeliveryTest, AggregationWaitsForAllInputsThenTransfersOutput)
 {
     PlacedExtent extent(cluster, {c, a, b}, 12500, 1);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}, {2}},
         [&](auto inputs, auto outputs) {
@@ -172,7 +172,7 @@ TEST_F(SchedulerDeliveryTest, AggregationWaitsForAllInputsThenTransfersOutput)
 TEST_F(SchedulerDeliveryTest, ImmediateDependenciesAndMultipleOutputsPublishOnce)
 {
     PlacedExtent extent(cluster, {a, a, a}, 1, 5);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}, {2}},
         [&](auto inputs, auto outputs) {
@@ -196,7 +196,7 @@ TEST_F(SchedulerDeliveryTest, ImmediateDependenciesAndMultipleOutputsPublishOnce
 TEST_F(SchedulerDeliveryTest, DirectOutputPreparationRunsAfterInputArrival)
 {
     PlacedExtent extent(cluster, {c, a}, 1, 6);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const uint8_t *output = nullptr;
     auto request = RequestParameters::direct({{1}}, [&](auto inputs, auto outputs) {
         output = outputs.front().data();
@@ -259,7 +259,7 @@ TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 {
     cluster.set_disk(b, {0.25L});
     PlacedExtent extent(cluster, {c, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto first = session.submit(RequestParameters::direct({1})).value();
     const auto second = session.submit(RequestParameters::direct({2})).value();
     const auto decode = scheduler.request(detail::ResolvedRequest::computation([](auto, auto) { return true; }));
@@ -275,7 +275,7 @@ TEST_F(SchedulerDeliveryTest, DiskArrivalDuringDecodeChangesTransferBandwidth)
 TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
 {
     PlacedExtent extent(cluster, {c, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto id = session.submit(RequestParameters::aggregated({{1}},
         [](auto, auto) { return true; })).value();
     const auto other = session.submit(RequestParameters::direct({1})).value();
@@ -292,7 +292,7 @@ TEST_F(SchedulerDeliveryTest, CancellingDuringOutputTransferPreventsPublication)
 TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSessionCanRestart)
 {
     PlacedExtent extent(cluster, {a, a}, 1);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto id = session.submit(RequestParameters::direct({{1}}, [](auto, auto) -> bool {
         throw std::runtime_error("repair failed");
     })).value();
@@ -309,11 +309,9 @@ TEST_F(SchedulerDeliveryTest, ComputationExceptionIsAvailableAtCompletionAndSess
 TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 {
     static const ClusterTopology partial{a};
-    FluidNetworkModel incomplete(partial);
-    PlacedExtent extent(cluster, {a, b, a}, 1);
-    auto session = extent.start(scheduler, std::move(incomplete));
-    const auto failed = session.submit(RequestParameters::direct({1})).value();
-    const auto valid = session.submit(RequestParameters::direct({2})).value();
+    scheduler.start(FluidNetworkModel(partial));
+    const auto failed = scheduler.request(resolved_read(a, {b}));
+    const auto valid = scheduler.request(resolved_read(a, {a}));
 
     const auto outcome = scheduler.network_wait(failed);
     EXPECT_EQ(outcome.phase, Operation::Phase::failed);
@@ -325,7 +323,7 @@ TEST_F(SchedulerDeliveryTest, MissingNetworkEndpointFailsOnlyItsOperation)
 TEST_F(SchedulerDeliveryTest, InvalidRequestsAreRejectedBeforeAcceptance)
 {
     PlacedExtent extent(cluster, {a, a, c});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     EXPECT_THROW(RequestParameters::direct_batch({}), std::invalid_argument);
     static_assert(!std::is_invocable_v<decltype(&DeliveryScheduler::request),
                                        DeliveryScheduler &, RequestParameters>);
@@ -340,7 +338,7 @@ TEST_F(SchedulerDeliveryTest, InvalidRequestsAreRejectedBeforeAcceptance)
 TEST_F(SchedulerDeliveryTest, AcceptedRequestOwnsMetadataUntilCompletion)
 {
     PlacedExtent extent(cluster, {a, a}, 1);
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     std::weak_ptr<int> observed;
     {
         auto metadata = std::make_shared<int>(19);

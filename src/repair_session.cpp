@@ -5,27 +5,32 @@
 namespace
 {
     MachineLocation select_reconstruction(const EncodedExtent &data, ExtentId extent, ShardId target,
-                                          const StorageConditions &storage, MachineSelectionPolicy &selection)
+                                          const Cluster &cluster, const Availability &availability,
+                                          const FluidNetworkModel &network, MachineSelectionPolicy &selection)
     {
+        if (&cluster.topology() != &availability.topology() || &cluster.topology() != &network.topology())
+            throw std::invalid_argument("Network and availability must share the cluster topology");
         data.shard(target);
         std::vector<MachineLocation> candidates;
         for (size_t id = 0; id < data.num_shards(); ++id)
         {
-            const auto location = storage.get_shard_location({extent, ShardId{id}});
-            if (storage.get_machine_status(location)) candidates.push_back(location);
+            const auto location = cluster.locate({extent, ShardId{id}});
+            if (availability.available(location)) candidates.push_back(location);
         }
-        const auto location = storage.get_shard_location({extent, target});
-        if (storage.get_machine_status(location)) return location;
+        const auto location = cluster.locate({extent, target});
+        if (availability.available(location)) return location;
         return select_machine(std::move(candidates), selection);
     }
 }
 
 RepairSession::RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
-                             const StorageConditions &storage, DeliveryScheduler &scheduler,
-                             FluidNetworkModel network, MachineSelectionPolicy &selection)
-    : target(target), reconstruction(select_reconstruction(data, extent, target, storage, selection)),
+                             const Cluster &cluster, const Availability &availability,
+                             DeliveryScheduler &scheduler, FluidNetworkModel network,
+                             MachineSelectionPolicy &selection, std::mt19937_64 &disk_rng)
+    : target(target), reconstruction(select_reconstruction(data, extent, target, cluster, availability, network, selection)),
       shard_size(data.shard_size()), output(std::make_shared<std::byte[]>(shard_size)),
-      scheduler(scheduler), storage(storage), extent(extent), selection(selection), data(data)
+      scheduler(scheduler), cluster(cluster), availability(availability), disk_rng(disk_rng),
+      extent(extent), selection(selection), data(data)
 {
     scheduler.start(std::move(network));
 }
@@ -37,12 +42,12 @@ RepairSession::~RepairSession()
 
 MachineLocation RepairSession::locate(ShardId id) const
 {
-    return storage.get_shard_location({extent, id});
+    return cluster.locate({extent, id});
 }
 
 bool RepairSession::available(ShardId id) const
 {
-    return storage.get_machine_status(locate(id));
+    return availability.available(locate(id));
 }
 
 std::shared_ptr<const std::byte[]> RepairSession::read(const RepairStrategy &strategy) const
@@ -76,7 +81,7 @@ std::optional<OperationId> RepairSession::submit(RequestParameters parameters) c
         const auto source = locate(id);
         if (!request.sources.empty() && source.rack_id != request.sources.front().rack_id)
             throw std::invalid_argument("Helper source is outside the request rack");
-        if (!storage.get_machine_status(source))
+        if (!availability.available(source))
             return std::nullopt;
         auto bytes = data.shard(id);
         request.inputs.emplace_back(bytes, reinterpret_cast<const uint8_t *>(bytes.get()));
@@ -95,7 +100,7 @@ std::optional<OperationId> RepairSession::submit(RequestParameters parameters) c
 
     request.disk_delays.reserve(request.sources.size());
     for (auto source : request.sources)
-        request.disk_delays.push_back(storage.get_disk_read_delay(source, shard_size));
+        request.disk_delays.push_back(get_disk_read_delay(cluster.disk(source), shard_size, disk_rng));
     return scheduler.request(std::move(request));
 }
 

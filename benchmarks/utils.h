@@ -61,7 +61,8 @@
 #include "src/codes/reed_solomon/cauchy_rs.h"
 #include "src/codes/lrc/azure_lrc.h"
 #include "src/shard_placement.h"
-#include "src/storage_conditions.h"
+#include "src/availability.h"
+#include "src/cluster.h"
 #include "src/network_conditions/fluid_network_model.h"
 #include "src/network_conditions/background_load.h"
 #include <algorithm>
@@ -404,22 +405,25 @@ namespace benchmark
     // Returned models borrow the layout, so it must survive the factory call.
     FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
 
-    inline ShardId choose_offline_target(StorageConditions &conditions, size_t data_count,
-                                         FailureProbability failures, std::mt19937_64 &availability_rng,
-                                         std::mt19937_64 &target_rng, size_t &time_steps)
+    // Return the exact snapshot used to choose the unavailable data shard.
+    inline std::pair<ShardId, Availability> choose_offline_target(
+        const Cluster &cluster, size_t data_count, FailureProbability failures,
+        std::mt19937_64 &availability_rng, std::mt19937_64 &target_rng, size_t &time_steps)
     {
         for (size_t attempt = 0; attempt < 10000; ++attempt)
         {
-            Availability availability(conditions.topology());
+            Availability availability(cluster.topology());
             availability.sample_failures(failures, availability_rng);
-            conditions.set_availability(std::move(availability));
             ++time_steps;
             std::vector<ShardId> candidates;
             for (size_t id = 0; id < data_count; ++id)
-                if (!conditions.get_machine_status(conditions.get_shard_location({0, id})))
+                if (!availability.available(cluster.locate({0, id})))
                     candidates.push_back(ShardId{id});
             if (!candidates.empty())
-                return candidates[std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(target_rng)];
+            {
+                std::uniform_int_distribution<size_t> pick(0, candidates.size() - 1);
+                return {candidates[pick(target_rng)], std::move(availability)};
+            }
         }
         throw std::runtime_error("No offline data machine after 10000 availability steps");
     }

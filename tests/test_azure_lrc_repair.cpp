@@ -37,7 +37,7 @@ protected:
         // Leave the target online to verify that repair excludes it explicitly.
         for (auto id : missing)
             if (id != target)
-                scenario.storage.change_machine_status(scenario.locate(id), false);
+                scenario.availability.fail_machine(scenario.locate(id));
         auto context = scenario.start(extent, target);
         ASSERT_EQ(LocalStrategy(code).repair(context), decode_status::success);
         // One operation per helper, followed by the final decode.
@@ -69,7 +69,7 @@ TEST_F(AzureRepairTest, InsufficientHelpersFailBeforeSubmission)
 {
     RepairScenario scenario(16, 3);
     for (size_t i = 1; i < 16; ++i)
-        scenario.storage.change_machine_status(scenario.locate(i), false);
+        scenario.availability.fail_machine(scenario.locate(i));
     auto context = scenario.start(extent, 0);
     EXPECT_EQ(LocalStrategy(code).repair(context), decode_status::failure);
     EXPECT_FALSE(context.network_wait());

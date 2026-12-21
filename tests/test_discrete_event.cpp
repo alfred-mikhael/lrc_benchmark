@@ -1,6 +1,5 @@
 #include "placed_extent.h"
 #include "src/simulation.h"
-#include "src/storage_conditions.h"
 #include <gtest/gtest.h>
 #include <type_traits>
 
@@ -158,7 +157,7 @@ TEST(DeliveryOperationTest, DeadlinesPreserveDiskAndTransferProgress)
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {b, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto id = session.submit(RequestParameters::direct({1})).value();
     for (auto deadline : {2us, 6us, 10us})
     {
@@ -176,7 +175,7 @@ TEST(DeliveryOperationTest, DeadlineIncludesAllTiedReceptionsOneAtATime)
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {a, a, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto first = session.submit(RequestParameters::direct({1})).value();
     auto second = session.submit(RequestParameters::direct({2})).value();
     for (auto id : {first, second})
@@ -195,7 +194,7 @@ TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
     DeliveryScheduler scheduler;
     storage.set_disk(b, {0.25});
     PlacedExtent extent(storage, {a, a, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto first = session.submit(RequestParameters::direct({1})).value();
     const auto second = session.submit(RequestParameters::direct({2})).value();
     EXPECT_FALSE(scheduler.network_try());
@@ -209,7 +208,7 @@ TEST(DeliveryOperationTest, LocalReadsStartAtAcceptanceAndIdleSessionsCanResume)
     ASSERT_TRUE(session.submit(RequestParameters::direct({3})));
     EXPECT_TRUE(scheduler.network_wait());
     EXPECT_EQ(scheduler.now(), TimePoint{} + 16us);
-    auto restarted = extent.start(scheduler, network());
+    auto restarted = extent.start(scheduler);
     EXPECT_EQ(scheduler.now(), TimePoint{});
     EXPECT_GT(restarted.submit(RequestParameters::direct({1})).value(), first);
 }
@@ -219,7 +218,7 @@ TEST(DeliveryOperationTest, StaggeredReadsRecomputeBandwidthOnArrivalAndDepartur
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {c, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto first = session.submit(RequestParameters::direct({1})).value();
     const auto second = session.submit(RequestParameters::direct({2})).value();
     // At 4us the first transfer has 500 bytes left. Each gets half the
@@ -236,7 +235,7 @@ TEST(DeliveryOperationTest, AllInputsMustArriveAndResponseKeepsRequestOrder)
     auto storage = disks(0.125, 1);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {b, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     ASSERT_TRUE(session.submit(RequestParameters::direct_batch({{1}, {2}})));
     auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
@@ -253,7 +252,7 @@ TEST(DeliveryOperationTest, SubtickDiskDelayRoundsUpAndOverflowRejectsSubmission
     auto storage = disks(1e12, 1e-20);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {a, b, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     EXPECT_THROW(session.submit(RequestParameters::direct({1})).value(), std::overflow_error);
     EXPECT_FALSE(scheduler.network_wait());
     ASSERT_TRUE(session.submit(RequestParameters::direct({2})));
@@ -263,14 +262,11 @@ TEST(DeliveryOperationTest, SubtickDiskDelayRoundsUpAndOverflowRejectsSubmission
 
 TEST(DeliveryOperationTest, FailedInputCannotPublishAgainWhenOtherTransfersFinish)
 {
-    auto storage = disks();
     const ClusterTopology partial{a, c};
     DeliveryScheduler scheduler;
-    FluidNetworkModel net(partial);
-    PlacedExtent extent(storage, {c, a, b});
-    auto session = extent.start(scheduler, std::move(net));
+    scheduler.start(FluidNetworkModel(partial));
     // The first transfer is in flight when the second encounters a missing node.
-    const auto id = session.submit(RequestParameters::direct_batch({{1}, {2}})).value();
+    const auto id = scheduler.request(resolved_read(c, {a, b}));
     const auto result = scheduler.network_wait();
     ASSERT_TRUE(result);
     const auto &failure = std::get<OperationOutcome>(*result);
@@ -286,7 +282,7 @@ TEST(DeliveryOperationTest, ComputationWithoutHelpersStartsAtSubmissionTime)
     auto storage = disks();
     DeliveryScheduler scheduler(5us);
     PlacedExtent extent(storage, {a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     int calls = 0;
     ASSERT_TRUE(session.submit(RequestParameters::direct({}, [&](auto, auto) {
         ++calls;
@@ -304,7 +300,7 @@ TEST(DeliveryOperationTest, LocalFailureIsTimedAndIdWaitPreservesRepairResponses
     auto storage = disks();
     DeliveryScheduler scheduler(10us);
     PlacedExtent extent(storage, {c, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto repair = session.submit(RequestParameters::direct({1})).value();
     auto request = detail::ResolvedRequest::computation([&](auto inputs, auto) {
         EXPECT_TRUE(inputs.empty());
@@ -331,7 +327,7 @@ TEST(DeliveryOperationTest, CancellationReleasesStorageAndSkipsFutureDiskDeadlin
     auto storage = disks(0.25);
     DeliveryScheduler scheduler;
     PlacedExtent extent(storage, {c, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto input = extent.data.shard({1});
     const auto owners = input.use_count();
     auto id = session.submit(RequestParameters::direct({1})).value();
@@ -350,7 +346,7 @@ TEST(DeliveryOperationTest, CancellingOneTransferRestoresBandwidthForTheOther)
     auto storage = disks();
     DeliveryScheduler scheduler(4us);
     PlacedExtent extent(storage, {c, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     auto first = session.submit(RequestParameters::direct({1})).value();
     auto second = session.submit(RequestParameters::direct({2})).value();
     auto timer = scheduler.request(detail::ResolvedRequest::computation([](auto, auto) { return true; }));
@@ -368,7 +364,7 @@ TEST(DeliveryOperationTest, CancelAfterComputationSkipsCompletionAndOutput)
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(12us);
     PlacedExtent extent(storage, {b, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}}, [&](auto, auto) {
         ++calls;
@@ -403,7 +399,7 @@ TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWo
     DeliveryScheduler scheduler(12us);
     storage.set_disk(c, {0.125});
     PlacedExtent extent(storage, {b, a, b, c});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto computation = scheduler.request(detail::ResolvedRequest::computation(
         [](auto, auto) { return true; }));
     auto input = extent.data.shard({1});
@@ -436,7 +432,7 @@ TEST(DeliverySessionTest, CancellationPreservesPublishedResultsAndStopsPendingWo
     EXPECT_FALSE(scheduler.network_wait());
     EXPECT_EQ(scheduler.now(), TimePoint{} + 4us);
 
-    auto restarted = extent.start(scheduler, network());
+    auto restarted = extent.start(scheduler);
     EXPECT_EQ(scheduler.now(), TimePoint{});
     EXPECT_THROW(scheduler.network_wait(computation), std::out_of_range);
     const auto next = restarted.submit(RequestParameters::direct({1})).value();
@@ -451,7 +447,7 @@ TEST(DeliverySessionTest, IndependentComputationsOverlapAndDependentWorkWaits)
     auto storage = disks();
     DeliveryScheduler scheduler(10us);
     PlacedExtent extent(storage, {c, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     std::vector<TimePoint> starts;
     auto compute = [&](auto, auto) {
         starts.push_back(scheduler.now());
@@ -483,7 +479,7 @@ TEST(ComputationDurationTest, AggregateOutputTransferWaitsForSimulatedCompletion
     auto storage = disks(0, 0.25);
     DeliveryScheduler scheduler(10us);
     PlacedExtent extent(storage, {b, a, b});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     int calls = 0;
     auto request = RequestParameters::aggregated({{1}}, [&](auto, auto outputs) {
         ++calls;
@@ -510,7 +506,7 @@ TEST(ComputationDurationTest, FailureArrivesAtCompletionWithoutAnOutputTransfer)
     auto storage = disks();
     DeliveryScheduler scheduler(12us);
     PlacedExtent extent(storage, {b, a});
-    auto session = extent.start(scheduler, network());
+    auto session = extent.start(scheduler);
     const auto id = session.submit(RequestParameters::aggregated({{1}}, [](auto, auto) -> bool {
         throw std::runtime_error("compute failed");
     })).value();
@@ -534,7 +530,7 @@ TEST(DiscreteEventOwnershipTest, DirectShardOutlivesResponseAndReleasesBeforeSch
     std::optional<RepairResponse> response;
     {
         PlacedExtent extent(conditions, {a, a}, 1, 42);
-        auto session = extent.start(scheduler, network());
+        auto session = extent.start(scheduler);
         observed = extent.data.shard({1});
         ASSERT_TRUE(session.submit(RequestParameters::direct({1})));
         response = session.receive();
@@ -561,7 +557,7 @@ TEST(DiscreteEventOwnershipTest, ComputedResponseRetainsOnlyOutputAfterRequestDe
         auto storage = disks();
         DeliveryScheduler scheduler;
         PlacedExtent extent(storage, {a, a}, 1);
-        auto session = extent.start(scheduler, network());
+        auto session = extent.start(scheduler);
         input = extent.data.shard({1});
         ASSERT_TRUE(session.submit(RequestParameters::direct({{1}}, [](auto inputs, auto outputs) {
             outputs[0][0] = inputs[0][0] + 1;

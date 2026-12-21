@@ -16,7 +16,8 @@ struct RepairScenario
     }
 
     Cluster cluster;
-    StorageConditions storage{cluster};
+    Availability availability{cluster.topology()};
+    std::mt19937_64 disks{47};
     UniformMachineSelection selection{42};
     FluidNetworkModel network{cluster.topology()};
     DeliveryScheduler scheduler{std::chrono::microseconds{5}};
@@ -34,7 +35,8 @@ struct RepairScenario
 
     RepairSession start(const EncodedExtent &data, size_t target)
     {
-        return RepairSession(data, {0}, {target}, storage, scheduler, std::move(network), selection);
+        return RepairSession(data, {0}, {target}, cluster, availability, scheduler,
+                             std::move(network), selection, disks);
     }
 
     MachineLocation locate(size_t id) const

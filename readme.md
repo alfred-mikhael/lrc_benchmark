@@ -12,37 +12,50 @@
 | `src/network_conditions` | Deterministic fluid network model and background reservations |
 | `tests` | Correctness and lifecycle tests |
 
-Populate a `Recoverable`, call `set_layout(code.get_layout_info())`, then
-`encode(code)`. Read or repair with
-`read_shard(extent_id, shard_id, code, conditions, scheduler, network, selection)`.
-Stored reads borrow shard storage; repaired reads borrow the reusable reconstruction
-buffer, which the next repair overwrites. `Recoverable` owns those buffers, and
-each erasure code owns its request-output workspace.
+Construct an `EncodedExtent` once per code and input. Each `RepairSession`
+reads one target. The returned shared pointer keeps the original or repaired
+bytes alive after the session ends.
 
 ## Placement, network, and availability
 
-Build a `ClusterTopology` once and pass it to both models. They and their
-copies borrow the layout by const reference. Keep it alive and unchanged
-until all copies, including the scheduler's network model, are gone.
+Build the topology first. The cluster owns it along with disk profiles and
+shard locations. Keep the cluster at a stable address while availability,
+network models or their copies borrow its topology. This example uses one
+replicated data shard and two additional copies.
 
 ```cpp
-const ClusterTopology layout{{7, 0}, {7, 1}, {42, 0}};
-StorageConditions storage(layout);
-FluidNetworkModel network(layout);
-storage.set_machine_info({7, 0}, {true, 0.5, 0});
+ReplicaCode code(1, 3);
+EncodedExtent data(code, 1024);
+Cluster cluster(ClusterTopology{{7, 0}, {7, 1}, {42, 0}});
+cluster.set_disk({7, 0}, {0.5, 0});
+place_extent(cluster, {0}, data.num_shards(), RoundRobinPlacement{});
+
+Availability baseline(cluster.topology());
+baseline.fail_machine({7, 0});
+FluidNetworkModel network(cluster.topology());
 network.set_rack_capacity({7}, {10, 10});
+
+std::mt19937_64 failures(42), disks(47);
+UniformMachineSelection selection(44);
+DeliveryScheduler scheduler;
+auto availability = baseline;
+availability.sample_failures(FailureProbability{.machine = 0.01}, failures);
+RepairSession session(data, {0}, {0}, cluster, availability, scheduler,
+                      network, selection, disks);
+auto bytes = session.read(DirectStrategy(code));
 ```
 
-`StorageConditions` owns rack/node availability and maps `ShardAddress` to
-`MachineLocation`. IDs need not be contiguous; machine IDs are local to a rack.
-A shard is available only when both its rack and machine are alive. Rack outages
-mask node status without overwriting it. `move_shard` changes placement without
-simulating a transfer. Keep placement and availability fixed during a read.
+Machine IDs are local to a rack. Both IDs may be sparse. A rack outage masks
+machine state, so restoring a rack preserves individual machine failures.
+`cluster.move_shard()` changes a mapping without simulating a transfer.
+Keep placement, disks and availability fixed during each session.
 
-`advance_availability(node_probability, rack_probability)` independently samples
-node and rack failures between trials. These are per-step probabilities, not
-rates per second. Sampling follows rack-ID order, then node-ID order within each
-rack; nodes are sampled even when their rack is down.
+Copy the baseline before each independent trial. Sampling adds outages to
+that copy. Probability sampling draws once per rack and then per machine in
+ID order, including machines in offline racks. For fixed counts, use
+`FailureCount{.machines = 2, .racks = 1}`. The sampler selects distinct online
+racks first, then online machines outside failed racks. An infeasible draw
+throws without changing availability.
 
 `FluidNetworkModel` separately configures incoming and outgoing capacities for
 each machine and rack uplink. Units are decimal **kilobits per microsecond**:
@@ -60,15 +73,15 @@ before timing and keep that scenario fixed throughout the repair.
 
 ## Asynchronous repair lifecycle
 
-Healthy reads return local storage without starting the scheduler. For a failed
-read, a supplied `MachineSelectionPolicy` selects a healthy reconstruction machine
+Healthy reads use the scheduler for local disk timing. For an unavailable
+target, a supplied `MachineSelectionPolicy` selects a healthy reconstruction machine
 holding an extent shard. `UniformMachineSelection` owns a separately seeded RNG
 and selects uniformly among distinct machines, so colocated shards do not add
 weight. Aggregation endpoints are selected from each request's healthy helpers.
 
-Codes submit `RequestParameters` objects with an explicit mode, rack-local input IDs,
-output views, and a computation closure. Acceptance copies metadata, not bytes.
-Unavailable helpers reject the whole request without scheduling work.
+Strategies submit rack-local helper IDs and optional computations through
+`RepairSession`. The session checks all helpers before sampling any disk delays.
+An unavailable helper rejects the whole request without consuming disk samples.
 
 - **Direct:** transfer helpers to reconstruction, then prepare outputs there.
 - **Aggregated:** transfer helpers to the selected rack-local aggregator, compute
@@ -79,12 +92,9 @@ and computation events. Host computations run synchronously. Their simulated
 durations can overlap other work. A response becomes available after its last
 required computation or transfer finishes.
 
-Closures must own coefficients and local metadata by value. Keep code objects,
-input bytes, and output allocations alive until scheduler cleanup completes,
-including after early return or exception. Only the computation may write its
-outputs before publication; afterward leave them unchanged through decoding and
-cleanup. `Recoverable` finalizes outstanding work before returning. Do not run
-concurrent repairs sharing its output or a code's workspace.
+Capture deferred dependencies by value. Keep the extent, cluster, availability,
+scheduler, selection policy and disk generator alive for the session. Destroying
+the session cancels outstanding work.
 
 The end-to-end benchmark accepts `--strategy direct|hedged|local|rack-aggregation`.
 Reed–Solomon and Cauchy default to rack aggregation, selecting `k` helpers
@@ -177,8 +187,8 @@ The benchmark prints decimal kB/us (1 kB/us = 1,000 MB/s)
 and variance in (kB/us)^2. Each read takes its byte count divided by its sampled
 throughput. Disk delays advance simulated time without sleeping on the host.
 
-`--disk-seed` controls a separate generator owned by `StorageConditions`.
-Setup reads use a copy so they leave the trial stream untouched. Reusing the
+`--disk-seed` controls the benchmark’s disk generator. The session borrows it
+and samples once per accepted helper in request order. Reusing the
 seed reproduces disk samples given the same read order and standard library.
 
 ```sh

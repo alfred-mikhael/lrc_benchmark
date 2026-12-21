@@ -95,7 +95,7 @@ protected:
         const size_t helpers = std::min(static_cast<size_t>(std::popcount(available)), k + (hedge ? 1 : 0));
         RepairScenario scenario(k + r, racks, reverse);
         for (size_t id = 0; id < k + r; ++id)
-            scenario.storage.change_machine_status(scenario.locate(id), available & (1u << id));
+            if (!(available & (1u << id))) scenario.availability.fail_machine(scenario.locate(id));
         if (!available)
         {
             EXPECT_THROW(scenario.start(*extent, target), std::runtime_error);
@@ -178,12 +178,12 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
     const auto local = scenario.locate(0);
     for (size_t id = 2; id < k + r; ++id)
         scenario.cluster.move_shard({{0}, {id}}, local);
-    scenario.storage.change_machine_status(scenario.locate(1), false);
+    scenario.availability.fail_machine(scenario.locate(1));
     auto context = scenario.start(*extent, 1);
     ASSERT_EQ(RackAggregationStrategy(*code).repair(context), decode_status::success);
     // Reads overlap at one byte per microsecond. Aggregation charges coefficient
     // preparation, one rack computation and final combination.
-    const auto disk = scenario.storage.get_disk_read_delay(local, bytes);
+    const auto disk = get_disk_read_delay(scenario.cluster.disk(local), bytes, scenario.disks);
     const auto computation = std::chrono::microseconds{15};
     EXPECT_EQ(scenario.scheduler.now(), sim_time::after_microseconds({}, disk.count()) + computation);
     EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), original(1)));
@@ -192,7 +192,7 @@ TEST_P(RackRepairTest, LocalRepairWaitsForAllComputationStages)
 TEST(RackAggregationTest, PrefersDenseRacksThenLowerRackIds)
 {
     RepairScenario scenario(10, 3);
-    scenario.storage.change_machine_status(scenario.locate(1), false);
+    scenario.availability.fail_machine(scenario.locate(1));
     ReedSolomonCode code(5, 5, 1);
     EncodedExtent data(code, 5);
     auto context = scenario.start(data, 0);
@@ -204,7 +204,7 @@ TEST(RackAggregationTest, PrefersDenseRacksThenLowerRackIds)
 TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 {
     RepairScenario scenario(10, 3);
-    scenario.storage.change_machine_status(scenario.locate(1), false);
+    scenario.availability.fail_machine(scenario.locate(1));
     ReedSolomonCode code(5, 5, 1);
     EncodedExtent data(code, 5);
     auto context = scenario.start(data, 0);
@@ -218,10 +218,10 @@ TEST(HedgedReadTest, VisitsEachAvailableRackBeforeReusingOne)
 TEST_P(RackRepairTest, SlowHelperDoesNotBlockEarlierArrivalsFromTheSameRack)
 {
     RepairScenario scenario(k + r, 1);
-    scenario.storage.change_machine_status(scenario.locate(k - 1), false);
+    scenario.availability.fail_machine(scenario.locate(k - 1));
     auto context = scenario.start(*extent, k - 1);
     // With shard 3 missing, shards 0, 1, 2 and 4 arrive before shard 5's disk read.
-    const auto slow_read = scenario.storage.get_disk_read_delay(scenario.locate(5), bytes);
+    const auto slow_read = get_disk_read_delay(scenario.cluster.disk(scenario.locate(5)), bytes, scenario.disks);
     ASSERT_EQ(HedgedReadStrategy(*code, 1).repair(context), decode_status::success);
     EXPECT_TRUE(std::ranges::equal(std::span(context.output.get(), bytes), original(k - 1)));
     EXPECT_LT(scenario.scheduler.now(), sim_time::after_microseconds({}, slow_read.count()));
@@ -266,8 +266,8 @@ TEST(LRCDecodeTest, ReplicaRepairMatchesDirectDecodeWithoutCopyBuffers)
         bytes[1] = std::byte{255};
     });
     RepairScenario scenario(3, 1);
-    scenario.storage.change_machine_status(scenario.locate(0), false);
-    scenario.storage.change_machine_status(scenario.locate(1), false);
+    scenario.availability.fail_machine(scenario.locate(0));
+    scenario.availability.fail_machine(scenario.locate(1));
     auto context = scenario.start(extent, 0);
     ASSERT_EQ(DirectStrategy(code).repair(context), decode_status::success);
     const std::array<shard, 1> helpers{{{2, extent.shard({2}), 2}}};

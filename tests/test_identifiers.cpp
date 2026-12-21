@@ -1,5 +1,6 @@
 #include "src/identifiers.h"
-#include "src/storage_conditions.h"
+#include "src/availability.h"
+#include "src/cluster.h"
 #include <gtest/gtest.h>
 #include <map>
 #include <type_traits>
@@ -24,10 +25,10 @@ static_assert(ComparableIds<ShardId, ShardId>);
 static_assert(!ComparableIds<RackId, MachineId> && !ComparableIds<ExtentId, ShardId>);
 static_assert(!std::is_constructible_v<MachineLocation, MachineId, RackId>);
 static_assert(!std::is_constructible_v<ShardAddress, ShardId, ExtentId>);
-static_assert(!std::is_invocable_v<decltype(&StorageConditions::get_rack_status),
-                                 const StorageConditions &, MachineId>);
-static_assert(!std::is_invocable_v<decltype(&StorageConditions::get_shard_location),
-                                 const StorageConditions &, MachineLocation>);
+static_assert(!std::is_invocable_v<decltype(&Availability::fail_rack),
+                                 Availability &, MachineId>);
+static_assert(!std::is_invocable_v<decltype(&Cluster::locate),
+                                 const Cluster &, MachineLocation>);
 }
 
 TEST(IdentifiersTest, SameTypeComparisonAndOrderedKeys)

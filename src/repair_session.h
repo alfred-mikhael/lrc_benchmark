@@ -3,18 +3,23 @@
 #include "delivery_scheduler.h"
 #include "encoded_extent.h"
 #include "machine_selection.h"
-#include "storage_conditions.h"
+#include "availability.h"
+#include "cluster.h"
+#include <random>
 
 class RepairStrategy;
 
-// One read or repair. The extent, storage, selection policy and scheduler
-// must outlive the session. Destruction cancels outstanding work.
+// One read or repair. All references must outlive the session. Keep the
+// cluster and availability fixed. The network and availability must borrow
+// this cluster's topology. Destruction cancels outstanding work.
 class RepairSession
 {
 public:
     RepairSession(const EncodedExtent &data, ExtentId extent, ShardId target,
-                  const StorageConditions &storage, DeliveryScheduler &scheduler,
-                  FluidNetworkModel network, MachineSelectionPolicy &selection);
+                  const Cluster &cluster, const Availability &availability,
+                  DeliveryScheduler &scheduler,
+                  FluidNetworkModel network, MachineSelectionPolicy &selection,
+                  std::mt19937_64 &disk_rng);
 
     ~RepairSession();
     RepairSession(const RepairSession &) = delete;
@@ -61,7 +66,9 @@ public:
 
 private:
     DeliveryScheduler &scheduler;
-    const StorageConditions &storage;
+    const Cluster &cluster;
+    const Availability &availability;
+    std::mt19937_64 &disk_rng;
     const ExtentId extent;
     MachineSelectionPolicy &selection;
     const EncodedExtent &data;
