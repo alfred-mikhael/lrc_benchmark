@@ -9,7 +9,7 @@ namespace
 {
     auto dimensions(std::initializer_list<const char *> arguments)
     {
-        std::vector<const char *> argv{"benchmark", "--node-failures", "1"};
+        std::vector<const char *> argv{"benchmark"};
         argv.insert(argv.end(), arguments);
         auto options = benchmark::parse_options(argv.size(), argv.data());
         auto code = get(options.args, "code", "rs");
@@ -29,7 +29,7 @@ TEST(BenchmarkOptionsTest, ParsesDimensionsAndCodeInEitherOrder)
     EXPECT_THROW(dimensions({"--code", "replica", "--data", "2"}), std::invalid_argument);
     EXPECT_THROW(dimensions({"--code", "azure", "--parity", "2"}), std::invalid_argument);
     EXPECT_THROW(dimensions({"--data", "255", "--parity", "2"}), std::invalid_argument);
-    EXPECT_THROW(dimensions({"--node-failure-probability", "0.2"}), std::invalid_argument);
+    EXPECT_NO_THROW(dimensions({"--node-failures", "1", "--node-failure-probability", "0.2"}));
     EXPECT_THROW(dimensions({"--disk-read", "fast"}), std::invalid_argument);
 }
 
@@ -163,7 +163,7 @@ TEST(BenchmarkTopologyTest, SelectsOfflineDataForRackOrNodeFailuresReproducibly)
     ReedSolomonCode code(4, 3, 1);
     for (bool rack_failures : {false, true})
     {
-        options.failures = rack_failures ? FailureProbability{0, 0.5} : FailureProbability{0.5, 0};
+        options.failure_probabilities = rack_failures ? FailureProbability{0, 0.5} : FailureProbability{0.5, 0};
         const benchmark::detail::TrialContext context{options, cluster, code};
         size_t selected = 0;
         for (size_t index = 0; index < 20; ++index)

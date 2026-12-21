@@ -81,8 +81,8 @@ namespace
         label << ", disk=" << disk << "\nNetwork: machine=" << options.machine_speed
               << " kb/us, rack=" << options.rack_speed << " kb/us, background=uniform["
               << options.background_min << ", " << options.background_max << ']';
-        measure(label.str(), options, cluster, network, *strategy, [](Trial &trial) {
-            trial.repair();
+        measure(label.str(), options, cluster, network, *strategy, [&](Trial &trial) {
+            if (auto target = example_target(options, trial)) trial.repair(*target);
         });
     }
 }

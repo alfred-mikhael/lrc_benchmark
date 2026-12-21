@@ -133,13 +133,17 @@ All four default to zero.
 | `--rack-failure-probability` | Independent probability of failure for each rack, from 0 to 1 |
 | `--node-failure-probability` | Independent probability of failure for each node, from 0 to 1 |
 
-Choose either exact counts or probabilities. Set at least one value above
-zero so the benchmark can select an offline data shard. For example, use
-`--node-failures 1` for a single outage or `--node-failure-probability 0.1`
-for a 10% chance of failure per node.
+With all four settings at zero, both examples target healthy data shard 0.
+The end-to-end example reads it locally. The decoding example reconstructs
+it from the other shards, excluding the target from the available helpers.
 
-Each trial selects an unavailable data shard uniformly. Attempts without a
-target are retried, up to 1,000 attempts per requested trial.
+You can combine counts and probabilities. Each trial takes the requested
+number of racks offline first, then selects nodes outside those racks,
+then samples additional outages using the probabilities. For example,
+`--node-failures 1 --rack-failure-probability 0.1` takes one node offline
+and gives each rack a 10% chance of failure. When outages are configured,
+the examples select an unavailable data shard uniformly and retry attempts
+without a target, up to 1,000 attempts per requested trial.
 
 Only the call to `decode()` is timed. Encoding, collecting available helpers,
 zeroing the output and verifying bytes are excluded. The benchmark checks that
@@ -161,7 +165,7 @@ build/benchmarks/e2e --code azure --strategy local --extent-size 4096 --node-fai
 build/benchmarks/e2e --code replica --parity 3 --strategy direct --extent-size 4096 --node-failures 1 --repetitions 10
 ```
 
-Each trial repairs one unavailable data shard. The example uses the same
+Each trial reads or repairs one data shard. The example uses the same
 placement, failure options and retry limit as the decoding benchmark.
 The default code is `rs`. Replication uses one data shard and `--parity`
 additional copies. Azure LRC has a fixed layout of 12 data and 4 parity shards.

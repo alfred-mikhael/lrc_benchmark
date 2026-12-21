@@ -21,6 +21,13 @@ check_strategy replica direct --parity 3
 check_strategy azure local
 check_strategy cauchy hedged --strategy hedged --extra-reads 2
 
+output=$("$e2e" "${common[@]}")
+grep -F 'Attempts=10, skipped=0, measured=10, successes=10, failures=0' <<< "$output"
+grep -q 'Cross-rack success traffic: n=10, mean=0 bytes' <<< "$output"
+
+output=$("$e2e" "${common[@]}" --node-failures 1 --rack-failure-probability 1)
+grep -F 'measured=10, successes=0, failures=10' <<< "$output"
+
 output=$("$e2e" "${common[@]}" --node-failure-probability 0.125 --strategy direct --wall-clock --disk-read med \
     --machine-speed 2 --rack-speed 3 --background-min 0.1 --background-max 0.6)
 grep -F 'strategy=direct, disk=med' <<< "$output"
@@ -41,8 +48,6 @@ reject --node-failures 1 --strategy unknown
 reject --node-failures 1 --disk-read unknown
 reject --node-failures 1 --background-min 0.7 --background-max 0.5
 reject --node-failures 1 --background-max 1
-reject
-reject --node-failures 1 --rack-failure-probability 0.1
 reject --node-failures -1
 reject --rack-failures 1.5
 reject --node-failures 17

@@ -7,25 +7,21 @@ namespace benchmark
     inline void read_failure_parameters(Options &options)
     {
         auto &args = options.args;
-        const FailureCount counts{
+        options.failure_counts = {
             get<size_t>(args, "node-failures", 0, "Exact node failures outside failed racks"),
             get<size_t>(args, "rack-failures", 0, "Exact rack failures")};
-        const FailureProbability probabilities{
+        options.failure_probabilities = {
             get(args, "node-failure-probability", 0.0, "Failure probability per node"),
             get(args, "rack-failure-probability", 0.0, "Failure probability per rack")};
+    }
 
-        if (probabilities.machine != 0 || probabilities.rack != 0)
-        {
-            if (counts.machines || counts.racks)
-                throw std::invalid_argument("Choose either exact failure counts or failure probabilities");
-            options.failures = probabilities;
-        }
-        else
-        {
-            if (!args.help && !counts.machines && !counts.racks)
-                throw std::invalid_argument("Automatic target selection needs an outage. Try --node-failures 1");
-            options.failures = counts;
-        }
+    inline std::optional<ShardAddress> example_target(const Options &options, Trial &trial)
+    {
+        const auto counts = options.failure_counts;
+        const auto probabilities = options.failure_probabilities;
+        if (counts.machines || counts.racks || probabilities.machine || probabilities.rack)
+            return trial.select_target();
+        return ShardAddress{0, 0};
     }
 
     // Both examples repair a single extent with one machine per shard.

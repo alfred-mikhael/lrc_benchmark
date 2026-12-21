@@ -25,8 +25,8 @@ namespace
         EXPECT_EQ(cluster.get_shard_locations().size(), 6u);
         EXPECT_EQ(cluster.locate({0, 1}), (MachineLocation{1, 0}));
         EXPECT_GT(cluster.disk({1, 2}).mean, 0);
-        EXPECT_EQ(std::get<FailureCount>(options.failures).machines, 0u);
-        EXPECT_EQ(std::get<FailureCount>(options.failures).racks, 0u);
+        EXPECT_EQ(options.failure_counts.machines, 0u);
+        EXPECT_EQ(options.failure_counts.racks, 0u);
         EXPECT_EQ(options.background_min, 0);
         EXPECT_EQ(options.background_max, 0);
         auto policy = options.selection(42);
@@ -86,7 +86,7 @@ namespace
         {
             return Placement(count, MachineLocation{7, 9});
         };
-        options.failures = FailureProbability{.machine = 0.25};
+        options.failure_probabilities = FailureProbability{.machine = 0.25};
         Cluster cluster(ClusterTopology{{7, 9}});
         auto locations = options.placement(cluster, {0}, 6);
         EXPECT_EQ(locations.size(), 6u);
@@ -130,11 +130,33 @@ namespace
         EXPECT_EQ(&next.extents, &trial.extents);
     }
 
+    TEST(TrialSetup, ExactOutagesPrecedeProbabilisticOutages)
+    {
+        Options options;
+        options.extent_size = 64;
+        options.failure_counts = {.machines = 1, .racks = 1};
+        options.failure_probabilities = {.machine = 0.4, .rack = 0.2};
+        ReedSolomonCode code(4, 2, 1);
+        auto cluster = benchmark::make_cluster(3, 2);
+        place_extent(cluster, {0}, 6, SequentialPlacement{});
+        const benchmark::detail::TrialContext context{options, cluster, code};
+        for (size_t index = 0; index < 10; ++index)
+        {
+            benchmark::Trial trial(context, index);
+            Availability expected(cluster.topology());
+            std::mt19937_64 rng(benchmark::stream_seed(options.seed, benchmark::Stream::outages, index));
+            expected.sample_failures(options.failure_counts, rng);
+            expected.sample_failures(options.failure_probabilities, rng);
+            for (const auto &[address, host] : cluster.get_shard_locations())
+                EXPECT_EQ(trial.availability.available(host), expected.available(host));
+        }
+    }
+
     TEST(TrialSetup, ManualFailuresSupplementSampledRackOutages)
     {
         Options options;
         options.extent_size = 64;
-        options.failures = FailureCount{.racks = 1};
+        options.failure_counts = FailureCount{.racks = 1};
         options.racks = 2;
         options.nodes_per_rack = 2;
         options.placement = RoundRobinPlacement{};
@@ -176,7 +198,7 @@ namespace
     {
         Options options;
         options.extent_size = 128;
-        options.failures = FailureProbability{.machine = 0.5};
+        options.failure_probabilities = FailureProbability{.machine = 0.5};
         options.background_max = 0.6;
         options.racks = 6;
         options.nodes_per_rack = 1;
@@ -337,7 +359,7 @@ namespace
     TEST_F(DecodeMeasurement, PairedStrategiesReplayFailuresAndAutomaticTargets)
     {
         options.repetitions = 4;
-        options.failures = FailureCount{.machines = 1};
+        options.failure_counts = FailureCount{.machines = 1};
         options.racks = 3;
         options.nodes_per_rack = 1;
         ReedSolomonCode rs(2, 1, 1);

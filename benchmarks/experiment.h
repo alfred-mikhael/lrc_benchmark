@@ -9,7 +9,6 @@
 #include <memory>
 #include <omp.h>
 #include <utility>
-#include <variant>
 
 namespace benchmark
 {
@@ -30,7 +29,8 @@ namespace benchmark
         long double rack_speed = 2;
         std::function<Placement(const Cluster &, ExtentId, size_t)> placement;
 
-        std::variant<FailureCount, FailureProbability> failures = FailureCount{};
+        FailureCount failure_counts{};
+        FailureProbability failure_probabilities{};
         double background_min = 0;
         double background_max = 0;
         std::function<std::unique_ptr<MachineSelectionPolicy>(uint64_t)> selection =
@@ -133,7 +133,10 @@ namespace benchmark
         {
             const auto &options = context.options;
             std::mt19937_64 outages(stream_seed(options.seed, Stream::outages, index, retry));
-            std::visit([&](auto failures) { availability.sample_failures(failures, outages); }, options.failures);
+            const auto counts = options.failure_counts;
+            const auto probabilities = options.failure_probabilities;
+            if (counts.machines || counts.racks) availability.sample_failures(counts, outages);
+            if (probabilities.machine || probabilities.rack) availability.sample_failures(probabilities, outages);
         }
 
         Trial(const detail::TrialContext &&, const FluidNetworkModel &, const RepairStrategy &,
@@ -301,13 +304,10 @@ namespace benchmark
                 << " parity, extents=" << context.extents.size() << ", bytes/extent=" << options.extent_size
                 << ", racks=" << racks.size() << ", machines=" << machines
                 << ", threads=" << options.thread_count << ", repetitions=" << options.repetitions;
-            if (auto counts = std::get_if<FailureCount>(&options.failures))
-                out << ", machine failures=" << counts->machines << ", rack failures=" << counts->racks;
-            else
-            {
-                const auto p = std::get<FailureProbability>(options.failures);
-                out << ", machine failure probability=" << p.machine << ", rack failure probability=" << p.rack;
-            }
+            out << ", machine failures=" << options.failure_counts.machines
+                << ", rack failures=" << options.failure_counts.racks
+                << ", machine failure probability=" << options.failure_probabilities.machine
+                << ", rack failure probability=" << options.failure_probabilities.rack;
             return out.str();
         }
 

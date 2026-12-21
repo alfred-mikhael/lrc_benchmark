@@ -13,12 +13,11 @@ namespace
     {
         size_t expected_failures = 0;
         const auto results = measure(label, options, cluster, code, [&](Trial &trial) {
-            const auto target = trial.select_target();
+            const auto target = example_target(options, trial);
             if (!target) return;
 
-            // Each available shard is a helper because the target is offline.
             const auto helpers = std::ranges::count_if(cluster.get_shard_locations(), [&](const auto &entry) {
-                return trial.availability.available(entry.second);
+                return entry.first != *target && trial.availability.available(entry.second);
             });
             const bool recoverable = std::cmp_greater_equal(helpers, code.num_data_shards());
             if (!recoverable) ++expected_failures;

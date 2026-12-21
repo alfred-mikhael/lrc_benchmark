@@ -6,6 +6,9 @@ common=(--data 4 --parity 3 --extent-size 4096 --seed 42 --threads 1)
 
 check_decoding() {
     local output
+    output=$("$decoding" "${common[@]}" "$@" --repetitions 3)
+    grep -F 'Attempts=3, skipped=0, measured=3, successes=3, failures=0' <<< "$output"
+
     output=$("$decoding" "${common[@]}" "$@" --node-failure-probability 0.4 --repetitions 32)
     grep -E 'measured=32, successes=[1-9][0-9]*, failures=[1-9][0-9]*' <<< "$output"
 
