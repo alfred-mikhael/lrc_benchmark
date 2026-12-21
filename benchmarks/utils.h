@@ -368,7 +368,7 @@ namespace benchmark
             << " ms, p99=" << stats.p99 << " ms\n";
     }
 
-    inline size_t machine_count(const ErasureCode &code)
+    inline size_t shard_count(const ErasureCode &code)
     {
         const auto layout = code.get_layout_info();
         return layout.num_data_shards + layout.num_parity_shards;
@@ -388,18 +388,11 @@ namespace benchmark
         return topology;
     }
 
-    inline StorageConditions make_conditions(const ClusterTopology &topology,
-                                             uint64_t availability_seed = BENCHMARK_AVAILABILITY_SEED,
-                                             DiskPreset disk = disk_profiles[0],
-                                             uint64_t disk_seed = BENCHMARK_DISK_SEED)
+    inline Cluster make_cluster(ClusterTopology topology, size_t shards, DiskPreset disk = disk_profiles[0])
     {
-        StorageConditions conditions(topology, {}, availability_seed, disk_seed,
-                                     {true, {disk.mean, disk.variance()}});
-        size_t machines = 0;
-        for (const auto &[id, nodes] : topology.racks())
-            machines += nodes.size();
-        place_extent(conditions, ExtentId{0}, machines, RoundRobinPlacement{});
-        return conditions;
+        Cluster cluster(std::move(topology), {disk.mean, disk.variance()});
+        place_extent(cluster, ExtentId{0}, shards, RoundRobinPlacement{});
+        return cluster;
     }
 
     inline FluidNetworkModel make_network(const ClusterTopology &topology, const Options &options)
@@ -409,8 +402,6 @@ namespace benchmark
     }
 
     // Returned models borrow the layout, so it must survive the factory call.
-    StorageConditions make_conditions(const ClusterTopology &&, uint64_t = BENCHMARK_AVAILABILITY_SEED,
-                                      DiskPreset = disk_profiles[0], uint64_t = BENCHMARK_DISK_SEED) = delete;
     FluidNetworkModel make_network(const ClusterTopology &&, const Options &) = delete;
 
     inline ShardId choose_offline_target(StorageConditions &conditions,

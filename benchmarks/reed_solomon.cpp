@@ -12,12 +12,12 @@ namespace
         const size_t data_count = code.num_data_shards();
         const size_t bytes = padded_shard_bytes(extent_size, code.get_layout_info());
         std::vector<shard> buffers;
-        buffers.reserve(machine_count(code));
+        buffers.reserve(shard_count(code));
         size_t remaining = extent_size;
         std::mt19937_64 generator(seed);
         std::vector<std::span<const std::byte>> data;
         std::vector<std::span<std::byte>> parity;
-        for (size_t id = 0; id < machine_count(code); ++id)
+        for (size_t id = 0; id < shard_count(code); ++id)
         {
             auto buffer = std::make_shared<std::byte[]>(bytes);
             buffers.push_back({ShardId{id}, buffer, bytes});
@@ -82,8 +82,8 @@ namespace
         const auto &code = *implementation;
         const size_t data_count = code.num_data_shards();
         const auto buffers = make_shards(code, options.extent_size, options.data_seed);
-        const auto layout = make_topology(buffers.size(), options.nodes_per_rack);
-        auto conditions = make_conditions(layout, options.availability_seed);
+        const auto cluster = make_cluster(make_topology(buffers.size(), options.nodes_per_rack), buffers.size());
+        StorageConditions conditions(cluster, options.availability_seed);
         std::mt19937_64 target_generator(options.target_seed);
         Measurements measurements(options.repetitions);
         for (size_t trial = 0; trial < options.repetitions; ++trial)

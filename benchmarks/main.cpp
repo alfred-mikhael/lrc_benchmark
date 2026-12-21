@@ -69,10 +69,10 @@ namespace
         EncodedExtent storage(code, options.extent_size, [&](auto bytes) {
             for (auto &byte : bytes) byte = static_cast<std::byte>(generator() & 255);
         });
-        const auto layout = make_topology(machine_count(code), options.nodes_per_rack);
-        auto conditions = make_conditions(layout, options.availability_seed,
-                                          options.disk, options.disk_seed);
-        const auto baseline_network = make_network(layout, options);
+        const auto cluster = make_cluster(make_topology(storage.num_shards(), options.nodes_per_rack),
+                                          storage.num_shards(), options.disk);
+        StorageConditions conditions(cluster, options.availability_seed, options.disk_seed);
+        const auto baseline_network = make_network(cluster.topology(), options);
         BackgroundLoad background(options.background_min, options.background_max, options.background_seed);
         UniformMachineSelection selection(options.selection_seed);
         std::mt19937_64 target_generator(options.target_seed);
