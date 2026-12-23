@@ -29,6 +29,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -240,6 +241,12 @@ namespace benchmark
         return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
     }
 
+    struct ConfidenceInterval
+    {
+        double lower;
+        double upper;
+    };
+
     struct SampleStatistics
     {
         size_t count;
@@ -251,7 +258,22 @@ namespace benchmark
         double p99;
         double minimum;
         double maximum;
+        // Approximate 95% intervals assume independent observations.
+        std::optional<ConfidenceInterval> mean_ci95, p90_ci95, p99_ci95;
     };
+
+    inline constexpr double z95 = 1.96;
+
+    inline std::optional<ConfidenceInterval> percentile_ci95(const std::vector<double> &sorted, double p)
+    {
+        const double rank = sorted.size() * p;
+        const double margin = z95 * std::sqrt(rank * (1 - p));
+        // Round one-based ranks outward. An unobserved tail cannot supply a bound.
+        const double lower = std::floor(rank - margin);
+        const double upper = std::ceil(rank + margin);
+        if (lower < 1 || upper > sorted.size()) return std::nullopt;
+        return ConfidenceInterval{sorted[size_t(lower) - 1], sorted[size_t(upper) - 1]};
+    }
 
     inline SampleStatistics compute_statistics(std::span<const double> timings)
     {
@@ -264,9 +286,17 @@ namespace benchmark
         for (double value : samples)
             variance += (value - mean) * (value - mean);
         variance /= samples.size();
+        std::optional<ConfidenceInterval> mean_ci95;
+        if (samples.size() > 1)
+        {
+            // The stored variance uses n, so correct for the sample variance here.
+            const double margin = z95 * std::sqrt(variance / (samples.size() - 1));
+            mean_ci95 = ConfidenceInterval{mean - margin, mean + margin};
+        }
         return {samples.size(), mean, percentile(samples, 0.5), variance,
                 percentile(samples, 0.9), percentile(samples, 0.95), percentile(samples, 0.99),
-                samples.front(), samples.back()};
+                samples.front(), samples.back(), mean_ci95,
+                percentile_ci95(samples, 0.9), percentile_ci95(samples, 0.99)};
     }
 
     inline void print_distribution(std::string_view label, const SampleStatistics &stats,
@@ -325,6 +355,12 @@ namespace benchmark
         bytes.p99 /= bytes_per_kib;
         bytes.minimum /= bytes_per_kib;
         bytes.maximum /= bytes_per_kib;
+        for (auto interval : {&bytes.mean_ci95, &bytes.p90_ci95, &bytes.p99_ci95})
+            if (*interval)
+            {
+                (*interval)->lower /= bytes_per_kib;
+                (*interval)->upper /= bytes_per_kib;
+            }
         return bytes;
     }
 
@@ -337,19 +373,38 @@ namespace benchmark
             << ", measured=" << stats.measured() << ", successes=" << stats.success.simulated.count
             << ", failures=" << stats.failure.simulated.count
             << ", success rate=" << 100 * stats.success_rate() << "%\n\n";
-        print_distribution("Simulated success latency", stats.success.simulated, "ms", out);
+        auto report = [&](std::string_view label, const SampleStatistics &samples, std::string_view unit) {
+            print_distribution(label, samples, unit, out);
+            if (!samples.count) return;
+            auto interval = [&](const std::optional<ConfidenceInterval> &ci) {
+                if (ci) out << '[' << ci->lower << ", " << ci->upper << ']';
+                else out << "N/A";
+            };
+            out << "  Approximate 95% CI (" << unit << "): mean=";
+            interval(samples.mean_ci95);
+            out << ", p90=";
+            interval(samples.p90_ci95);
+            out << ", p99=";
+            interval(samples.p99_ci95);
+            out << '\n';
+        };
+        report("Simulated success latency", stats.success.simulated, "ms");
         if (failure_metrics)
-            print_distribution("Simulated failure latency", stats.failure.simulated, "ms", out);
+            report("Simulated failure latency", stats.failure.simulated, "ms");
 
         out << '\n';
-        print_distribution("Cross-rack success traffic", in_kibibytes(stats.success.cross_rack_bytes), "KiB", out);
+        report("Cross-rack success traffic", in_kibibytes(stats.success.cross_rack_bytes), "KiB");
+        report("Cross-rack success bandwidth", stats.success.cross_rack_gbps, "Gbps");
         if (failure_metrics)
-            print_distribution("Cross-rack failure traffic", in_kibibytes(stats.failure.cross_rack_bytes), "KiB", out);
+        {
+            report("Cross-rack failure traffic", in_kibibytes(stats.failure.cross_rack_bytes), "KiB");
+            report("Cross-rack failure bandwidth", stats.failure.cross_rack_gbps, "Gbps");
+        }
         if (wall_clock)
         {
             out << '\n';
-            print_distribution("Wall-clock success", stats.success.wall_clock, "ms", out);
-            print_distribution("Wall-clock failure", stats.failure.wall_clock, "ms", out);
+            report("Wall-clock success", stats.success.wall_clock, "ms");
+            report("Wall-clock failure", stats.failure.wall_clock, "ms");
         }
     }
 

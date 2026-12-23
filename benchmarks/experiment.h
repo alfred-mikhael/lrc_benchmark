@@ -5,7 +5,9 @@
 #include "src/repair_session.h"
 #include "src/network_conditions/background_load.h"
 #include "src/repair/strategies/repair_strategy.h"
+#include <fstream>
 #include <functional>
+#include <locale>
 #include <memory>
 #include <omp.h>
 #include <utility>
@@ -419,9 +421,93 @@ namespace benchmark
             }
             stats.success = success.statistics();
             stats.failure = failure.statistics();
-            print_summary(stats, options.wall_clock, std::cout, options.failure_metrics);
             return stats;
         }
+    }
+
+    // measure() returns statistics silently. Use the reporting flags in options
+    // to print a result to standard output or a caller-provided stream.
+    inline void print_summary(const Options &options, const MeasurementStatistics &stats,
+                              std::ostream &out = std::cout)
+    {
+        print_summary(stats, options.wall_clock, out, options.failure_metrics);
+    }
+
+    namespace detail
+    {
+        inline std::string csv_text(std::string_view text)
+        {
+            std::string field = "\"";
+            for (char ch : text)
+            {
+                if (ch == '"') field += '"';
+                field += ch;
+            }
+            return field + '"';
+        }
+
+        inline void write_csv_outcome(std::ostream &header, std::ostream &row,
+                                      std::string_view outcome, const OutcomeStatistics &stats)
+        {
+            auto distribution = [&](std::string_view metric, const SampleStatistics &samples) {
+                for (auto field : {"count", "mean", "median", "variance", "p90", "p95", "p99", "minimum", "maximum"})
+                    header << ',' << outcome << '_' << metric << '_' << field;
+                row << ',' << samples.count << ',' << samples.mean << ',' << samples.median
+                    << ',' << samples.variance << ',' << samples.p90 << ',' << samples.p95
+                    << ',' << samples.p99 << ',' << samples.minimum << ',' << samples.maximum;
+                auto interval = [&](std::string_view name, const std::optional<ConfidenceInterval> &ci) {
+                    for (auto bound : {"lower", "upper"})
+                        header << ',' << outcome << '_' << metric << '_' << name << "_ci95_" << bound;
+                    if (ci) row << ',' << ci->lower << ',' << ci->upper;
+                    else row << ",,";
+                };
+                interval("mean", samples.mean_ci95);
+                interval("p90", samples.p90_ci95);
+                interval("p99", samples.p99_ci95);
+            };
+            distribution("simulated_ms", stats.simulated);
+            distribution("wall_clock_ms", stats.wall_clock);
+            distribution("cross_rack_bytes", stats.cross_rack_bytes);
+            distribution("cross_rack_gbps", stats.cross_rack_gbps);
+        }
+    }
+
+    // Append one measurement to output.csv, creating the header on first use.
+    // All metrics are saved regardless of the console reporting flags.
+    // Empty CI fields indicate insufficient samples. Use a new file for older schemas.
+    inline void save_statistics(Options &, MeasurementStatistics measurement, std::string output)
+    {
+        if (!output.ends_with(".csv")) output += ".csv";
+        std::ostringstream header, row;
+        header << "label,configuration,seed,attempts,skipped,measured,success_rate";
+        row.imbue(std::locale::classic());
+        row << std::setprecision(std::numeric_limits<double>::max_digits10)
+            << detail::csv_text(measurement.label) << ',' << detail::csv_text(measurement.configuration)
+            << ',' << measurement.seed << ',' << measurement.attempts << ',' << measurement.skipped()
+            << ',' << measurement.measured() << ',' << measurement.success_rate();
+        detail::write_csv_outcome(header, row, "success", measurement.success);
+        detail::write_csv_outcome(header, row, "failure", measurement.failure);
+
+        std::fstream file(output, std::ios::in | std::ios::app);
+        if (!file) throw std::runtime_error("Cannot open " + output);
+        if (file.peek() == std::char_traits<char>::eof() && file.eof())
+        {
+            file.clear();
+            file << header.str() << '\n';
+        }
+        else
+        {
+            std::string existing;
+            std::getline(file, existing);
+            if (existing != header.str()) throw std::runtime_error("Unexpected CSV header in " + output);
+            file.seekg(-1, std::ios::end);
+            const bool needs_newline = file.get() != '\n';
+            file.seekp(0, std::ios::end);
+            if (needs_newline) file << '\n';
+        }
+        file << row.str() << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write " + output);
     }
 
     // With an explicit cluster, the caller places all extents before measuring.

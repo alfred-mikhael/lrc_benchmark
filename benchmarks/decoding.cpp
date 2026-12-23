@@ -24,6 +24,7 @@ namespace
             trial.decode(*target);
             if (!recoverable) throw std::runtime_error("Decoded with fewer than k helpers");
         });
+        print_summary(options, results);
         // Failed decodes end the callback, so check for unexpected failures here.
         if (results.failure.simulated.count != expected_failures)
             throw std::runtime_error("Reed-Solomon decoding failed with at least k helpers");

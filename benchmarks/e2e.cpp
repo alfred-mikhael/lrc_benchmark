@@ -14,18 +14,23 @@ namespace
 
     std::unique_ptr<ErasureCode> make_code(std::string_view name, uint8_t data, uint8_t parity, uint16_t threads)
     {
-        if (name == "rs") return std::make_unique<ReedSolomonCode>(data, parity, threads);
+        if (name == "rs")
+            return std::make_unique<ReedSolomonCode>(data, parity, threads);
         if (name == "cauchy")
             return std::make_unique<CauchyReedSolomonCode>(data, parity, 8, BENCHMARK_CAUCHY_STRIPS, threads);
-        if (name == "replica") return std::make_unique<ReplicaCode>(threads, parity + 1);
-        if (name == "azure") return std::make_unique<AzureLRC>(threads);
+        if (name == "replica")
+            return std::make_unique<ReplicaCode>(threads, parity + 1);
+        if (name == "azure")
+            return std::make_unique<AzureLRC>(threads);
         throw std::invalid_argument("Unknown code: " + std::string(name));
     }
 
     std::string default_strategy(std::string_view code)
     {
-        if (code == "replica") return "direct";
-        if (code == "azure") return "local";
+        if (code == "replica")
+            return "direct";
+        if (code == "azure")
+            return "local";
         return "rack-aggregation";
     }
 
@@ -54,6 +59,7 @@ namespace
     {
         auto &args = options.args;
         const auto name = get(args, "code", "rs", "rs, cauchy, replica or azure");
+        const auto output_file = get(args, "output", "results.csv", "filepath to write results");
         const auto [data, parity] = read_example_parameters(options, name);
         const auto strategy_name = get(args, "strategy", default_strategy(name),
                                        "direct, hedged, local or rack-aggregation");
@@ -67,7 +73,8 @@ namespace
         options.rack_speed = get_positive(args, "rack-speed", options.rack_speed, "Rack link speed (kb/us)");
         options.background_min = get(args, "background-min", 0.0, "Minimum reserved link fraction");
         options.background_max = get(args, "background-max", 0.5, "Maximum reserved link fraction");
-        if (!finish_parameters(args)) return;
+        if (!finish_parameters(args))
+            return;
 
         const auto code = make_code(name, data, parity, options.thread_count);
         const auto strategy = make_strategy(*code, strategy_name, extra);
@@ -75,11 +82,15 @@ namespace
 
         std::ostringstream label;
         label << "End-to-end repair (" << name << "), strategy=" << strategy_name;
-        if (hedged) label << ", extra reads=" << extra;
-        if (name == "cauchy") label << ", strips=" << BENCHMARK_CAUCHY_STRIPS;
-        measure(label.str(), options, cluster, *strategy, [&](Trial &trial) {
-            if (auto target = example_target(options, trial)) trial.repair(*target);
-        });
+        if (hedged)
+            label << ", extra reads=" << extra;
+        if (name == "cauchy")
+            label << ", strips=" << BENCHMARK_CAUCHY_STRIPS;
+        const auto results = measure(label.str(), options, cluster, *strategy, [&](Trial &trial)
+                                     {
+            if (auto target = example_target(options, trial)) trial.repair(*target); });
+        print_summary(options, results);
+        save_statistics(options, results, output_file);
     }
 }
 
